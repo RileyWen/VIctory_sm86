@@ -859,6 +859,43 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     }
 }
 
+/// Gives back a batch of dynamic slot ranges under a single `SHADER_HEAPS`
+/// read lock, grouping consecutive runs belonging to the same heap and `id`.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: impl IntoIterator<Item = (usize, u64, u32, u32)>) {
+    let mut iter = items.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut current: Option<(usize, u64, Option<&host::HostHeap>)> = None;
+    let mut batch: Vec<(u32, u32)> = Vec::new();
+    let flush = |current: &Option<(usize, u64, Option<&host::HostHeap>)>, batch: &mut Vec<(u32, u32)>| {
+        if let Some((_, id, Some(host))) = current
+            && !batch.is_empty()
+        {
+            host.release_many(*id, batch);
+        }
+        batch.clear();
+    };
+    for (heap, id, first, n) in iter {
+        if !matches!(current, Some((h, i, _)) if h == heap && i == id) {
+            flush(&current, &mut batch);
+            let host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                // SAFETY: registered heaps are live (removed when dropped).
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
+            } else {
+                None
+            };
+            current = Some((heap, id, host));
+        }
+        if matches!(current, Some((_, _, Some(_)))) {
+            batch.push((first, n));
+        }
+    }
+    flush(&current, &mut batch);
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -891,6 +928,57 @@ pub(crate) fn constant_slot(
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
+    }
+}
+
+/// Batched [`constant_slot`] for many dynamic slots pointing into the same
+/// `buffer`, taking `SHADER_HEAPS`'s read lock once and caching the host heap
+/// across contiguous runs of the same heap.
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    slots: &[(usize, u32, u64, u32)],
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let resolve = |heap: usize| -> Option<&host::HostHeap> {
+        if heaps.iter().any(|&(_, _, id)| id == heap) {
+            // SAFETY: registered heaps are live (removed when dropped).
+            unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+        } else {
+            None
+        }
+    };
+    let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    let mut batch: Vec<(u32, u64, u32)> = Vec::with_capacity(slots.len());
+    for &(heap, index, gpu, size) in slots {
+        match cached {
+            Some((id, host)) if id == heap => {
+                if host.is_some() {
+                    batch.push((index, gpu, size));
+                }
+            }
+            _ => {
+                if let Some((_, Some(prev_host))) = cached
+                    && !batch.is_empty()
+                {
+                    prev_host.constant_at_batch(buffer, &batch);
+                    batch.clear();
+                }
+                let host = resolve(heap);
+                cached = Some((heap, host));
+                if host.is_some() {
+                    batch.push((index, gpu, size));
+                }
+            }
+        }
+    }
+    if let Some((_, Some(host))) = cached
+        && !batch.is_empty()
+    {
+        host.constant_at_batch(buffer, &batch);
     }
 }
 

@@ -77,6 +77,15 @@ automatic NVIDIA SDK downloader is deliberately left out; install Streamline you
   `play-VIctory_sm86.ps1`. On RTX 50 frame generation starts at 4x (`TITLE_FRAMEGEN_X=2..6` overrides;
   `TITLE_NO_TUNE=1` skips the pool tuning); modes 5 and 6 raise the game to High priority. NVIDIA's files are
   checked for, never downloaded.
+- **Fixes and frame-time work from [foxhound](https://github.com/readmet3xt-lab/foxhound)** (a sibling fork of the
+  same base): the submitting and refresh threads take fewer locks and allocations (batched descriptor copies and
+  retirements, pooled list-upload buffers, rehashed card ranges in one pass); a write fault on a block another
+  thread is opening no longer asks Windows whether it is writable; plane uploads read without the runtime's mapping
+  lock first; CPU-written linear planes are uploaded only when they changed; retired objects are dropped by a
+  thread of their own; places of one host copy next to each other are read into the card's buffer by one copy; no
+  texture room within 256 MB of the card's budget; allocation refusals are named in the log. The log now has a
+  frame-time line each second (median, p95, p99, longest, frames over 50 and 100 ms). The XAsync status race, the
+  shader-cache key for `VICTORY_LOOPS_WAVE`/`VICTORY_LDS_FIRST_INIT`, and the pipeline-name hashing are theirs too.
 
 ## What you need
 
@@ -99,6 +108,10 @@ git clone https://github.com/whiteh4cker-tr/VIctory_sm86
 cd VIctory_sm86
 cargo build --release --locked -p victory
 ```
+
+For the published build, `scripts\build-dist.ps1` builds the `dist` profile (fat LTO, one code unit) with
+`-C target-cpu=x86-64-v3` (AVX2, FMA and BMI, which the title's own executable needs anyway) into
+`target\dist\victory.exe`; minutes to build, and another fork measured 22.65 -> 23.70 fps with that pair.
 
 The diagnostics build (frame timelines, captures, GPU timing) is optional:
 `cargo build --locked --profile diag -p victory --features diagnostics`.
@@ -234,6 +247,14 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
 | `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
 | `VICTORY_FRAME_INTERVAL_MS`, `_US` | from `-Fps` | patch the title's own rate, or set our frame clock; the launcher sets `_US` |
+| `VICTORY_ROOM_REAL` | on | no room for new textures while the card's memory in use is within 256 MB of its budget (`0`: as before) |
+| `VICTORY_FAULT_ASK` | off | `1`: a write fault on a block another thread is opening asks Windows whether it is writable, as before (slow in cutscenes) |
+| `VICTORY_PLANE_PIN` | off | `1`: uploads of CPU-written planes always take the runtime's mapping lock, as before |
+| `VICTORY_PLANE_SAME` | on | single-channel one-level textures are uploaded again only when their bytes changed (`0`: by every list, every frame) |
+| `VICTORY_BURY_ASIDE` | on | objects the layer let go are released by a thread of their own (`0`: by the thread that tells the title the card is done) |
+| `VICTORY_CARD_STEPS_JOIN` | `4096` | the most bytes between two places of one host copy read by one copy into the buffer between (`0`: each place its own) |
+| `VICTORY_RECORD_LIMIT_S` | `20` | a frame capture is given up after this many seconds (`0`: no limit) |
+| `VICTORY_LIBRARY_SAVE_BUSY_S` | `180` | how often the pipeline library may be saved while new pipelines keep coming (`20`: as before) |
 | `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
 
 ## How it works, and the findings
@@ -275,6 +296,10 @@ commit and its author.
   (superboynick, Blitzball996, LucaruluDev): the F1 settings menu, live 2x-6x frame generation, built-in
   `victory play`, window/input controls, PS5 pads, the stats panel in every build and the open-water fix. The
   NVIDIA SDK downloader from that fork is not included.
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** and its contributors (Dilim0n,
+  Jineggegg, tv7, and the authors of the ports it carries): the descriptor and upload batching, the write-fault and
+  plane-upload fixes, the XAsync status race, the shader-cache keys, the pipeline-name hashing, the card-memory and
+  card-step work, and the frame-time line. The FSR work and the C# launcher of that fork are not included.
 - **[sdli1995/dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86)** (MIT) makes DLSS Frame Generation
   run on RTX 30 and 20; its release is loaded at run time from a folder you supply, and nothing of it is here.
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a folder you supply.
