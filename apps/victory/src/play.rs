@@ -313,9 +313,6 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
     Ok(logs.join(format!("play-{}-{}.log", stamp(now), std::process::id())))
 }
 
-/// How long the first start of a new victory.exe plays before it restarts.
-const WARMUP_SECONDS: u32 = 30;
-
 /// The file that says this victory.exe (its bytes) had its warm-up start:
 /// `%LOCALAPPDATA%\victory\warmed\<hash>`. `None`: the exe could not be read.
 fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
@@ -367,16 +364,21 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("No NVIDIA files: running without DLSS and frame generation. Install Streamline yourself (README).");
     }
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
-    // The first start of this victory.exe (no mark for its bytes yet): the game plays a little
-    // and starts again by itself (crates\victory-gpu\src\host\menu.rs, `warmup`), since a new
-    // exe's first run stays at about 14 fps. `--set VICTORY_WARMUP_RESTART=0`: not done.
-    if !s.contains_key("VICTORY_WARMUP_RESTART")
+    // The warm-up restart is opt-in, and the game is never restarted unless asked for:
+    // `--set VICTORY_WARMUP_RESTART=<seconds>` restarts this exe once, after whole scenes have
+    // run that long (crates\victory-gpu\src\host\menu.rs, `warmup`), since a new exe's first
+    // run stays at about 14 fps. The mark makes it one restart for this exe's bytes; without
+    // both the restart is not done at all.
+    if let Some(seconds) = s
+        .get("VICTORY_WARMUP_RESTART")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|seconds| *seconds > 0)
+        && !s.contains_key("VICTORY_WARMUP_MARK")
         && let Some(mark) = warmup_mark(&home, &program)
         && !mark.exists()
     {
-        println!("First start of this version of victory.exe: the game restarts by itself {WARMUP_SECONDS} seconds after it");
-        println!("loads into the game (press A at the title screen), once (a new version's first run otherwise stays at about 14 fps).");
-        s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
+        println!("Warm-up restart asked for: the game restarts by itself {seconds} seconds after it loads into the game");
+        println!("(press A at the title screen), once, to get past a new exe's slow first run.");
         s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
     }
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).

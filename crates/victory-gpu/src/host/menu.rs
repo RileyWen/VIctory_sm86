@@ -123,12 +123,15 @@ fn settings_file() -> Option<std::path::PathBuf> {
 }
 
 /// The first start of a new victory.exe: the seconds it plays before it starts
-/// again by itself (`VICTORY_WARMUP_RESTART`, set by the launcher while the exe
-/// has no mark under `%LOCALAPPDATA%\victory\warmed`). On the RTX 5070, every
-/// new build's first run stayed at a flat 14 fps (Present ~40 ms) for as long as
-/// it ran, and every later run was normal (27-29 fps), even after a first run of
-/// 45 seconds; a copy of an exe already run was fast at once (2026-11-27). Likely
-/// the driver's cache of the program; not ours to fix, so it is run through once.
+/// again by itself. Opt-in: `victory play --set VICTORY_WARMUP_RESTART=<seconds>`
+/// sets this and `VICTORY_WARMUP_MARK` (the mark under
+/// `%LOCALAPPDATA%\victory\warmed` for the exe's bytes); without the mark the
+/// restart is not done at all, so a stray switch cannot restart the game forever.
+/// On the RTX 5070, every new build's first run stayed at a flat 14 fps (Present
+/// ~40 ms) for as long as it ran, and every later run was normal (27-29 fps),
+/// even after a first run of 45 seconds; a copy of an exe already run was fast at
+/// once (2026-11-27). Likely the driver's cache of the program; not ours to fix,
+/// so it is run through once, when asked for.
 /// Draws in a frame from which the warm-up's time counts: the game's scenes
 /// (loading into the world: about 300, in the world: thousands), not its
 /// title screen and menus (about 10).
@@ -540,6 +543,12 @@ impl Menu {
         if DONE.load(Ordering::Relaxed) {
             return;
         }
+        // Only with the mark the launcher writes when the restart is asked for: a switch alone
+        // must not restart the game (and again at every start).
+        let mark = std::path::PathBuf::from(get("VICTORY_WARMUP_MARK"));
+        if mark.as_os_str().is_empty() {
+            return;
+        }
         let ever = crate::list::draws_ever();
         let this_frame = ever.saturating_sub(LAST.swap(ever, Ordering::Relaxed));
         if BEGAN.get().is_none() && this_frame < SCENE_DRAWS {
@@ -549,14 +558,11 @@ impl Menu {
             return;
         }
         DONE.store(true, Ordering::Relaxed);
-        let mark = std::path::PathBuf::from(get("VICTORY_WARMUP_MARK"));
-        if !mark.as_os_str().is_empty() {
-            if let Some(dir) = mark.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&mark, "this victory.exe was warmed up (its first start, then a restart)\r\n");
+        if let Some(dir) = mark.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
-        tracing::info!(seconds, mark = %mark.display(), "first start of this victory.exe: warmed up; the game starts again");
+        let _ = std::fs::write(&mark, "this victory.exe was warmed up (its first start, then a restart)\r\n");
+        tracing::info!(seconds, mark = %mark.display(), "warm-up restart asked for: warmed up; the game starts again");
         self.restart(false);
     }
 
