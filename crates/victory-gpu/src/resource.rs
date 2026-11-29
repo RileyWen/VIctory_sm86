@@ -1147,6 +1147,27 @@ struct Heap {
     memory: Memory,
 }
 
+/// Memory for the title's resource or heap could not be had: named in the
+/// log, the first 8 times and every 64th after (the title's ray-tracing
+/// structure builder ended runs with "Failed to allocate upload buffer" and
+/// nothing of ours said why, foxhound #9).
+fn refused(what: &str, hr: HRESULT, size: u64, heap: u32, dimension: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let n = TIMES.fetch_add(1, Relaxed);
+    if n < 8 || n.is_multiple_of(64) {
+        tracing::warn!(
+            what,
+            hresult = format_args!("{:#x}", hr as u32),
+            size,
+            heap_kind = heap,
+            dimension,
+            times = n + 1,
+            "memory for the title could not be had: refused (heap kinds: 1 default, 2 upload, 3 read-back, 4 custom)"
+        );
+    }
+}
+
 pub(crate) extern "system" fn create_heap(
     _: This,
     desc: *const HeapDesc,
@@ -1172,7 +1193,10 @@ pub(crate) extern "system" fn create_heap(
     };
     let memory = match Memory::new(info) {
         Ok(memory) => memory,
-        Err(hr) => return hr,
+        Err(hr) => {
+            refused("a heap", hr, desc.size, desc.properties.kind, 0);
+            return hr;
+        }
     };
     let heap = Box::new(Heap {
         object: Object::new(&HEAP_FUNCTIONS),
@@ -1886,12 +1910,50 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+            let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+                < room_line(budget);
+            // The card's memory in use as the system counts it, with what
+            // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
+            // `=0` as before). The room above takes that free space for room,
+            // which it is only for a texture that fits a hole: in 20 minutes
+            // of play (2026-11-28, RTX 4070 SUPER, a budget of 11,013 MB)
+            // the process stood at 11,330 to 11,380 MB in use, 1.1 to 1.9 GB
+            // of it free in blocks, "room" all the while, and past its
+            // budget the system moves the card's memory into the PC's. With
+            // the switch there is no room either while what is in use is
+            // within 256 MB of the budget. On the bench (RTX 4070 SUPER,
+            // 12 GB) frame times stayed as they were.
+            if credited && used + REAL_MARGIN > budget {
+                let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
+                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        refused = on,
+                        "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
+                    );
+                }
+                if on {
+                    return false;
+                }
+            }
+            credited
         }
         None => filled < WITHOUT_BUDGET,
     }
 }
+
+/// How near its budget the card's memory in use may come before
+/// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
+#[cfg(windows)]
+const REAL_MARGIN: u64 = 256 << 20;
+/// Since the start: askings of [`room`] that found room by the free space in
+/// texture blocks alone, with the card's memory in use at its budget.
+#[cfg(windows)]
+static ROOM_REAL: [std::sync::atomic::AtomicU64; 1] = [const { std::sync::atomic::AtomicU64::new(0) }; 1];
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
@@ -3357,7 +3419,10 @@ pub(crate) extern "system" fn create_committed(
     );
     let memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
-        Err(hr) => return hr,
+        Err(hr) => {
+            refused("a committed resource", hr, info.size, heap.kind, desc.dimension);
+            return hr;
+        }
     };
     hand_out_resource(
         desc,

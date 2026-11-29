@@ -499,6 +499,26 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
+/// Batched [`retire_resource`]: acquires `RETIRED` once for the whole batch.
+pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    retired.reserve(objects.len());
+    for object in objects.drain(..) {
+        retired.push_back((started, Retired::Resource(object)));
+    }
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -526,8 +546,75 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    // Dropped by a thread of their own (`VICTORY_BURY_ASIDE=0`: here, as
+    // before). The caller is the thread that lands flights and tells the
+    // title the card is done: in run opt2-tl's timeline its stage "read-backs,
+    // telling the title" took 15 to 27 ms ten times in 2.4 s with nothing of
+    // its own parts inside (some 20,000 slot references a frame released
+    // here, and host copies whose release frees their memory), and the
+    // title's blocking waits for the next landing stood behind it. Dropped
+    // later is as safe as dropped now: nothing names these objects any more.
+    //
+    // But not much later: what waits to be dropped holds the card's memory.
+    // In that timeline the thread was busy 1.75 s of 2.3 s at a scene's
+    // start, and in the first play with it (2026-11-28, a long cutscene) the
+    // card stood at its budget with 12,000 textures waiting. So while more
+    // than [`BURY_MOST`] objects wait for it the caller drops its own, as
+    // before.
+    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
+    let aside = ASIDE.get_or_init(|| {
+        if std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                for gone in receiver {
+                    let n = gone.len() as u64;
+                    drop(gone);
+                    BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(sender))
+    });
+    match aside {
+        Some(sender) if BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST => {
+            let n = done.len() as u64;
+            let waiting = BURY_WAITING.fetch_add(n, Ordering::Relaxed) + n;
+            BURY_SEEN[0].fetch_max(waiting, Ordering::Relaxed);
+            // (The thread gone, which it never is: here.)
+            if let Err(back) = sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
+                BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                drop(back.0);
+            }
+        }
+        _ => {
+            if aside.is_some() {
+                let n = BURY_SEEN[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(1000) {
+                    tracing::info!(
+                        times = n,
+                        waiting = BURY_WAITING.load(Ordering::Relaxed),
+                        most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
+                        "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
+                    );
+                }
+            }
+            drop(done);
+        }
+    }
 }
+
+/// Retired objects handed to the thread that drops them and not dropped yet
+/// ([`bury`]); the most there were, and how often the caller dropped its own
+/// because more than [`BURY_MOST`] waited.
+static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURY_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Some fifty frames' worth of what a frame retires (some 20,000 slot
+/// references).
+const BURY_MOST: u64 = 1_000_000;
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
@@ -9629,6 +9716,32 @@ struct Presenter {
 /// line at the top of the picture (`menu.rs`).
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Logs how even the frames since the last line were: the median, the 95th
+/// and 99th percentile and the longest interval between presents, and how
+/// many took over 50 and over 100 ms (a frame rate of 30 with every frame
+/// at 33 ms plays smoothly; one with frames of 20 and 80 ms stutters).
+/// Port of VIctory-NVIDIA 9fed897 (author shawn).
+fn frame_times_line(intervals: &mut Vec<f32>) {
+    if intervals.is_empty() {
+        return;
+    }
+    intervals.sort_unstable_by(f32::total_cmp);
+    let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
+    let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+    tracing::info!(
+        target: "victory_gpu::frame_times",
+        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
+        intervals.len(),
+        at(0.5),
+        at(0.95),
+        at(0.99),
+        intervals[intervals.len() - 1],
+        over(50.0),
+        over(100.0)
+    );
+    intervals.clear();
+}
+
 struct Meter {
     since: std::time::Instant,
     frames: u32,
@@ -9636,6 +9749,10 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// The last present counted, and the intervals between presents since
+    /// the last frame-rate line, in ms: what the average hides (stutter).
+    last: std::time::Instant,
+    intervals: Vec<f32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -9650,6 +9767,8 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            last: now,
+            intervals: Vec::new(),
             caption: None,
         }
     }
@@ -9661,6 +9780,9 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        let now = std::time::Instant::now();
+        self.intervals.push(now.duration_since(self.last).as_secs_f32() * 1000.0);
+        self.last = now;
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -9674,6 +9796,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        frame_times_line(&mut self.intervals);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();

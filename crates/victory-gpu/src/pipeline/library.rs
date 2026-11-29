@@ -553,12 +553,25 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
 /// A pipeline's name in the library: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
+    let parts = [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]);
+    // One contiguous input lets BLAKE3 hash multiple short shader chunks in
+    // parallel. Keep the original streaming path for large pipeline descriptions.
+    let size = parts.clone().try_fold(0usize, |n, p| n.checked_add(8)?.checked_add(p.len()));
+    let mut hash = blake3::Hasher::new();
+    if let Some(size) = size.filter(|&n| n <= 8 * blake3::CHUNK_LEN) {
+        let mut frame = Vec::with_capacity(size);
+        for part in parts {
+            frame.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            frame.extend_from_slice(part);
+        }
+        hash.update(&frame);
+    } else {
+        for part in parts {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
     }
-    h.finalize().to_hex()[..32].to_owned()
+    hash.finalize().to_hex()[..32].to_owned()
 }
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
@@ -618,15 +631,56 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// As [`save`], from a worker while more pipelines are still queued.
+///
+/// Every save serialises the whole library (over a gigabyte once it is warm)
+/// and, while it does, holds off every store; in the middle of a burst of new
+/// pipelines (a new area, a cutscene) that is exactly when the title is
+/// waiting on them, and the write competes with texture streaming for the
+/// disk. Saves in a burst are kept to one every `VICTORY_LIBRARY_SAVE_BUSY_S`
+/// seconds (default 180; 20 as before); the save when the queue runs dry and
+/// the one at exit are as they were.
+pub(crate) fn save_while_busy() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        let secs = std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180);
+        std::time::Duration::from_secs(secs)
+    });
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            // The first busy save of the run waits a full interval too.
+            None => {
+                *last = Some(std::time::Instant::now());
+                return;
+            }
+            Some(t) if t.elapsed() < every => return,
+            _ => *last = Some(std::time::Instant::now()),
+        }
+    }
+    save(false);
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
+///
+/// Under host memory pressure ([`crate::residency::pressured`]) the interval
+/// is `SAVE_EVERY_PRESSURED` instead: the serialised library (over a gigabyte
+/// once warm) is written through the PC's memory, and on a 32 GB PC that ran
+/// pressured for a whole session (log of 2026-11-27, commit headroom 3.4 GB)
+/// those pages pushed the title's own out, and its threads stalled on page
+/// faults. The save at exit (`now`) is unchanged, so nothing made is lost
+/// unless the process ends without one.
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        let every = if crate::residency::pressured() { SAVE_EVERY_PRESSURED } else { SAVE_EVERY };
+        if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -834,9 +888,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn library_names_preserve_the_length_framing_at_the_buffer_limit() {
+        // One compute stage plus four u64 lengths and the seven-byte kind.
+        const OVERHEAD: usize = 4 * 8 + 7;
+        for size in [8191, 8192, 8193] {
+            let shader = vec![0x5a; size - OVERHEAD];
+            let mut expected = blake3::Hasher::new();
+            for part in [b"compute".as_slice(), &[], shader.as_slice(), &[]] {
+                expected.update(&(part.len() as u64).to_le_bytes());
+                expected.update(part);
+            }
+            assert_eq!(name("compute", &[], &[&shader], ""), expected.finalize().to_hex()[..32]);
+        }
+    }
+
+    #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
         let a = name("graphics", b"root", &[b"vs", b"ps"], "state");
-        assert_eq!(a, name("graphics", b"root", &[b"vs", b"ps"], "state"));
+        // A name from the previous writer must still load from disk.
+        assert_eq!(a, "9402d2bc73e94e1548e2a550a55f878f");
         assert_ne!(a, name("graphics", b"root", &[b"vs", b"ps2"], "state"));
         assert_ne!(a, name("graphics", b"root", &[b"vs", b"ps"], "state2"));
         assert_ne!(a, name("graphics", b"root2", &[b"vs", b"ps"], "state"));

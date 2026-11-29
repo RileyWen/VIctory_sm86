@@ -77,3 +77,12 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# The published build (`cargo build --profile dist --locked -p victory`): the whole program optimized as one unit,
+# minutes to build, so the everyday release build stays as it is. Build it with `-C target-cpu=x86-64-v3`
+# (`scripts\build-dist.ps1`): the title's own code needs AVX2, FMA and BMI instructions anyway.
+# Another fork measured this pair at 22.65 -> 23.70 fps with no source change (i7-12700KF, 2026-11-28).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
