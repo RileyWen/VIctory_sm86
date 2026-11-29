@@ -1389,7 +1389,6 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
-    pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -1404,7 +1403,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>>,
+    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -1615,7 +1614,6 @@ type Note = (String, Option<(u64, u64)>);
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
-    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -2778,68 +2776,6 @@ enum Step {
     Placed(place::Placed),
 }
 
-/// A pooled mapped buffer used by [`HostList::upload`].
-struct ListUpload {
-    buffer: ID3D12Resource,
-    data: usize,
-    size: u64,
-    shared: bool,
-}
-// SAFETY: D3D12 resources are free-threaded; the persistent mapping is
-// exclusively written by the owning list while checked out, and returned
-// only when no other reference remains (`references(&u.buffer) == 1`).
-unsafe impl Send for ListUpload {}
-
-const LIST_UPLOAD_MAX_BUCKET: u64 = 16 << 20;
-const LIST_UPLOAD_POOL_LIMIT: u64 = 64 << 20;
-const LIST_UPLOAD_POOL_PRESSURED: u64 = 16 << 20;
-
-static LIST_UPLOAD_POOL: Mutex<(Vec<ListUpload>, u64)> = Mutex::new((Vec::new(), 0));
-
-fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> {
-    let alloc_size = size.max(64 << 10).next_power_of_two();
-    if alloc_size <= LIST_UPLOAD_MAX_BUCKET {
-        let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = pool.0.iter().position(|u| u.shared == shared && u.size == alloc_size) {
-            let item = pool.0.swap_remove(pos);
-            pool.1 = pool.1.saturating_sub(item.size);
-            return Some(item);
-        }
-    }
-    let make_size = if alloc_size <= LIST_UPLOAD_MAX_BUCKET { alloc_size } else { size };
-    let (buffer, data) = if shared { host.shared_buffer(make_size)? } else { host.upload_buffer(make_size)? };
-    name(&buffer, || format!("list upload {make_size:#x}"));
-    Some(ListUpload { buffer, data: data as usize, size: make_size, shared })
-}
-
-fn give_list_uploads(uploads: Vec<ListUpload>) {
-    if uploads.is_empty() {
-        return;
-    }
-    let limit = if crate::residency::pressured() {
-        LIST_UPLOAD_POOL_PRESSURED
-    } else {
-        LIST_UPLOAD_POOL_LIMIT
-    };
-    let mut dropped = Vec::new();
-    {
-        let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        for u in uploads {
-            if u.size <= LIST_UPLOAD_MAX_BUCKET
-                && references(&u.buffer) == 1
-                && pool.1.saturating_add(u.size) <= limit
-            {
-                pool.1 += u.size;
-                pool.0.push(u);
-            } else {
-                dropped.push(u);
-            }
-        }
-    }
-    // Drop any excess or externally referenced buffers outside the pool mutex.
-    drop(dropped);
-}
-
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2848,8 +2784,6 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
-    /// Pooled per-copy upload buffers returned to [`LIST_UPLOAD_POOL`] when dropped.
-    pooled_uploads: Vec<ListUpload>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
     /// Title textures whose upload the list's prelude records if the check at
@@ -2874,7 +2808,7 @@ struct Deferred {
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    textures: std::collections::HashSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2914,15 +2848,6 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
-    /// Holds a pooled upload buffer until the list is reset and returns it to
-    /// [`LIST_UPLOAD_POOL`] on drop.
-    fn hold_pooled_upload(&mut self, upload: ListUpload) {
-        ALIVE[6].fetch_add(1, Ordering::Relaxed);
-        ALIVE[7].fetch_add(upload.size, Ordering::Relaxed);
-        self.upload_bytes += upload.size;
-        self.pooled_uploads.push(upload);
-    }
-
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
@@ -2934,13 +2859,8 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        // Drop `copies` first so `Step::Fill(_, _, _, Some(FillTo::Buffer(..)))`
-        // releases its local clones before `give_list_uploads` checks `references == 1`.
-        self.copies.clear();
-        let count = self.uploads.len() + self.pooled_uploads.len();
         give_chunks(std::mem::take(&mut self.plane_uploads));
-        give_list_uploads(std::mem::take(&mut self.pooled_uploads));
-        ALIVE[6].fetch_sub(count as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -4734,7 +4654,6 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -4765,7 +4684,6 @@ impl Host {
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
-                list6,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -5031,10 +4949,6 @@ impl Host {
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     for (shadow, ranges) in &dirty {
-                        let is_whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
-                        if !is_whole && ranges.is_empty() {
-                            continue;
-                        }
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
                         };
@@ -5047,36 +4961,22 @@ impl Host {
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let joins = rehash_runs() || own.is_some();
-                        let (runs, sorted) = if is_whole {
-                            (vec![shadow.card_run(0, usize::MAX)], true)
+                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            vec![shadow.card_run(0, usize::MAX)]
                         } else {
                             // (In order: the next of the same piece, of the
                             // tens of thousands there are, says nothing.)
                             let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            let mut sorted = true;
                             for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
                                 match runs.last_mut() {
-                                    Some(last) if joins && run.first >= last.first && run.first <= last.first + last.pieces => {
-                                        last.pieces = last.pieces.max(run.first + run.pieces - last.first);
-                                        last.to = last.to.max(run.to);
-                                    }
-                                    Some(last) => {
-                                        if run.first < last.first {
-                                            sorted = false;
-                                        }
-                                        runs.push(run);
-                                    }
-                                    None => runs.push(run),
+                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                                    _ => runs.push(run),
                                 }
                             }
-                            (runs, sorted)
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins && !sorted {
-                            crate::shadow::joined_piece_runs(runs)
-                        } else {
                             runs
                         };
+                        // The same pieces in fewer passes (`rehash_runs`).
+                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -7256,32 +7156,24 @@ impl HostList {
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
-        self.transition_copy(&copy, wanted)
-    }
-
-    /// As [`HostList::transition`], taking an already resolved `copy` and
-    /// skipping `Arc::clone` on repeated uses in the same list.
-    pub(crate) fn transition_copy(
-        &self,
-        copy: &std::sync::Arc<crate::resource::HostTexture>,
-        wanted: u32,
-    ) -> Option<(&'static ID3D12Resource, u32)> {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
-        let key = std::sync::Arc::as_ptr(copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, current, _)) = states.get_mut(&key) {
-            let before = std::mem::replace(current, wanted);
-            if before != wanted {
+        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((wanted, wanted, copy));
                 self.changed_something();
+                None
             }
-            (before != wanted).then_some((texture, before))
-        } else {
-            states.insert(key, (wanted, wanted, copy.clone()));
-            self.changed_something();
-            None
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                if before != wanted {
+                    self.changed_something();
+                }
+                (before != wanted).then_some((texture, before))
+            }
         }
     }
 
@@ -7713,7 +7605,6 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
-                && deferred.pooled_uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -7876,14 +7767,15 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset and recycled via [`LIST_UPLOAD_POOL`].
+    /// reset.
+    ///
+    /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let shared = card_steps::stage() > 1;
-        let upload = take_list_upload(host, size, shared)?;
-        let out = (upload.buffer.clone(), upload.data as *mut u8);
-        self.deferred().hold_pooled_upload(upload);
-        Some(out)
+        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        name(&buffer, || format!("list upload {size:#x}"));
+        self.deferred().hold_upload(buffer.clone(), size);
+        Some((buffer, data))
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
@@ -9145,52 +9037,28 @@ impl Batch {
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
-            {
-                let j = crate::watch::read_journal();
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
-            }
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = !crate::watch::kept() && spans.len() > 1;
+        let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_chunks(
-            due.len(),
-            move |i| due[i].refresh(),
-            spans.len(),
-            32,
-            move |start, end| {
-                let mut need = [0usize; 32];
-                let mut need_len = 0usize;
-                let mut skipped = 0u64;
-                if many {
-                    let j = crate::watch::read_journal();
-                    for (offset, (shadow, from, to)) in spans[start..end].iter().enumerate() {
-                        if shadow.nothing_new_in(&j, *from, *to - *from) {
-                            skipped += 1;
-                        } else {
-                            need[need_len] = start + offset;
-                            need_len += 1;
-                        }
-                    }
-                } else {
-                    for idx in start..end {
-                        need[need_len] = idx;
-                        need_len += 1;
-                    }
-                }
-                if skipped > 0 {
-                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                }
-                for &idx in &need[..need_len] {
-                    let (shadow, from, to) = &spans[idx];
-                    Self::update(shadow, *from, *to);
-                }
-            },
-        );
+        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+            // The textures first: they are the longer pieces.
+            let Some(i) = i.checked_sub(due.len()) else {
+                due[i].refresh();
+                return;
+            };
+            let (shadow, from, to) = &spans[i];
+            if many && shadow.nothing_new(*from, *to - *from) {
+                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Self::update(shadow, *from, *to);
+        });
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -9312,16 +9180,13 @@ impl Batch {
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            {
-                let j = crate::watch::read_journal();
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
-            }
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = !crate::watch::kept() && self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -9341,42 +9206,16 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
+                // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                let many = refreshes.len() > FEW;
-                crate::shadow::wide_chunks(
-                    0,
-                    |_| {},
-                    refreshes.len(),
-                    32,
-                    move |start, end| {
-                        let mut need = [0usize; 32];
-                        let mut need_len = 0usize;
-                        let mut skipped = 0u64;
-                        if many {
-                            let j = crate::watch::read_journal();
-                            for (offset, (shadow, from, to)) in refreshes[start..end].iter().enumerate() {
-                                if shadow.nothing_new_in(&j, *from, *to - *from) {
-                                    skipped += 1;
-                                } else {
-                                    need[need_len] = start + offset;
-                                    need_len += 1;
-                                }
-                            }
-                        } else {
-                            for idx in start..end {
-                                need[need_len] = idx;
-                                need_len += 1;
-                            }
-                        }
-                        if skipped > 0 {
-                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                        }
-                        for &idx in &need[..need_len] {
-                            let (shadow, from, to) = &refreshes[idx];
-                            Self::update(shadow, *from, *to);
-                        }
-                    },
-                );
+                crate::shadow::wide_each(refreshes.len(), move |i| {
+                    let (shadow, from, to) = &refreshes[i];
+                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    Self::update(shadow, *from, *to);
+                });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
@@ -11449,57 +11288,6 @@ mod spare {
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
     }
-}
-
-#[cfg(test)]
-mod list_upload_tests {
-    use super::{LIST_UPLOAD_POOL, LIST_UPLOAD_POOL_LIMIT, give_list_uploads, take_list_upload};
-    use windows::core::Interface;
-
-    #[test]
-    fn list_upload_pool_recycles_sole_refs_and_respects_budget() {
-        let Some(host) = super::host() else { return };
-        // Clear any leftover entries from other tests in this process.
-        {
-            let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            pool.0.clear();
-            pool.1 = 0;
-        }
-        // Sole reference returns to pool and is recycled for matching size/kind.
-        let u = take_list_upload(host, 200 << 10, false).expect("list upload");
-        assert_eq!(u.size, 256 << 10);
-        let raw = u.buffer.as_raw();
-        give_list_uploads(vec![u]);
-        let recycled = take_list_upload(host, 200 << 10, false).expect("recycled upload");
-        assert_eq!(recycled.buffer.as_raw(), raw);
-        drop(recycled);
-
-        // Extra reference prevents recycling so shared mappings cannot be aliased.
-        let held = take_list_upload(host, 512 << 10, true).expect("shared list upload");
-        let held_raw = held.buffer.as_raw();
-        let extra = held.buffer.clone();
-        give_list_uploads(vec![held]);
-        {
-            let pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(pool.0.iter().all(|x| x.buffer.as_raw() != held_raw));
-        }
-        drop(extra);
-
-        // Returning buffers beyond LIST_UPLOAD_POOL_LIMIT stays bounded.
-        let mut many = Vec::new();
-        for _ in 0..5 {
-            many.push(take_list_upload(host, LIST_UPLOAD_MAX_TEST, false).expect("16 MiB upload"));
-        }
-        give_list_uploads(many);
-        {
-            let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(pool.1 <= LIST_UPLOAD_POOL_LIMIT);
-            pool.0.clear();
-            pool.1 = 0;
-        }
-    }
-
-    const LIST_UPLOAD_MAX_TEST: u64 = 16 << 20;
 }
 
 #[cfg(test)]

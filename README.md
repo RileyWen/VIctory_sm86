@@ -78,14 +78,13 @@ automatic NVIDIA SDK downloader is deliberately left out; install Streamline you
   `TITLE_NO_TUNE=1` skips the pool tuning); modes 5 and 6 raise the game to High priority. NVIDIA's files are
   checked for, never downloaded.
 - **Fixes and frame-time work from [foxhound](https://github.com/readmet3xt-lab/foxhound)** (a sibling fork of the
-  same base): the submitting and refresh threads take fewer locks and allocations (batched descriptor copies and
-  retirements, pooled list-upload buffers, rehashed card ranges in one pass); a write fault on a block another
-  thread is opening no longer asks Windows whether it is writable; plane uploads read without the runtime's mapping
-  lock first; CPU-written linear planes are uploaded only when they changed; retired objects are dropped by a
-  thread of their own; places of one host copy next to each other are read into the card's buffer by one copy; no
-  texture room within 256 MB of the card's budget; allocation refusals are named in the log. The log now has a
-  frame-time line each second (median, p95, p99, longest, frames over 50 and 100 ms). The XAsync status race, the
-  shader-cache key for `VICTORY_LOOPS_WAVE`/`VICTORY_LDS_FIRST_INIT`, and the pipeline-name hashing are theirs too.
+  same base): a write fault on a block another thread is opening no longer asks Windows whether it is writable;
+  plane uploads read without the runtime's mapping lock first; CPU-written linear planes are uploaded only when
+  they changed; retired objects are dropped by a thread of their own; places of one host copy next to each other
+  are read into the card's buffer by one copy; no texture room within 256 MB of the card's budget; allocation
+  refusals are named in the log. The log now has a frame-time line each second (median, p95, p99, longest, frames
+  over 50 and 100 ms). The XAsync status race, the shader-cache key for
+  `VICTORY_LOOPS_WAVE`/`VICTORY_LDS_FIRST_INIT`, and the pipeline-name hashing are theirs too.
 
 ## What you need
 
@@ -297,9 +296,9 @@ commit and its author.
   `victory play`, window/input controls, PS5 pads, the stats panel in every build and the open-water fix. The
   NVIDIA SDK downloader from that fork is not included.
 - **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** and its contributors (Dilim0n,
-  Jineggegg, tv7, and the authors of the ports it carries): the descriptor and upload batching, the write-fault and
-  plane-upload fixes, the XAsync status race, the shader-cache keys, the pipeline-name hashing, the card-memory and
-  card-step work, and the frame-time line. The FSR work and the C# launcher of that fork are not included.
+  Jineggegg, tv7, and the authors of the ports it carries): the write-fault and plane-upload fixes, the XAsync
+  status race, the shader-cache keys, the pipeline-name hashing, the card-memory and card-step work, and the
+  frame-time line. The FSR work and the C# launcher of that fork are not included.
 - **[sdli1995/dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86)** (MIT) makes DLSS Frame Generation
   run on RTX 30 and 20; its release is loaded at run time from a folder you supply, and nothing of it is here.
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a folder you supply.
