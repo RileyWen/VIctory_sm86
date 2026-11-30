@@ -500,7 +500,14 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 }
 
 /// Batched [`retire_resource`]: acquires `RETIRED` once for the whole batch.
+#[allow(dead_code)]
 pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
+    retire_resources_from(&mut objects);
+}
+
+/// Drains `objects` into the retirement queue under a single `RETIRED` lock,
+/// preserving the caller's `Vec` capacity for reuse across descriptor tables.
+pub(crate) fn retire_resources_from(objects: &mut Vec<ID3D12Resource>) {
     if objects.is_empty() {
         return;
     }
@@ -508,7 +515,7 @@ pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
-        drop(objects);
+        objects.clear();
         return;
     }
     RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
@@ -1389,6 +1396,9 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached `ID3D12GraphicsCommandList6` interface for `DispatchMesh` without
+    /// per-draw COM `QueryInterface`.
+    pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -1614,6 +1624,7 @@ type Note = (String, Option<(u64, u64)>);
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -4681,9 +4692,11 @@ impl Host {
                     ),
                 );
             }
+            let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                list6,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),

@@ -977,11 +977,13 @@ pub(crate) fn constant_slots_batch(
         }
     };
     if slots.len() < 256 {
+        let mut retired = Vec::new();
         for &(heap, index, gpu, size) in slots {
             if let Some(host) = lookup(heap) {
-                host.constant_at(index, buffer, gpu, size);
+                host.constant_at_retiring(index, buffer, gpu, size, &mut retired);
             }
         }
+        crate::host::retire_resources_from(&mut retired);
         return;
     }
     let mut buckets: [Vec<(usize, u32, u64, u32)>; 8] = std::array::from_fn(|_| Vec::new());
@@ -989,11 +991,13 @@ pub(crate) fn constant_slots_batch(
         buckets[item.1 as usize / 4 % 8].push(item);
     }
     crate::land::each_under(8, &|part| {
+        let mut retired = Vec::new();
         for &(heap, index, gpu, size) in &buckets[part] {
             if let Some(host) = lookup(heap) {
-                host.constant_at(index, buffer, gpu, size);
+                host.constant_at_retiring(index, buffer, gpu, size, &mut retired);
             }
         }
+        crate::host::retire_resources_from(&mut retired);
     });
 }
 
