@@ -9125,8 +9125,11 @@ impl Batch {
         check_nothing_new: bool,
     ) {
         thread_local! {
-            static SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<usize>)> =
-                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            // Use `Cell::take`/`set` (never `RefCell::borrow_mut`) because
+            // `Self::update` -> `take_all` -> `wide_each` can recursively drain
+            // another `update_span_chunk` job on the same worker thread.
+            static SCRATCH: std::cell::Cell<(Vec<(usize, usize)>, Vec<usize>)> =
+                const { std::cell::Cell::new((Vec::new(), Vec::new())) };
         }
         if !check_nothing_new {
             for (shadow, from, to) in &spans[span_from..span_to] {
@@ -9135,36 +9138,36 @@ impl Batch {
             return;
         }
         let mut local_skipped = 0usize;
-        SCRATCH.with_borrow_mut(|(batch_ranges, dirty)| {
-            let mut idx = span_from;
-            while idx < span_to {
-                let shadow = &spans[idx].0;
-                let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-                let mut end = idx + 1;
-                while end < span_to && std::sync::Arc::as_ptr(&spans[end].0) as usize == ptr {
-                    end += 1;
-                }
-                if end - idx == 1 {
-                    let (_, from, to) = &spans[idx];
-                    if shadow.nothing_new(*from, *to - *from) {
-                        local_skipped += 1;
-                    } else {
-                        Self::update(shadow, *from, *to);
-                    }
-                } else {
-                    batch_ranges.clear();
-                    for &(_, from, to) in &spans[idx..end] {
-                        batch_ranges.push((from, to));
-                    }
-                    local_skipped += shadow.filter_nothing_new(batch_ranges, dirty);
-                    for &d in dirty.iter() {
-                        let (_, from, to) = &spans[idx + d];
-                        Self::update(shadow, *from, *to);
-                    }
-                }
-                idx = end;
+        let (mut batch_ranges, mut dirty) = SCRATCH.take();
+        let mut idx = span_from;
+        while idx < span_to {
+            let shadow = &spans[idx].0;
+            let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+            let mut end = idx + 1;
+            while end < span_to && std::sync::Arc::as_ptr(&spans[end].0) as usize == ptr {
+                end += 1;
             }
-        });
+            if end - idx == 1 {
+                let (_, from, to) = &spans[idx];
+                if shadow.nothing_new(*from, *to - *from) {
+                    local_skipped += 1;
+                } else {
+                    Self::update(shadow, *from, *to);
+                }
+            } else {
+                batch_ranges.clear();
+                for &(_, from, to) in &spans[idx..end] {
+                    batch_ranges.push((from, to));
+                }
+                local_skipped += shadow.filter_nothing_new(&batch_ranges, &mut dirty);
+                for &d in &dirty {
+                    let (_, from, to) = &spans[idx + d];
+                    Self::update(shadow, *from, *to);
+                }
+            }
+            idx = end;
+        }
+        SCRATCH.set((batch_ranges, dirty));
         if local_skipped > 0 {
             FLUSHES[2].fetch_add(local_skipped as u64, Ordering::Relaxed);
         }
