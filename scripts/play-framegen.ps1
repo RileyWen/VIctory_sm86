@@ -54,7 +54,8 @@ switch ($Mode) {
 $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR }
       elseif (Test-Path (Join-Path $repo 'nvidia-sdk\Streamline\bin\x64\sl.interposer.dll')) { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
       else { 'C:\sdk\streamline-sdk-v2.14.16\bin\x64' }
-$victory = Join-Path $repo 'target\release\victory.exe'
+$build = if (Test-Path (Join-Path $repo 'target\dist\victory.exe')) { 'dist' } else { 'release' }
+$victory = Join-Path $repo "target\$build\victory.exe"
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
 $isWin11 = [Environment]::OSVersion.Version.Build -ge 22000
 $hagsOff = ($hags -eq 1) -or ($null -eq $hags -and -not $isWin11)
@@ -79,9 +80,10 @@ if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'The game is
 
 # 2. Saves backup, verified file by file.
 if (-not $NoBackup) {
-    $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
+    $victoryHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+    $src = Join-Path $victoryHome 'data\7952987A'
     if (Test-Path $src) {
-        $root = if (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
+        $root = if ($env:VICTORY_HOME) { Join-Path $victoryHome 'save-backups' } elseif (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
         New-Item -ItemType Directory -Force $root | Out-Null
         Copy-Item $src $dst -Recurse -Force
@@ -145,4 +147,4 @@ if ($Mode -in @('5', '6')) {
     }
     Write-Host 'Extreme: the game process goes to High priority once it starts.'
 }
-& (Join-Path $PSScriptRoot 'play-VIctory_sm86.ps1') -Exe $gameExe -Build release @opts
+& (Join-Path $PSScriptRoot 'play-VIctory_sm86.ps1') -Exe $gameExe -Build $build @opts

@@ -12,9 +12,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
 
-/// Pipelines a process makes before another takes its place: the compiler's
-/// and the translations' memory goes with it.
-const AT_ONCE: usize = 40;
+/// Default pipelines a process makes before another takes its place:
+/// `VICTORY_WARM_BATCH` overrides (1..=4000, bounded by Windows' 32 KiB
+/// command-line limit). Larger batches avoid repeated D3D12 init and
+/// re-scanning the shader/pipeline books on high-RAM hosts.
+const AT_ONCE: usize = 400;
+
+fn batch_size() -> usize {
+    std::env::var("VICTORY_WARM_BATCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(AT_ONCE, |n| n.clamp(1, 4000))
+}
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
@@ -84,7 +93,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
+    let batch = batch_size();
+    let chunks: Vec<&[usize]> = all.chunks(batch).collect();
     let next = AtomicUsize::new(0);
     let book_failed = AtomicBool::new(false);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize, 0usize));
@@ -228,14 +238,11 @@ enum WorkerStop {
 fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<WorkerStop>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
-        use std::os::windows::process::CommandExt;
-        const IDLE_PRIORITY_CLASS: u32 = 0x40;
         Command::new(exe)
             .args(["warm", "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
     let Ok(mut process) = spawned else { return (these.len(), None) };

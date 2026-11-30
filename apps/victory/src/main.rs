@@ -15,6 +15,26 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
+#[cfg(all(windows, agility_sdk))]
+#[repr(transparent)]
+pub struct D3d12SdkPath(*const u8);
+
+#[cfg(all(windows, agility_sdk))]
+// SAFETY: points to a `'static` null-terminated byte string literal.
+unsafe impl Sync for D3d12SdkPath {}
+
+/// DirectX 12 Agility SDK version (matches `nvidia-sdk/D3D12/D3D12Core.dll` 1.620.2).
+#[cfg(all(windows, agility_sdk))]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKVersion: u32 = 620;
+
+/// Relative path from `victory.exe` to the bundled Agility SDK runtime DLLs.
+#[cfg(all(windows, agility_sdk))]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKPath: D3d12SdkPath = D3d12SdkPath(c".\\D3D12\\".as_ptr().cast::<u8>());
+
 use std::path::PathBuf;
 
 use anyhow::Result;

@@ -254,18 +254,26 @@ pub fn make(
             entries.insert(n, bytes.to_vec());
         }
     });
-    let mut read = |hash: &[u8; 32]| {
+    let mut shader_cache: HashMap<(u8, [u8; 32]), Arc<Shader>> = HashMap::new();
+    let mut load_shader = |stage_id: u8, hash: &[u8; 32]| -> Option<Arc<Shader>> {
+        let key = (stage_id, *hash);
+        if let Some(cached) = shader_cache.get(&key) {
+            return Some(Arc::clone(cached));
+        }
+        let stage = STAGES.get(usize::from(stage_id))?;
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
         file.seek(SeekFrom::Start(at)).ok()?;
         file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
+        let shader = super::shader(stage, &bytes);
+        shader_cache.insert(key, Arc::clone(&shader));
+        Some(shader)
     };
     for n in which {
         let Some(entry) = entries.get(n) else { break };
         each(*n, None);
         let began = std::time::Instant::now();
-        let Some((shaders, g)) = parse(entry, &mut read) else { break };
+        let Some((shaders, g)) = parse(entry, &mut load_shader) else { break };
         let made = HostPipeline::new(&shaders, g.as_deref()).is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
@@ -275,7 +283,7 @@ pub fn make(
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    load_shader: &mut impl FnMut(u8, &[u8; 32]) -> Option<Arc<Shader>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
@@ -286,7 +294,7 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        shaders.push(load_shader(head[0], &hash)?);
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
