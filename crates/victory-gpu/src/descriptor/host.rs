@@ -23,6 +23,154 @@ fn raw_view_clamp() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
 }
 
+/// Compact 1-bit-per-slot allocator for dynamic descriptor ranges.
+/// Packs 262,144 slots into 32 KiB (L1d-resident) and scans 64 slots per word.
+struct DynamicBitmap {
+    cursor: usize,
+    len: usize,
+    bits: Vec<u64>,
+}
+
+impl DynamicBitmap {
+    fn new(len: usize) -> Self {
+        let mut bits = vec![0u64; len.div_ceil(64)];
+        let rem = len % 64;
+        if rem != 0 {
+            if let Some(last) = bits.last_mut() {
+                *last = !0u64 << rem;
+            }
+        }
+        Self { cursor: 0, len, bits }
+    }
+
+    fn is_taken(&self, idx: usize) -> Option<bool> {
+        (idx < self.len).then(|| (self.bits[idx / 64] >> (idx % 64)) & 1 != 0)
+    }
+
+    fn set_range(&mut self, start: usize, n: usize) {
+        let mut pos = start;
+        let end = start + n;
+        while pos < end {
+            let word_idx = pos / 64;
+            let bit_off = pos % 64;
+            let take = (64 - bit_off).min(end - pos);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit_off };
+            self.bits[word_idx] |= mask;
+            pos += take;
+        }
+    }
+
+    fn clear_range(&mut self, start: usize, n: usize) -> u32 {
+        let mut pos = start.min(self.len);
+        let end = start.saturating_add(n).min(self.len);
+        let mut freed = 0u32;
+        while pos < end {
+            let word_idx = pos / 64;
+            let bit_off = pos % 64;
+            let take = (64 - bit_off).min(end - pos);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit_off };
+            let w = &mut self.bits[word_idx];
+            freed += (*w & mask).count_ones();
+            *w &= !mask;
+            pos += take;
+        }
+        freed
+    }
+
+    fn find_run(&self, start: usize, limit: usize, n: usize) -> Option<usize> {
+        if start >= limit || limit - start < n {
+            return None;
+        }
+        let mut pos = start;
+        let mut run = 0usize;
+        while pos < limit {
+            let word_idx = pos / 64;
+            let bit_off = pos % 64;
+            let avail = (64 - bit_off).min(limit - pos);
+            let w = self.bits[word_idx];
+            if bit_off == 0 && avail == 64 {
+                if w == 0 {
+                    run += 64;
+                    if run >= n {
+                        return Some(pos + 64 - run);
+                    }
+                    pos += 64;
+                    continue;
+                }
+                if w == u64::MAX {
+                    run = 0;
+                    pos += 64;
+                    continue;
+                }
+            }
+            let mut cur = pos;
+            let mut rem = avail;
+            let mut s = w >> bit_off;
+            while rem > 0 {
+                let zeros = (s.trailing_zeros() as usize).min(rem);
+                if zeros > 0 {
+                    run += zeros;
+                    if run >= n {
+                        return Some(cur + zeros - run);
+                    }
+                    cur += zeros;
+                    rem -= zeros;
+                    if rem == 0 {
+                        break;
+                    }
+                    s >>= zeros;
+                }
+                let ones = ((!s).trailing_zeros() as usize).min(rem);
+                run = 0;
+                cur += ones;
+                rem -= ones;
+                if ones < 64 {
+                    s >>= ones;
+                }
+            }
+            pos += avail;
+        }
+        None
+    }
+
+    fn alloc(&mut self, n: usize) -> Option<usize> {
+        if n == 0 || n > self.len {
+            return None;
+        }
+        if n == 1 {
+            let start_word = self.cursor / 64;
+            let start_bit = self.cursor % 64;
+            let first_mask = if start_bit == 0 { 0 } else { (1u64 << start_bit) - 1 };
+            let w0 = self.bits[start_word] | first_mask;
+            if w0 != u64::MAX {
+                let bit = (!w0).trailing_zeros() as usize;
+                let idx = start_word * 64 + bit;
+                self.bits[start_word] |= 1u64 << bit;
+                self.cursor = (idx + 1) % self.len;
+                return Some(idx);
+            }
+            for word_idx in (start_word + 1..self.bits.len()).chain(0..=start_word) {
+                let w = self.bits[word_idx];
+                if w != u64::MAX {
+                    let bit = (!w).trailing_zeros() as usize;
+                    let idx = word_idx * 64 + bit;
+                    self.bits[word_idx] |= 1u64 << bit;
+                    self.cursor = (idx + 1) % self.len;
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
+        let second_end = self.cursor.saturating_add(n - 1).min(self.len);
+        let found = self
+            .find_run(self.cursor, self.len, n)
+            .or_else(|| self.find_run(0, second_end, n))?;
+        self.set_range(found, n);
+        self.cursor = (found + n) % self.len;
+        Some(found)
+    }
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -82,6 +230,12 @@ impl Slots {
     }
 }
 
+/// Cache-line aligned striped lock so neighbouring descriptor slots do not
+/// share a 64-byte cache line (Windows `Mutex<()>` is an 8-byte `SRWLOCK`, so
+/// 8 consecutive locks otherwise collide on the same line under parallel sync).
+#[repr(align(64))]
+struct AlignedLock(Mutex<()>);
+
 /// The record each slot of a heap was last made from, and a lock for every
 /// few hundredth of the slots: whoever makes a slot holds its lock, and no
 /// other.
@@ -92,7 +246,7 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: [Mutex<()>; Self::LOCKS],
+    locks: Box<[AlignedLock; Self::LOCKS]>,
 }
 
 impl Made {
@@ -101,12 +255,15 @@ impl Made {
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        Made {
+            keys,
+            locks: Box::new([const { AlignedLock(Mutex::new(())) }; Self::LOCKS]),
+        }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks[index as usize % Self::LOCKS].0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -174,8 +331,9 @@ pub(crate) struct HostHeap {
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// (by lists not yet reset), packed 64 slots per word so 262,144 slots
+    /// fit in 32 KiB (L1d) instead of 256 KiB.
+    next: Mutex<DynamicBitmap>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1795,7 +1953,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).is_taken((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2089,7 +2247,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new(DynamicBitmap::new(extra as usize)),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2268,34 +2426,12 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
-        let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { guard.alloc(n as usize) } else { None };
         let Some(first) = found else {
             if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
@@ -2309,9 +2445,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + first as u32)
     }
 
@@ -3507,12 +3641,28 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let given = guard.clear_range(at as usize, n as usize);
+        if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        }
+    }
+
+    /// Releases many dynamic ranges of this host heap under a single lock.
+    pub(crate) fn release_batch(&self, id: u64, ranges: &[(u32, u32)]) {
+        if id != self.id || ranges.is_empty() {
+            return;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = 0u32;
+        for &(first, n) in ranges {
+            if let Some(at) = first.checked_sub(self.count) {
+                given += guard.clear_range(at as usize, n as usize);
+            }
+        }
+        if given > 0 {
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -3549,35 +3699,48 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
-                    return None;
+            let next_at = 2 * views.made.len() as u32;
+            let (made_at, made_twin, made_stride, made_kept, made_listed) = match views.made.entry(words) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let m = e.get();
+                    (m.at, m.twin, m.stride_word, m.kept.clone(), m.listed)
                 }
-                let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let stride_word = view_stride_word(&view);
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
-            }
-            let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let view = super::view_at(words[1], words[2])?;
+                    // (A constant buffer's bytes are copied for each draw.)
+                    if next_at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    let twin = twinned(&view);
+                    let slot_main = D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: views.start + next_at as usize * views.step,
+                    };
+                    let slot_twin = D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: views.start + (next_at + 1) as usize * views.step,
+                    };
+                    let kept = make_twinned(&view, slot_main, Some(slot_twin))?;
+                    let stride_word = view_stride_word(&view);
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    let kept_clone = kept.clone();
+                    v.insert(ListView { view, at: next_at, twin, stride_word, kept, listed });
+                    (next_at, twin, stride_word, kept_clone, listed)
+                }
+            };
+            self.copy_from(index, views.slot(made_at));
+            if made_twin && twins {
+                self.copy_from(self.raw + index, views.slot(made_at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
-            self.write_stride(index, made.stride_word);
-            self.keep(index, made.kept.clone());
-            Some(made.listed)
+            self.write_stride(index, made_stride);
+            self.keep(index, made_kept);
+            Some(made_listed)
         })
     }
 
@@ -7103,5 +7266,39 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+
+    #[test]
+    fn dynamic_bitmap_alloc_wrap_cross_word_and_release() {
+        let mut bm = DynamicBitmap::new(130);
+        // Single-slot allocations and cross-word boundaries.
+        let a = bm.alloc(1).unwrap();
+        assert_eq!(a, 0);
+        let b = bm.alloc(63).unwrap();
+        assert_eq!(b, 1);
+        let c = bm.alloc(65).unwrap();
+        assert_eq!(c, 64);
+        assert_eq!(bm.is_taken(128), Some(true));
+        assert_eq!(bm.is_taken(129), Some(false));
+        assert_eq!(bm.is_taken(130), None);
+        // Only slot 129 left: asking for 2 must fail, asking for 1 succeeds.
+        assert_eq!(bm.alloc(2), None);
+        assert_eq!(bm.alloc(1), Some(129));
+        assert_eq!(bm.alloc(1), None);
+
+        // Free two ranges across word boundaries and verify exact freed count.
+        assert_eq!(bm.clear_range(60, 10), 10);
+        // Clearing already-free bits returns 0.
+        assert_eq!(bm.clear_range(60, 10), 0);
+        // Wrap-around allocation must find the freed 10-slot run spanning words 0..1.
+        assert_eq!(bm.alloc(10), Some(60));
+        assert_eq!(bm.alloc(1), None);
+
+        // Free from 0..10 and 125..130: non-contiguous (cannot wrap across end).
+        assert_eq!(bm.clear_range(0, 5), 5);
+        assert_eq!(bm.clear_range(125, 10), 5); // clamped to len=130
+        assert_eq!(bm.alloc(6), None);
+        assert_eq!(bm.alloc(5), Some(125));
+        assert_eq!(bm.alloc(5), Some(0));
     }
 }

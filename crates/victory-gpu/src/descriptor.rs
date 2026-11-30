@@ -868,6 +868,7 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
@@ -875,6 +876,35 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(id, first, n);
+    }
+}
+
+/// Gives back a batch of `(heap, id, first, n)` dynamic slot ranges under a
+/// single `SHADER_HEAPS` read lock and one `HostHeap::next` lock per contiguous
+/// `(heap, id)` run.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: &[(usize, u64, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let (heap, id, _, _) = items[i];
+        ranges.clear();
+        let mut end = i;
+        while end < items.len() && items[end].0 == heap && items[end].1 == id {
+            ranges.push((items[end].2, items[end].3));
+            end += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(id, &ranges);
+        }
+        i = end;
     }
 }
 
@@ -897,6 +927,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn constant_slot(
     heap: usize,
     index: u32,
@@ -911,6 +942,59 @@ pub(crate) fn constant_slot(
     {
         host.constant_at(index, buffer, gpu, size);
     }
+}
+
+/// Makes a batch of `(heap, index, gpu, size)` constant buffer slots under a
+/// single `SHADER_HEAPS` read lock, pre-resolving host heaps once and bucketing
+/// by `index / 4 % 8` so each worker iterates only its own slots in order.
+#[cfg(windows)]
+pub(crate) fn constant_slots_batch(
+    slots: &[(usize, u32, u64, u32)],
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut resolved: Vec<(usize, &host::HostHeap)> = Vec::new();
+    for &(heap, ..) in slots {
+        if !resolved.iter().any(|&(h, _)| h == heap)
+            && heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps stay live while `heaps` read guard is held.
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            resolved.push((heap, host));
+        }
+    }
+    if resolved.is_empty() {
+        return;
+    }
+    let lookup = |heap: usize| -> Option<&host::HostHeap> {
+        if resolved.len() == 1 {
+            (resolved[0].0 == heap).then_some(resolved[0].1)
+        } else {
+            resolved.iter().find(|&&(h, _)| h == heap).map(|&(_, host)| host)
+        }
+    };
+    if slots.len() < 256 {
+        for &(heap, index, gpu, size) in slots {
+            if let Some(host) = lookup(heap) {
+                host.constant_at(index, buffer, gpu, size);
+            }
+        }
+        return;
+    }
+    let mut buckets: [Vec<(usize, u32, u64, u32)>; 8] = std::array::from_fn(|_| Vec::new());
+    for &item in slots {
+        buckets[item.1 as usize / 4 % 8].push(item);
+    }
+    crate::land::each_under(8, &|part| {
+        for &(heap, index, gpu, size) in &buckets[part] {
+            if let Some(host) = lookup(heap) {
+                host.constant_at(index, buffer, gpu, size);
+            }
+        }
+    });
 }
 
 #[cfg(windows)]

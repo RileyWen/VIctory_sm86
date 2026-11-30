@@ -726,11 +726,129 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed: AVX2
+/// 16-lane parallel mixing over 128 bytes at a time on x86-64 CPUs with AVX2
+/// (falling back to four scalar lanes of folded multiplications elsewhere).
+/// (Not cryptographic; only used in-memory for change detection.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was checked above.
+        return unsafe { digest_avx2(bytes) };
+    }
+    digest_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn digest_avx2(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+
+    const K: [u64; 8] = [
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x8ebc_6af0_9c88_c6e3,
+        0x5899_65cc_7537_4cc3,
+        0x1d8e_4e27_c47d_124f,
+        0xeb44_acca_b455_d165,
+        0x9e37_79b9_7f4a_7c15,
+        0xc2b2_ae3d_27d4_eb4f,
+    ];
+    let fold = |a: u64, b: u64| {
+        let p = u128::from(a) * u128::from(b);
+        p as u64 ^ (p >> 64) as u64
+    };
+
+    // SAFETY: AVX2 intrinsics; pointers stay strictly within `bytes`.
+    unsafe {
+        let s0 = _mm256_set_epi64x(K[3] as i64, K[2] as i64, K[1] as i64, K[0] as i64);
+        let s1 = _mm256_set_epi64x(K[7] as i64, K[6] as i64, K[5] as i64, K[4] as i64);
+        let s2 = _mm256_set_epi64x(K[1] as i64, K[4] as i64, K[7] as i64, K[2] as i64);
+        let s3 = _mm256_set_epi64x(K[5] as i64, K[0] as i64, K[3] as i64, K[6] as i64);
+
+        let mut acc0 = s0;
+        let mut acc1 = s1;
+        let mut acc2 = s2;
+        let mut acc3 = s3;
+
+        let mut ptr = bytes.as_ptr();
+        let end = ptr.add(bytes.len() & !127);
+        while ptr < end {
+            let d0 = _mm256_loadu_si256(ptr.cast());
+            let d1 = _mm256_loadu_si256(ptr.add(32).cast());
+            let d2 = _mm256_loadu_si256(ptr.add(64).cast());
+            let d3 = _mm256_loadu_si256(ptr.add(96).cast());
+
+            let x0 = _mm256_xor_si256(d0, s0);
+            let x1 = _mm256_xor_si256(d1, s1);
+            let x2 = _mm256_xor_si256(d2, s2);
+            let x3 = _mm256_xor_si256(d3, s3);
+
+            let p0 = _mm256_mul_epu32(x0, _mm256_srli_epi64::<32>(x0));
+            let p1 = _mm256_mul_epu32(x1, _mm256_srli_epi64::<32>(x1));
+            let p2 = _mm256_mul_epu32(x2, _mm256_srli_epi64::<32>(x2));
+            let p3 = _mm256_mul_epu32(x3, _mm256_srli_epi64::<32>(x3));
+
+            // Rotate each 64-bit accumulator lane by 1 bit so block order matters,
+            // then mix cross-lane swapped data + 64-bit product.
+            acc0 = _mm256_or_si256(_mm256_slli_epi64::<1>(acc0), _mm256_srli_epi64::<63>(acc0));
+            acc1 = _mm256_or_si256(_mm256_slli_epi64::<1>(acc1), _mm256_srli_epi64::<63>(acc1));
+            acc2 = _mm256_or_si256(_mm256_slli_epi64::<1>(acc2), _mm256_srli_epi64::<63>(acc2));
+            acc3 = _mm256_or_si256(_mm256_slli_epi64::<1>(acc3), _mm256_srli_epi64::<63>(acc3));
+
+            acc0 = _mm256_add_epi64(_mm256_add_epi64(acc0, _mm256_shuffle_epi32::<0x4E>(d0)), p0);
+            acc1 = _mm256_add_epi64(_mm256_add_epi64(acc1, _mm256_shuffle_epi32::<0x4E>(d1)), p1);
+            acc2 = _mm256_add_epi64(_mm256_add_epi64(acc2, _mm256_shuffle_epi32::<0x4E>(d2)), p2);
+            acc3 = _mm256_add_epi64(_mm256_add_epi64(acc3, _mm256_shuffle_epi32::<0x4E>(d3)), p3);
+
+            ptr = ptr.add(128);
+        }
+
+        let mut raw = [0u64; 16];
+        _mm256_storeu_si256(raw.as_mut_ptr().cast(), acc0);
+        _mm256_storeu_si256(raw.as_mut_ptr().add(4).cast(), acc1);
+        _mm256_storeu_si256(raw.as_mut_ptr().add(8).cast(), acc2);
+        _mm256_storeu_si256(raw.as_mut_ptr().add(12).cast(), acc3);
+
+        let mut lanes = [
+            fold(raw[0] ^ K[0], raw[4] ^ K[1]) ^ fold(raw[8] ^ K[2], raw[12] ^ K[3]),
+            fold(raw[1] ^ K[4], raw[5] ^ K[5]) ^ fold(raw[9] ^ K[6], raw[13] ^ K[7]),
+            fold(raw[2] ^ K[1], raw[6] ^ K[3]) ^ fold(raw[10] ^ K[5], raw[14] ^ K[7]),
+            fold(raw[3] ^ K[0], raw[7] ^ K[2]) ^ fold(raw[11] ^ K[4], raw[15] ^ K[6]),
+        ];
+
+        // Process the trailing < 128 bytes with the scalar step so every tail
+        // byte is folded into `lanes`.
+        let rest = &bytes[bytes.len() & !127..];
+        let mut step = |block: &[u8; 64]| {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                let a = u64::from_le_bytes(block[16 * i..16 * i + 8].try_into().unwrap());
+                let b = u64::from_le_bytes(block[16 * i + 8..16 * i + 16].try_into().unwrap());
+                *lane = fold(a ^ K[4 + i], b ^ *lane)
+                    .wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41))
+                    ^ b;
+            }
+        };
+        let mut tail_blocks = rest.chunks_exact(64);
+        for block in &mut tail_blocks {
+            step(block.try_into().unwrap());
+        }
+        let rem = tail_blocks.remainder();
+        if !rem.is_empty() {
+            let mut last = [0u8; 64];
+            last[..rem.len()].copy_from_slice(rem);
+            step(&last);
+        }
+
+        let len = bytes.len() as u64;
+        let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
+        let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len)
+            ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
+        Digest(u128::from(low) << 64 | u128::from(high))
+    }
+}
+
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -2837,5 +2955,38 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+
+    #[test]
+    fn digest_detects_single_bit_length_and_order_changes() {
+        use super::digest;
+        // Test all boundary lengths around 64/128-byte blocks (both scalar and AVX2 paths).
+        for &len in &[0usize, 1, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 4096] {
+            let mut buf = vec![0u8; len];
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = ((i * 31 + 17) & 0xff) as u8;
+            }
+            let base = digest(&buf);
+            assert_eq!(base, digest(&buf), "deterministic for len={len}");
+            if len > 0 {
+                // Flip first, middle, and last byte individually.
+                for pos in [0, len / 2, len - 1] {
+                    buf[pos] ^= 0x01;
+                    assert_ne!(digest(&buf), base, "bit flip at {pos}/{len} must change digest");
+                    buf[pos] ^= 0x01;
+                }
+            }
+        }
+        // Zero buffers of different lengths must differ.
+        assert_ne!(digest(&[0u8; 128]), digest(&[0u8; 256]));
+        assert_ne!(digest(&[0u8; 128]), digest(&[0u8; 129]));
+        // Block order sensitivity (non-commutativity) on 256-byte AVX2 input.
+        let mut a = vec![0u8; 256];
+        a[0..128].fill(0x11);
+        a[128..256].fill(0x22);
+        let mut b = vec![0u8; 256];
+        b[0..128].fill(0x22);
+        b[128..256].fill(0x11);
+        assert_ne!(digest(&a), digest(&b), "swapping 128B blocks must change digest");
     }
 }

@@ -179,7 +179,41 @@ pub struct Layout {
     /// Byte offsets inside a block for each coordinate, per axis.
     /// Empty for linear and unsupported modes.
     pattern: &'static SwizzlePattern,
+    /// Per-mip column runs and uniform chunk size for [`Layout::walk`],
+    /// computed lazily on the first `detile`/`tile` call so repeated refreshes
+    /// avoid per-call heap allocations and column-address recomputation.
+    row_runs: CachedRuns,
 }
+
+#[derive(Debug, Clone)]
+struct RowRuns {
+    runs: Vec<(usize, usize, usize)>,
+    chunk_size: Option<usize>,
+}
+
+#[derive(Debug, Default)]
+struct CachedRuns(std::sync::OnceLock<Vec<RowRuns>>);
+
+impl Clone for CachedRuns {
+    fn clone(&self) -> Self {
+        match self.0.get() {
+            Some(v) => {
+                let cell = std::sync::OnceLock::new();
+                let _ = cell.set(v.clone());
+                Self(cell)
+            }
+            None => Self::default(),
+        }
+    }
+}
+
+impl PartialEq for CachedRuns {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedRuns {}
 
 type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
@@ -341,6 +375,7 @@ impl Layout {
             first_tail_mip: d.mips,
             mips,
             pattern: &EMPTY_PATTERN,
+            row_runs: CachedRuns::default(),
         }
     }
 
@@ -523,6 +558,7 @@ impl Layout {
             first_tail_mip,
             mips,
             pattern,
+            row_runs: CachedRuns::default(),
         }
     }
 
@@ -710,28 +746,46 @@ impl Layout {
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
-        if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
-                }
+        // Precomputed once per layout and reused across slices and refreshes.
+        let cached = if !linear {
+            let all = self.row_runs.0.get_or_init(|| {
+                self.mips
+                    .iter()
+                    .map(|mip| {
+                        let mip_bytes = mip.width as usize * n;
+                        let mut runs = Vec::new();
+                        let mut first_linear = 0;
+                        let mut first_tiled = self.column(mip, 0) as usize;
+                        for x in 1..mip.width {
+                            let offset = self.column(mip, x) as usize;
+                            let at = x as usize * n;
+                            if offset != first_tiled + (at - first_linear) {
+                                runs.push((first_tiled, first_linear, at - first_linear));
+                                first_tiled = offset;
+                                first_linear = at;
+                            }
+                        }
+                        runs.push((first_tiled, first_linear, mip_bytes - first_linear));
+                        let (body, _) = runs.split_at(runs.len().saturating_sub(1));
+                        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
+                            body.iter()
+                                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+                        });
+                        RowRuns { runs, chunk_size }
+                    })
+                    .collect()
+            });
+            Some(&all[mip as usize])
+        } else {
+            None
+        };
+        let (body, last, chunk_size) = match cached {
+            Some(entry) => {
+                let (body, last) = entry.runs.split_at(entry.runs.len().saturating_sub(1));
+                (body, last, entry.chunk_size)
             }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
-        }
-        // A mip can end partway through the last run. Check the other runs
-        // once so each row can copy them as fixed-size chunks.
-        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-            body.iter()
-                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-        });
+            None => (&[][..], &[][..], None),
+        };
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;

@@ -121,8 +121,10 @@ struct Card {
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
-    /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    /// the card, after each submission that declares some. Stored with its
+    /// cached GPU virtual address in a `OnceLock` so hot paths read it without
+    /// locking or COM refcount churn.
+    before: std::sync::OnceLock<(ID3D12Resource, u64)>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -773,8 +775,10 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+    if bytes >= 512 << 10 {
+        let threads = (wide_threads() + 1).max(2);
+        let chunk = bytes.div_ceil(threads).clamp(128 << 10, WIDE_JOB);
+        wide(copy_jobs_sized(copies, chunk));
         return;
     }
     for (src, dst, len) in copies {
@@ -1786,6 +1790,97 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     });
 }
 
+/// Calls `work` with every number under `n`, claiming one item at a time so
+/// heavy, uneven items (such as texture refreshes/detiling) are never bundled
+/// onto a single worker thread.
+pub(crate) fn wide_each_one(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    let threads = (wide_threads() + 1).min(n);
+    if threads < 2 {
+        for i in 0..n {
+            work(i);
+        }
+        return;
+    }
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next, work) = (next.clone(), work.clone());
+            Box::new(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    work(i);
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
+/// Runs two queues in a single worker dispatch without an intervening barrier:
+/// heavy single items (`0..singles`, claimed 1 at a time) first, then lighter
+/// items (`0..chunks`, claimed in contiguous subranges).
+pub(crate) fn wide_each_and_chunks(
+    singles: usize,
+    chunks: usize,
+    single_work: impl Fn(usize) + Send + Sync + 'static,
+    chunk_work: impl Fn(usize, usize) + Send + Sync + 'static,
+) {
+    let total = singles + chunks;
+    if total == 0 {
+        return;
+    }
+    let threads = (wide_threads() + 1).min(total);
+    if threads < 2 {
+        for i in 0..singles {
+            single_work(i);
+        }
+        if chunks > 0 {
+            chunk_work(0, chunks);
+        }
+        return;
+    }
+    let chunk = if chunks == 0 { 1 } else { (chunks / (threads * 4)).clamp(1, 32) };
+    let next_single = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let next_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let single_work = Arc::new(single_work);
+    let chunk_work = Arc::new(chunk_work);
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next_single, next_chunk) = (next_single.clone(), next_chunk.clone());
+            let (single_work, chunk_work) = (single_work.clone(), chunk_work.clone());
+            Box::new(move || {
+                if singles > 0 {
+                    loop {
+                        let i = next_single.fetch_add(1, Ordering::Relaxed);
+                        if i >= singles {
+                            break;
+                        }
+                        single_work(i);
+                    }
+                }
+                if chunks > 0 {
+                    loop {
+                        let from = next_chunk.fetch_add(chunk, Ordering::Relaxed);
+                        if from >= chunks {
+                            break;
+                        }
+                        let to = (from + chunk).min(chunks);
+                        chunk_work(from, to);
+                    }
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
 /// Calls `work(from, to)` for contiguous subranges covering `0..n` across the
 /// worker threads and the calling thread.
 pub(crate) fn wide_chunks(n: usize, work: impl Fn(usize, usize) + Send + Sync + 'static) {
@@ -1839,6 +1934,11 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    copy_jobs_sized(copies, WIDE_JOB)
+}
+
+fn copy_jobs_sized(copies: Vec<(usize, usize, usize)>, target: usize) -> Vec<Job> {
+    let target = target.max(64 << 10);
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -1857,11 +1957,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (target - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= target {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -2929,7 +3029,7 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            if card.before.get().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
@@ -3312,6 +3412,12 @@ impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
+    }
+
+    /// Cached GPU virtual address of `self.buffer` (offset 0 of the host buffer).
+    #[inline]
+    pub(crate) fn buffer_gpu(&self) -> u64 {
+        self.gpu - self.place.as_ref().map_or(0, |p| p.1)
     }
 
     /// The title memory the copy is of: its start and length.
@@ -4580,7 +4686,7 @@ impl Shadow {
             }
             return self.copy(from, to);
         };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let whole = !known && card.before.get().is_none();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -4742,8 +4848,15 @@ impl Shadow {
     /// card side's bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = card.before.get().map(|(res, _)| res.clone());
         Some((&card.staging, before, card.size))
+    }
+
+    /// Lock-free GPU virtual address of the card copy's "before" hash buffer,
+    /// if created.
+    #[inline]
+    pub(crate) fn card_before_gpu(&self) -> Option<u64> {
+        self.card.as_ref()?.before.get().map(|&(_, va)| va)
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -4755,15 +4868,19 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
-        let mut before = card.before.lock().unwrap_or_else(|e| e.into_inner());
-        if before.is_some() {
+        if card.before.get().is_some() {
             return false;
         }
-        *before = make(card.size);
-        if before.is_some() {
+        let Some(res) = make(card.size) else {
+            return false;
+        };
+        // SAFETY: a live buffer just created.
+        let va = unsafe { res.GetGPUVirtualAddress() };
+        if card.before.set((res, va)).is_ok() {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            return true;
         }
-        before.is_some()
+        false
     }
 
     /// The declared range `[address, end)` as the compare on the card
@@ -4976,7 +5093,7 @@ impl Shadow {
         if card {
             shadow.card = Some(Card {
                 staging: none(),
-                before: Mutex::default(),
+                before: std::sync::OnceLock::new(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -5133,7 +5250,7 @@ mod land_tests {
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
             staging: buffer,
-            before: Mutex::default(),
+            before: std::sync::OnceLock::new(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
@@ -5606,7 +5723,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 );
                 let card = Card {
                     staging: buffer,
-                    before: Mutex::default(),
+                    before: std::sync::OnceLock::new(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
@@ -5835,7 +5952,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
-        before: Mutex::default(),
+        before: std::sync::OnceLock::new(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
@@ -5925,7 +6042,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
                 staging: buffer,
-                before: Mutex::default(),
+                before: std::sync::OnceLock::new(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
