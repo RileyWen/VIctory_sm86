@@ -59,6 +59,15 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        if self.written_flat_valid {
+            if before != 0
+                && let Ok(idx) = self.written_flat.binary_search_by_key(&page, |&(p, _)| p)
+            {
+                self.written_flat[idx].1 = now;
+            } else {
+                self.written_flat_valid = false;
+            }
+        }
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -72,12 +81,92 @@ impl Journal {
         before
     }
 
+    /// Rebuilds the contiguous sorted mirror of `written` so submission-wide
+    /// `nothing_new` / `asked` / `writes` queries binary-search a flat slice
+    /// instead of chasing BTreeMap node pointers.
+    fn rebuild_flat(&mut self) {
+        self.written_flat.clear();
+        self.written_flat.extend(self.written.iter().map(|(&p, &w)| (p, w)));
+        self.written_flat_valid = true;
+    }
+
+    /// Returns the sorted slice of `(page, write)` entries in `first..last`
+    /// when the flat mirror is current.
+    #[inline]
+    fn range_slice(&self, first: usize, last: usize) -> Option<&[(usize, u64)]> {
+        if !self.written_flat_valid {
+            return None;
+        }
+        let lo = self.written_flat.partition_point(|&(p, _)| p < first);
+        let tail = &self.written_flat[lo..];
+        // Most ranges have 0 or very few written pages; scan short tails before
+        // paying a second binary search.
+        let mut hi = 0;
+        while hi < tail.len() && hi < 8 && tail[hi].0 < last {
+            hi += 1;
+        }
+        if hi == 8 && hi < tail.len() && tail[hi].0 < last {
+            hi += tail[hi..].partition_point(|&(p, _)| p < last);
+        }
+        Some(&tail[..hi])
+    }
+
+    /// Collects `(page, write)` entries in `first..last` in page order.
+    #[inline]
+    fn range_vec(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        match self.range_slice(first, last) {
+            Some(slice) => slice.to_vec(),
+            None => self.written.range(first..last).map(|(&p, &w)| (p, w)).collect(),
+        }
+    }
+
     /// The parts of `page` written by an asking after `taken`.
     fn parts_since(&self, page: usize, taken: u64) -> u16 {
         match self.parts.get(&page) {
             Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
             None => WHOLE,
         }
+    }
+}
+
+#[cfg(test)]
+mod flat_written_tests {
+    use super::*;
+
+    #[test]
+    fn flat_written_snapshot_matches_btree_across_updates_and_invalidations() {
+        let mut j = Journal {
+            written: BTreeMap::new(),
+            written_flat: Vec::new(),
+            written_flat_valid: true,
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        };
+        for p in [10usize, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 100, 101] {
+            j.note(p, WHOLE, (p as u64) * 2);
+        }
+        assert!(!j.written_flat_valid);
+        j.rebuild_flat();
+        assert!(j.written_flat_valid);
+
+        // Existing-page update keeps flat mirror valid in place.
+        j.note(15, WHOLE, 999);
+        assert!(j.written_flat_valid);
+
+        for (a, b) in [(0, 5), (0, 10), (10, 11), (10, 21), (12, 100), (15, 16), (99, 200), (200, 300)] {
+            let expected: Vec<(usize, u64)> = j.written.range(a..b).map(|(&p, &w)| (p, w)).collect();
+            assert_eq!(j.range_slice(a, b).unwrap(), expected.as_slice(), "range {a}..{b}");
+            assert_eq!(j.range_vec(a, b), expected, "range_vec {a}..{b}");
+        }
+
+        // Brand-new page invalidates flat mirror and range_vec falls back cleanly.
+        j.note(50, WHOLE, 777);
+        assert!(!j.written_flat_valid);
+        assert!(j.range_slice(0, 100).is_none());
+        let expected: Vec<(usize, u64)> = j.written.range(10..60).map(|(&p, &w)| (p, w)).collect();
+        assert_eq!(j.range_vec(10, 60), expected);
     }
 }
 
@@ -124,6 +213,11 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Contiguous sorted mirror of `written` built at the end of `ask_once` /
+    /// `ask_ahead` so thousands of per-submission `nothing_new` queries avoid
+    /// pointer-chasing through `BTreeMap`.
+    written_flat: Vec<(usize, u64)>,
+    written_flat_valid: bool,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -147,6 +241,8 @@ struct Journal {
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
+    written_flat: Vec::new(),
+    written_flat_valid: true,
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -384,6 +480,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
+    }
+    if !j.written_flat_valid {
+        j.rebuild_flat();
     }
 }
 
@@ -647,6 +746,9 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    if !j.written_flat_valid {
+        j.rebuild_flat();
+    }
     let kept = !ahead.is_empty();
     j.kept = kept;
     KEPT.store(kept, std::sync::atomic::Ordering::Release);
@@ -728,7 +830,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
     ahead_holds(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+        .then(|| (j.ahead_asked, j.range_vec(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -744,7 +846,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> { j.range_vec(first, last) };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| ahead_holds(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -841,8 +943,13 @@ fn nothing_new_in(j: &Journal, known: bool, first: usize, last: usize, base: usi
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
+        return false;
+    }
+    match j.range_slice(first, last) {
+        Some(slice) => slice.iter().all(|&(page, write)| write <= taken[page - first].max(ranged)),
+        None => j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged)),
+    }
 }
 
 /// Checks a batch of spans `(from, to, ranged)` belonging to one host copy
@@ -3432,6 +3539,8 @@ mod parts_tests {
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
             written: BTreeMap::new(),
+            written_flat: Vec::new(),
+            written_flat_valid: true,
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,

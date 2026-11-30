@@ -5494,14 +5494,24 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
 /// Answers a thread remembers: 2-way set-associative (512 sets x 2 ways = 1024
-/// entries) to reduce hash conflict misses on hot buffer pairs.
+/// entries) for exact `(address, len)` asks, preceded by an 8-entry MRU range
+/// cache for non-overlapped buffers (catching tens of thousands of sub-range
+/// views into large heap buffers without touching `BUFFERS` or hashing).
 const FOUND_SETS: usize = 512;
+const FOUND_RANGE_SLOTS: usize = 8;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
 type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
 
+/// A non-overlapped buffer span `(start, end, changed, weak)` in `BUFFERS`.
+type FoundRange = (u64, u64, u64, std::sync::Weak<Shadow>);
+
 thread_local! {
+    /// Inline 8-entry MRU range cache for non-overlapped buffers.
+    static FOUND_RANGES: std::cell::RefCell<[FoundRange; FOUND_RANGE_SLOTS]> = const {
+        std::cell::RefCell::new([const { (0, 0, 0, std::sync::Weak::new()) }; FOUND_RANGE_SLOTS])
+    };
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
     /// ask: the same buffers are asked about draw after draw, from five
     /// threads, each time through the map's lock and a dozen of its nodes
@@ -5523,22 +5533,42 @@ fn found_set(address: u64, len: u64) -> usize {
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
-    let idx = found_set(address, len);
-    let shadow = FOUND.with(|f| {
-        let mut f = f.borrow_mut();
-        let set = f.get_mut(idx)?;
-        if (set[0].0, set[0].1, set[0].2) == (address, len, changed) {
-            return set[0].3.upgrade();
-        }
-        if (set[1].0, set[1].1, set[1].2) == (address, len, changed) {
-            let hit = set[1].3.upgrade();
-            if hit.is_some() {
-                set.swap(0, 1);
+    let req_end = address.checked_add(len.max(1))?;
+    let hit = FOUND_RANGES.with(|r| {
+        let mut r = r.borrow_mut();
+        for i in 0..FOUND_RANGE_SLOTS {
+            let e = &r[i];
+            if e.2 == changed && e.0 <= address && req_end <= e.1 {
+                let s = e.3.upgrade();
+                if s.is_some() && i > 0 {
+                    r.swap(0, i);
+                }
+                return s;
             }
-            return hit;
         }
         None
-    })?;
+    });
+    let shadow = match hit {
+        Some(s) => s,
+        None => {
+            let idx = found_set(address, len);
+            FOUND.with(|f| {
+                let mut f = f.borrow_mut();
+                let set = f.get_mut(idx)?;
+                if (set[0].0, set[0].1, set[0].2) == (address, len, changed) {
+                    return set[0].3.upgrade();
+                }
+                if (set[1].0, set[1].1, set[1].2) == (address, len, changed) {
+                    let hit = set[1].3.upgrade();
+                    if hit.is_some() {
+                        set.swap(0, 1);
+                    }
+                    return hit;
+                }
+                None
+            })?
+        }
+    };
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     // On x86-64, `Weak::upgrade`'s LOCK CMPXCHG is already a full hardware
@@ -5548,6 +5578,25 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(Ordering::SeqCst);
     (BUFFERS_CHANGED.load(Ordering::Acquire) == changed).then_some(shadow)
+}
+
+/// Remembers a non-overlapped buffer span `(start, end)` in the MRU range cache.
+fn remember_range(start: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    FOUND_RANGES.with(|r| {
+        let mut r = r.borrow_mut();
+        let entry = (start, end, changed, Arc::downgrade(shadow));
+        for i in 0..FOUND_RANGE_SLOTS {
+            if r[i].0 == start && r[i].1 == end {
+                r[i] = entry;
+                if i > 0 {
+                    r.swap(0, i);
+                }
+                return;
+            }
+        }
+        r.rotate_right(1);
+        r[0] = entry;
+    });
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -5692,10 +5741,20 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((&(start, res_id), Entry { end: buf_end, shadow: Some(shadow) })) => {
                 if quick {
-                    // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+                    // Non-overlapped iff no later entry in `BUFFERS` starts before `buf_end`.
+                    let non_overlapped = map
+                        .range((std::ops::Bound::Excluded((start, res_id)), std::ops::Bound::Unbounded))
+                        .next()
+                        .is_none_or(|(&(next_start, _), _)| next_start >= *buf_end);
+                    if non_overlapped {
+                        remember_range(start, *buf_end, changed, shadow);
+                    } else {
+                        // (Nobody changes the map while this lock is held.)
+                        remember(address, len, changed, shadow);
+                    }
                 }
                 return Some(shadow.clone());
             }

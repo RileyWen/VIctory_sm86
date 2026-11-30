@@ -2868,6 +2868,53 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
+
+    /// Empties all deferred steps and releases held resources while retaining
+    /// container allocations for reuse on the next recording of this list.
+    fn clear(&mut self) {
+        if !self.plane_uploads.is_empty() {
+            give_chunks(std::mem::take(&mut self.plane_uploads));
+        }
+        if !self.uploads.is_empty() {
+            ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+            self.uploads.clear();
+        }
+        if self.upload_bytes != 0 {
+            ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+            self.upload_bytes = 0;
+        }
+        self.copies.clear();
+        if self.copies.capacity() > 16384 {
+            self.copies.shrink_to(4096);
+        }
+        self.prelude_uploads.clear();
+        self.kept.clear();
+        if self.kept.capacity() > 16384 {
+            self.kept.shrink_to(4096);
+        }
+        self.bound.clear();
+        self.refreshed.clear();
+        if self.refreshed.capacity() > 16384 {
+            self.refreshed.shrink_to(4096);
+        }
+        self.gpu_written.clear();
+        if self.gpu_written.capacity() > 16384 {
+            self.gpu_written.shrink_to(4096);
+        }
+        self.filled.clear();
+        if self.filled.capacity() > 16384 {
+            self.filled.shrink_to(4096);
+        }
+        self.textures.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
+        self.placed_written.clear();
+        self.placed_cbv = None;
+    }
 }
 
 impl Drop for Deferred {
@@ -7066,7 +7113,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8374,21 +8421,33 @@ pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::Build
 pub(crate) struct AddressHash(u64);
 
 impl std::hash::Hasher for AddressHash {
+    #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
-    fn write(&mut self, bytes: &[u8]) {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.write_u64(chunk);
+            bytes = &bytes[8..];
+        }
         for &b in bytes {
             self.write_usize(usize::from(b));
         }
     }
+    #[inline]
     fn write_usize(&mut self, n: usize) {
         let h = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.0 = h ^ (h >> 32);
     }
+    #[inline]
     fn write_u64(&mut self, n: u64) {
         self.write_usize(n as usize);
     }
+    #[inline]
     fn write_u32(&mut self, n: u32) {
         self.write_usize(n as usize);
     }

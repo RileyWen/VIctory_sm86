@@ -325,6 +325,12 @@ impl Made {
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// 64-byte aligned slot lock for dynamic descriptor slots (`index >= count`)
+/// so concurrent recording threads writing adjacent dynamic slots never suffer
+/// 4-way cache-line false sharing.
+#[repr(align(64))]
+struct DynamicKeptSlot(Mutex<Option<ID3D12Resource>>);
+
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
@@ -374,7 +380,14 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
+    /// Static slots (`0..count`) kept resource locks.
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Dynamic slots (`count..count+dynamic`) kept resource locks, 64B-aligned
+    /// to eliminate false sharing across concurrent recording threads.
+    kept_dynamic: Box<[DynamicKeptSlot]>,
+    /// Lock-free mirror of each slot's raw COM pointer (`0` for `None`) so
+    /// unchanged slots short-circuit without taking a lock or bouncing lines.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), packed 64 slots per word so 262,144 slots
     /// fit in 32 KiB (L1d) instead of 256 KiB.
@@ -2291,7 +2304,9 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept: (0..count).map(|_| Mutex::new(None)).collect(),
+            kept_dynamic: (0..extra).map(|_| DynamicKeptSlot(Mutex::new(None))).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new(DynamicBitmap::new(extra as usize)),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3322,11 +3337,15 @@ impl HostHeap {
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool)> {
-        self.kept
+        self.kept_raw
             .iter()
             .enumerate()
-            .filter_map(|(i, slot)| {
-                // (A lock to a slot: see `kept`.)
+            .filter_map(|(i, raw_atom)| {
+                let quick = raw_atom.load(std::sync::atomic::Ordering::Acquire);
+                if quick == 0 || !raws.contains(&quick) {
+                    return None;
+                }
+                let slot = self.kept_slot(i as u32)?;
                 let raw = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
                     windows::core::Interface::as_raw(r.as_ref()?) as usize
@@ -3780,7 +3799,7 @@ impl HostHeap {
             let next_at = 2 * views.made.len() as u32;
             let views_start = views.start;
             let views_step = views.step;
-            let made: &ListView = match views.made.entry(words) {
+            let made: &ListView = match views.made.entry(ListViewKey(words)) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => {
                     let view = super::view_at(words[1], words[2])?;
@@ -3952,34 +3971,54 @@ impl HostHeap {
         }
     }
 
+    #[inline]
+    fn kept_slot(&self, index: u32) -> Option<&Mutex<Option<ID3D12Resource>>> {
+        let idx = index as usize;
+        if idx < self.kept.len() {
+            Some(&self.kept[idx])
+        } else {
+            self.kept_dynamic.get(idx - self.kept.len()).map(|s| &s.0)
+        }
+    }
+
     /// Replaces slot `index`'s retained resource and returns the old one if it
     /// differed by raw COM pointer.
     fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
-        let slot = self.kept.get(index as usize)?;
         use windows::core::Interface;
-        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-        // The same again: nothing to retire.
-        if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+        let new_raw = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
+        if self.kept_raw.get(index as usize).is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire) == new_raw) {
             return None;
         }
+        let slot = self.kept_slot(index)?;
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        // The same again: nothing to retire.
+        if slot.as_ref().map_or(0, |r| Interface::as_raw(r) as usize) == new_raw {
+            return None;
+        }
+        self.kept_raw[index as usize].store(new_raw, std::sync::atomic::Ordering::Release);
         std::mem::replace(&mut *slot, resource)
     }
 
     /// As [`HostHeap::replace_kept`], taking a borrowed reference so matching
-    /// slots skip COM `AddRef`/`Release` completely.
+    /// slots skip COM `AddRef`/`Release` and the slot lock completely.
     fn replace_kept_ref(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
-        let slot = self.kept.get(index as usize)?;
         use windows::core::Interface;
-        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+        let new_raw = resource.map_or(0, |r| Interface::as_raw(r) as usize);
+        if self.kept_raw.get(index as usize).is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire) == new_raw) {
             return None;
         }
+        let slot = self.kept_slot(index)?;
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().map_or(0, |r| Interface::as_raw(r) as usize) == new_raw {
+            return None;
+        }
+        self.kept_raw[index as usize].store(new_raw, std::sync::atomic::Ordering::Release);
         std::mem::replace(&mut *slot, resource.cloned())
     }
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept_slot(index)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -4987,7 +5026,7 @@ fn buffer_srv(
             let start = unsafe {
                 host.device
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
+                shadow.buffer_gpu() + first * 4
             };
             if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7321,12 +7360,24 @@ struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListViewKey([u32; 3]);
+
+impl std::hash::Hash for ListViewKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let lo = u64::from(self.0[0]) | (u64::from(self.0[1]) << 32);
+        let hi = u64::from(self.0[2]).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        state.write_u64(lo ^ hi);
+    }
+}
+
 struct ListViews {
     recording: u64,
     _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made: std::collections::HashMap<ListViewKey, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl ListViews {
@@ -7361,7 +7412,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views.made.get(&ListViewKey(words)).map(|m| m.view.clone())
     })
 }
 
@@ -7369,7 +7420,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+            && let Some(made) = views.made.get_mut(&ListViewKey(words))
         {
             made.listed = listed;
         }

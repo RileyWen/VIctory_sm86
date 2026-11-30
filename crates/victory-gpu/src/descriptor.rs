@@ -1192,7 +1192,7 @@ struct Views {
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: std::collections::HashMap<Shape, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Entries of views that no resource releases (constant buffer views
     /// and views of placed memory that did not fit a record), oldest first,
     /// with the generation each was made at: past [`ownerless_cap`] the
@@ -1210,7 +1210,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shape_index: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ownerless: std::collections::VecDeque::new(),
 });
 
@@ -2435,7 +2435,7 @@ mod tests {
             by_resource: std::collections::BTreeMap::new(),
             free: Vec::new(),
             shapes: Vec::new(),
-            shape_index: std::collections::BTreeMap::new(),
+            shape_index: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ownerless: std::collections::VecDeque::new(),
         };
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
