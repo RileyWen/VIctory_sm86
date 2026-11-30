@@ -84,4 +84,4 @@ inherits = "release"
 # Another fork measured this pair at 22.65 -> 23.70 fps with no source change (i7-12700KF, 2026-11-28).
 [profile.dist]
 inherits = "release"
-lto = false
+lto = "thin"

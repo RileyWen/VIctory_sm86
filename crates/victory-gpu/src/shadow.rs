@@ -798,6 +798,10 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
+        if !shadow.has_pending.load(Ordering::Acquire) {
+            shadow.copy(from, to);
+            continue;
+        }
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
@@ -811,19 +815,39 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
 }
 
-/// Ranges in order, those that overlap or touch as one.
+/// Ranges in order, those that overlap or touch as one (in-place, zero extra allocation).
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    // (The sort that finds what is in order already: they come as a few
-    // stretches of tens of thousands in order, put behind one another.)
-    ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    if ranges.len() < 2 {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(to);
+        } else {
+            write += 1;
+            ranges[write] = (from, to);
         }
     }
-    out
+    ranges.truncate(write + 1);
+    ranges
+}
+
+#[cfg(test)]
+mod joined_tests {
+    use super::joined;
+
+    #[test]
+    fn joined_in_place_merges_overlaps_and_touches() {
+        assert_eq!(joined(vec![]), vec![]);
+        assert_eq!(joined(vec![(4, 8)]), vec![(4, 8)]);
+        assert_eq!(
+            joined(vec![(20, 30), (4, 8), (8, 12), (5, 7), (10, 15), (30, 32), (40, 44)]),
+            vec![(4, 15), (20, 32), (40, 44)]
+        );
+    }
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -4264,30 +4288,32 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let (mut at, mut bytes) = (from, 0);
-            for (a, e) in busy {
-                if a > at {
-                    bytes += self.update_free(at, a);
+        if self.has_pending.load(Ordering::Acquire) {
+            let mut busy: Vec<(usize, usize)> = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect();
+            if !busy.is_empty() {
+                // Around ranges shaders are writing: the gaps, each as below
+                // (in the world most submissions have such ranges; copying the
+                // gaps whole cost ~1 s per frame).
+                busy.sort_unstable();
+                let (mut at, mut bytes) = (from, 0);
+                for (a, e) in busy {
+                    if a > at {
+                        bytes += self.update_free(at, a);
+                    }
+                    at = at.max(e);
                 }
-                at = at.max(e);
+                if at < to {
+                    bytes += self.update_free(at, to);
+                }
+                return bytes;
             }
-            if at < to {
-                bytes += self.update_free(at, to);
-            }
-            return bytes;
         }
         self.update_free(from, to)
     }
@@ -4329,6 +4355,10 @@ impl Shadow {
     /// pushing indices that need [`Shadow::update`] into `out_dirty` and
     /// returning how many spans were skipped.
     pub(crate) fn filter_nothing_new(&self, spans: &[(usize, usize)], out_dirty: &mut Vec<usize>) -> usize {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<(usize, usize, u64)>, Vec<usize>, Vec<usize>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+        }
         out_dirty.clear();
         if self.place.is_some() {
             return spans.len();
@@ -4338,63 +4368,65 @@ impl Shadow {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let mut clipped = Vec::with_capacity(spans.len());
-        let mut batch_idx = Vec::with_capacity(spans.len());
-        let mut skipped = 0usize;
-        let pending = self
-            .has_pending
-            .load(Ordering::Acquire)
-            .then(|| self.pending.lock().unwrap_or_else(|e| e.into_inner()));
-        let has_ranged = self.has_ranged.load(Ordering::Acquire);
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let ranged_snap = if has_ranged {
-            *self.ranged.lock().unwrap_or_else(|e| e.into_inner())
-        } else {
-            [(0, 0, 0); 2]
-        };
-        for (i, &(addr, stop)) in spans.iter().enumerate() {
-            let (from, to) = (addr.max(start), stop.min(end));
-            if from >= to {
-                skipped += 1;
-                continue;
-            }
-            if let Some(p) = &pending
-                && p.iter().any(|&(a, e)| a < to && e > from)
-            {
-                out_dirty.push(i);
-                continue;
-            }
-            let r = if has_ranged {
-                ranged_snap.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        SCRATCH.with_borrow_mut(|(clipped, batch_idx, local_dirty)| {
+            clipped.clear();
+            batch_idx.clear();
+            local_dirty.clear();
+            let mut skipped = 0usize;
+            let pending = self
+                .has_pending
+                .load(Ordering::Acquire)
+                .then(|| self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+            let has_ranged = self.has_ranged.load(Ordering::Acquire);
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let ranged_snap = if has_ranged {
+                *self.ranged.lock().unwrap_or_else(|e| e.into_inner())
             } else {
-                0
+                [(0, 0, 0); 2]
             };
-            clipped.push((from, to, r));
-            batch_idx.push(i);
-        }
-        drop(pending);
-        if !clipped.is_empty() {
-            let mut local_dirty = Vec::new();
-            let batch_skipped = crate::watch::nothing_new_batch(start / PAGE, &copied, &clipped, &mut local_dirty);
-            skipped += batch_skipped;
-            #[cfg(feature = "diagnostics")]
-            if batch_skipped > 0 {
-                use crate::copystat::{C, add};
-                let mut di = 0usize;
-                for (bi, &(from, to, _)) in clipped.iter().enumerate() {
-                    if local_dirty.get(di) == Some(&bi) {
-                        di += 1;
-                    } else {
-                        add(C::Checked, (to - from) as u64);
-                        add(C::Unchanged, (to - from) as u64);
+            for (i, &(addr, stop)) in spans.iter().enumerate() {
+                let (from, to) = (addr.max(start), stop.min(end));
+                if from >= to {
+                    skipped += 1;
+                    continue;
+                }
+                if let Some(p) = &pending
+                    && p.iter().any(|&(a, e)| a < to && e > from)
+                {
+                    out_dirty.push(i);
+                    continue;
+                }
+                let r = if has_ranged {
+                    ranged_snap.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+                } else {
+                    0
+                };
+                clipped.push((from, to, r));
+                batch_idx.push(i);
+            }
+            drop(pending);
+            if !clipped.is_empty() {
+                let batch_skipped = crate::watch::nothing_new_batch(start / PAGE, &copied, clipped, local_dirty);
+                skipped += batch_skipped;
+                #[cfg(feature = "diagnostics")]
+                if batch_skipped > 0 {
+                    use crate::copystat::{C, add};
+                    let mut di = 0usize;
+                    for (bi, &(from, to, _)) in clipped.iter().enumerate() {
+                        if local_dirty.get(di) == Some(&bi) {
+                            di += 1;
+                        } else {
+                            add(C::Checked, (to - from) as u64);
+                            add(C::Unchanged, (to - from) as u64);
+                        }
                     }
                 }
+                for &bi in local_dirty.iter() {
+                    out_dirty.push(batch_idx[bi]);
+                }
             }
-            for bi in local_dirty {
-                out_dirty.push(batch_idx[bi]);
-            }
-        }
-        skipped
+            skipped
+        })
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -4548,7 +4580,11 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let runs = if again_at.is_empty() {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -4691,6 +4727,7 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
+            let (mut s0, mut s1, mut s2, mut s3) = (0u64, 0u64, 0u64, 0u64);
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
@@ -4702,22 +4739,37 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
+                let mut changed_bytes = 0u64;
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
+                    changed_bytes += len as u64;
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                s0 += n as u64;
                 if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    s1 += n as u64;
+                } else {
+                    s2 += changed_bytes;
+                    s3 += runs.len() as u64;
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
+            }
+            if s0 > 0 {
+                SEND[0].fetch_add(s0, Ordering::Relaxed);
+            }
+            if s1 > 0 {
+                SEND[1].fetch_add(s1, Ordering::Relaxed);
+            }
+            if s2 > 0 {
+                SEND[2].fetch_add(s2, Ordering::Relaxed);
+            }
+            if s3 > 0 {
+                SEND[3].fetch_add(s3, Ordering::Relaxed);
             }
         });
         to - from

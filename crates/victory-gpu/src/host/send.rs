@@ -109,6 +109,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
+    gpu: u64,
     size: u64,
 }
 
@@ -152,9 +153,12 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
+    // SAFETY: live upload buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     Some(Memory {
         buffer,
         data: data as usize,
+        gpu,
         size,
     })
 }
@@ -189,98 +193,137 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// Number of `[offset, word]` pairs staged in L1 cache before flushing to
+/// Write-Combined upload memory (`256 * 8 = 2 KiB`, 32 cache lines).
+const WC_STAGE_PAIRS: usize = 256;
+
+#[repr(align(64))]
+struct WcStage([[u32; 2]; WC_STAGE_PAIRS]);
+
+/// Packs `(offset, word)` pairs from `from` for each `(a, b)` in `short_runs`
+/// into an L1-resident staging buffer and flushes in 2 KiB sequential bursts
+/// to Write-Combined upload memory at `dst`.
+///
+/// # Safety
+/// Every `(a, b)` must lie within readable memory starting at `from` with
+/// `a % 4 == 0` and `(b - a) % 4 == 0`, and `dst` must have writable room for
+/// `sum((b - a) / 4)` `[u32; 2]` pairs.
+unsafe fn pack_pairs_wc(from: usize, short_runs: &[(usize, usize)], mut dst: *mut [u32; 2]) {
+    let mut stage = WcStage([[0, 0]; WC_STAGE_PAIRS]);
+    let mut filled = 0usize;
+    for &(a, b) in short_runs {
+        let mut offset = a;
+        while offset < b {
+            // SAFETY: caller guarantees `from + offset` is readable for 4 bytes.
+            let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+            stage.0[filled] = [offset as u32, word];
+            filled += 1;
+            if filled == WC_STAGE_PAIRS {
+                // SAFETY: caller guarantees `dst` has room for all pairs.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(stage.0.as_ptr(), dst, WC_STAGE_PAIRS);
+                    dst = dst.add(WC_STAGE_PAIRS);
+                }
+                filled = 0;
+            }
+            offset += 4;
+        }
+    }
+    if filled > 0 {
+        // SAFETY: caller guarantees `dst` has room for remaining `filled` pairs.
+        unsafe { std::ptr::copy_nonoverlapping(stage.0.as_ptr(), dst, filled) };
+    }
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize, usize, u64)>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let mut at = 0u64;
-    let mut copies = Vec::with_capacity(dirty.len());
-    // Pre-classified short-run chunks per copy: (from_base, slice_of_short_runs, byte_offset_in_memory).
-    // Collected in a single pass alongside `runs` so we never scan `dirty` four times.
-    let mut short_runs_pool: Vec<(usize, usize)> = Vec::new();
-    let mut pending_work: Vec<(usize, usize, usize, u64)> = Vec::new();
-    let mut total_move_bytes = 0u64;
-    let mut total_move_runs = 0u64;
-    let mut total_words = 0u64;
-    for (shadow, ranges) in dirty {
-        let mut runs = Vec::new();
-        let short_start = short_runs_pool.len();
-        let mut words = 0usize;
-        for &(a, b) in ranges {
-            let len = b - a;
-            if short(a, len) {
-                short_runs_pool.push((a, b));
-                words += len / 4;
-            } else {
-                runs.push((a, at, len));
-                total_move_bytes += len as u64;
-                at += (len as u64).next_multiple_of(16);
-            }
-        }
-        total_move_runs += runs.len() as u64;
-        total_words += words as u64;
-        let pairs_at = at;
-        copies.push(Copy { runs, pairs: (pairs_at, words as u32) });
-        if words > 0 {
-            let from = shadow.card_data() as usize;
-            let short_end = short_runs_pool.len();
-            let mut chunk_off = pairs_at;
-            let mut pos = short_start;
-            while pos < short_end {
-                let end = (pos + RUNS_AT_A_TIME).min(short_end);
-                let chunk_words: usize = short_runs_pool[pos..end].iter().map(|&(a, b)| (b - a) / 4).sum();
-                if chunk_words > 0 {
-                    pending_work.push((from, pos, end, chunk_off));
-                    chunk_off += chunk_words as u64 * 8;
+    SCRATCH.with_borrow_mut(|(short_runs_pool, pending_work)| {
+        short_runs_pool.clear();
+        pending_work.clear();
+        let mut at = 0u64;
+        let mut copies = Vec::with_capacity(dirty.len());
+        let mut total_move_bytes = 0u64;
+        let mut total_move_runs = 0u64;
+        let mut total_words = 0u64;
+        for (shadow, ranges) in dirty {
+            let mut runs = Vec::new();
+            let short_start = short_runs_pool.len();
+            let mut words = 0usize;
+            for &(a, b) in ranges {
+                let len = b - a;
+                if short(a, len) {
+                    short_runs_pool.push((a, b));
+                    words += len / 4;
+                } else {
+                    runs.push((a, at, len));
+                    total_move_bytes += len as u64;
+                    at += (len as u64).next_multiple_of(16);
                 }
-                pos = end;
             }
-            at += (words as u64 * 8).next_multiple_of(16);
-        }
-    }
-    if at == 0 {
-        return None;
-    }
-    let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_move_runs as usize);
-    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
-        if !copy.runs.is_empty() {
-            let from = shadow.card_data() as usize;
-            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        }
-    }
-    if !pending_work.is_empty() {
-        let base_dst = memory.data;
-        let short_runs = &short_runs_pool;
-        let one = |i: usize| {
-            let (from, pos, end, off) = pending_work[i];
-            let mut to = (base_dst + off as usize) as *mut [u32; 2];
-            for &(a, b) in &short_runs[pos..end] {
-                for offset in (a..b).step_by(4) {
-                    // SAFETY: inside the copy's mapping (its CPU side, which
-                    // the thread that asked, and waits, alone writes in these
-                    // ranges) and inside the memory, which has room for every
-                    // pair, a piece of work's behind the last one's.
-                    unsafe {
-                        let word = ((from + offset) as *const u32).read_unaligned();
-                        to.write([offset as u32, word]);
-                        to = to.add(1);
+            total_move_runs += runs.len() as u64;
+            total_words += words as u64;
+            let pairs_at = at;
+            copies.push(Copy { runs, pairs: (pairs_at, words as u32) });
+            if words > 0 {
+                let from = shadow.card_data() as usize;
+                let short_end = short_runs_pool.len();
+                let mut chunk_off = pairs_at;
+                let mut pos = short_start;
+                while pos < short_end {
+                    let end = (pos + RUNS_AT_A_TIME).min(short_end);
+                    let chunk_words: usize = short_runs_pool[pos..end].iter().map(|&(a, b)| (b - a) / 4).sum();
+                    if chunk_words > 0 {
+                        pending_work.push((from, pos, end, chunk_off));
+                        chunk_off += chunk_words as u64 * 8;
                     }
+                    pos = end;
                 }
+                at += (words as u64 * 8).next_multiple_of(16);
             }
-        };
-        crate::land::each_under(pending_work.len(), &one);
-    }
-    STATS[0].fetch_add(total_move_bytes, Ordering::Relaxed);
-    STATS[1].fetch_add(total_move_runs, Ordering::Relaxed);
-    STATS[2].fetch_add(total_words, Ordering::Relaxed);
-    if !moves.is_empty() {
-        crate::shadow::copy_all(moves);
-    }
-    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+        }
+        if at == 0 {
+            return None;
+        }
+        let memory = memory(host, at)?;
+        let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_move_runs as usize);
+        for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+            if !copy.runs.is_empty() {
+                let from = shadow.card_data() as usize;
+                moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+            }
+        }
+        if !pending_work.is_empty() {
+            let base_dst = memory.data;
+            let short_runs = short_runs_pool.as_slice();
+            let work = pending_work.as_slice();
+            let one = |i: usize| {
+                let (from, pos, end, off) = work[i];
+                let to = (base_dst + off as usize) as *mut [u32; 2];
+                // SAFETY: inside the copy's mapping (its CPU side, which the
+                // thread that asked, and waits, alone writes in these ranges)
+                // and inside the memory, which has room for every pair, a
+                // piece of work's behind the last one's.
+                unsafe { pack_pairs_wc(from, &short_runs[pos..end], to) };
+            };
+            crate::land::each_under(work.len(), &one);
+        }
+        STATS[0].fetch_add(total_move_bytes, Ordering::Relaxed);
+        STATS[1].fetch_add(total_move_runs, Ordering::Relaxed);
+        STATS[2].fetch_add(total_words, Ordering::Relaxed);
+        if !moves.is_empty() {
+            crate::shadow::copy_all(moves);
+        }
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Some(Own { memory, copies })
+    })
 }
 
 impl Own {
@@ -331,9 +374,9 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, self.memory.gpu);
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
                     let mut done = 0;
@@ -355,5 +398,41 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod wc_stage_tests {
+    use super::pack_pairs_wc;
+
+    #[test]
+    fn pack_pairs_wc_matches_scalar_across_stage_boundaries() {
+        let words: Vec<u32> = (0..1024u32).map(|i| i.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A).collect();
+        let src_bytes: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 4) };
+        let from = src_bytes.as_ptr() as usize;
+
+        for total_words in [0usize, 1, 7, 255, 256, 257, 512, 600] {
+            // Split into mixed short runs of 1..=16 words with gaps.
+            let mut runs = Vec::new();
+            let mut expected = Vec::with_capacity(total_words);
+            let mut w_idx = 0usize;
+            let mut count = 0usize;
+            let mut step = 1usize;
+            while count < total_words {
+                let take = step.min(total_words - count);
+                let a = w_idx * 4;
+                let b = (w_idx + take) * 4;
+                runs.push((a, b));
+                for k in 0..take {
+                    expected.push([((w_idx + k) * 4) as u32, words[w_idx + k]]);
+                }
+                w_idx += take + 1; // leave a 4-byte gap
+                count += take;
+                step = (step % 13) + 1;
+            }
+            let mut out = vec![[0u32; 2]; total_words];
+            unsafe { pack_pairs_wc(from, &runs, out.as_mut_ptr()) };
+            assert_eq!(out, expected, "mismatch for total_words={total_words}");
+        }
     }
 }

@@ -2539,6 +2539,8 @@ struct CardWork {
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
+    /// Cached GPU virtual address of `differs.0`.
+    differs_gpu: u64,
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
     /// The dwords of `differs` taken by plans whose results were not read
@@ -4829,6 +4831,7 @@ impl Host {
             })?;
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
+            let differs_gpu = differs.GetGPUVirtualAddress();
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
@@ -4836,6 +4839,7 @@ impl Host {
                 root,
                 pso,
                 differs: (differs, data as usize, RESULTS),
+                differs_gpu,
                 fetched: None,
                 taken: 0,
                 out: 0,
@@ -4885,10 +4889,10 @@ impl Host {
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
-        // its bytes from before, whole.
-        let mut whole: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
-        let mut dirty_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
-            dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
+        // its bytes from before, whole. Lazily allocate `whole` and `dirty_ptrs`
+        // since steady-state frames rarely create a new `before` buffer.
+        let mut whole: Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>> = None;
+        let mut dirty_ptrs: Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>> = None;
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
@@ -4896,8 +4900,9 @@ impl Host {
                 Some(before)
             }) {
                 let ptr = Arc::as_ptr(shadow) as usize;
-                whole.insert(ptr);
-                if dirty_ptrs.insert(ptr) {
+                whole.get_or_insert_with(Default::default).insert(ptr);
+                let ptrs = dirty_ptrs.get_or_insert_with(|| dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect());
+                if ptrs.insert(ptr) {
                     dirty.push((shadow.clone(), Vec::new()));
                 }
             }
@@ -4961,7 +4966,9 @@ impl Host {
                     }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, work.differs_gpu);
+                    let joins = rehash_runs() || own.is_some();
+                    let mut raw_runs: Vec<crate::shadow::CardSpan> = Vec::new();
                     for (shadow, ranges) in &dirty {
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                             continue;
@@ -4974,28 +4981,31 @@ impl Host {
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
                         list.SetComputeRootUnorderedAccessView(2, before_gpu);
-                        let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.contains(&(Arc::as_ptr(shadow) as usize)) {
-                            vec![shadow.card_run(0, usize::MAX)]
+                        raw_runs.clear();
+                        if whole.as_ref().is_some_and(|w| w.contains(&(Arc::as_ptr(shadow) as usize))) {
+                            raw_runs.push(shadow.card_run(0, usize::MAX));
                         } else {
                             // (In order: the next of the same piece, of the
                             // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
                             for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
+                                match raw_runs.last_mut() {
                                     Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
+                                    _ => raw_runs.push(run),
                                 }
                             }
-                            runs
-                        };
+                        }
                         // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        let runs = if joins && raw_runs.len() > 1 {
+                            crate::shadow::joined_piece_runs(std::mem::take(&mut raw_runs))
+                        } else {
+                            std::mem::take(&mut raw_runs)
+                        };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
+                        for run in &runs {
+                            card_pass(list, run, size as u32, 0, 0);
                         }
+                        raw_runs = runs;
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -5091,13 +5101,18 @@ impl Host {
                     }]);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, work.differs_gpu);
+                    let mut last_bound = (0u64, 0u64);
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                             continue;
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer_gpu());
-                        list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                        let buf_gpu = r.shadow.buffer_gpu();
+                        if (buf_gpu, before_gpu) != last_bound {
+                            list.SetComputeRootShaderResourceView(1, buf_gpu);
+                            list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                            last_bound = (buf_gpu, before_gpu);
+                        }
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
@@ -8624,6 +8639,8 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// 1-entry fast cache for consecutive `Batch::add` hits in `ahead`.
+    last_ahead: (usize, usize, usize),
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -8879,6 +8896,7 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -8934,8 +8952,15 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
-            return;
+        if self.last_ahead.0 == key && key != 0 {
+            if self.last_ahead.1 <= address && end <= self.last_ahead.2 {
+                return;
+            }
+        } else if let Some(&(from, to)) = self.ahead.get(&key) {
+            self.last_ahead = (key, from, to);
+            if from <= address && end <= to {
+                return;
+            }
         }
         match self.index.get(&key) {
             Some(&at) => {
@@ -8954,10 +8979,14 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
+            if self.last_ahead.0 == key {
+                self.last_ahead = (0, 0, 0);
+            }
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
@@ -8998,6 +9027,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
         self.textures.clear();
     }
 
@@ -9094,6 +9124,10 @@ impl Batch {
         span_to: usize,
         check_nothing_new: bool,
     ) {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<usize>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
         if !check_nothing_new {
             for (shadow, from, to) in &spans[span_from..span_to] {
                 Self::update(shadow, *from, *to);
@@ -9101,36 +9135,36 @@ impl Batch {
             return;
         }
         let mut local_skipped = 0usize;
-        let mut batch_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut dirty: Vec<usize> = Vec::new();
-        let mut idx = span_from;
-        while idx < span_to {
-            let shadow = &spans[idx].0;
-            let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-            let mut end = idx + 1;
-            while end < span_to && std::sync::Arc::as_ptr(&spans[end].0) as usize == ptr {
-                end += 1;
-            }
-            if end - idx == 1 {
-                let (_, from, to) = &spans[idx];
-                if shadow.nothing_new(*from, *to - *from) {
-                    local_skipped += 1;
+        SCRATCH.with_borrow_mut(|(batch_ranges, dirty)| {
+            let mut idx = span_from;
+            while idx < span_to {
+                let shadow = &spans[idx].0;
+                let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                let mut end = idx + 1;
+                while end < span_to && std::sync::Arc::as_ptr(&spans[end].0) as usize == ptr {
+                    end += 1;
+                }
+                if end - idx == 1 {
+                    let (_, from, to) = &spans[idx];
+                    if shadow.nothing_new(*from, *to - *from) {
+                        local_skipped += 1;
+                    } else {
+                        Self::update(shadow, *from, *to);
+                    }
                 } else {
-                    Self::update(shadow, *from, *to);
+                    batch_ranges.clear();
+                    for &(_, from, to) in &spans[idx..end] {
+                        batch_ranges.push((from, to));
+                    }
+                    local_skipped += shadow.filter_nothing_new(batch_ranges, dirty);
+                    for &d in dirty.iter() {
+                        let (_, from, to) = &spans[idx + d];
+                        Self::update(shadow, *from, *to);
+                    }
                 }
-            } else {
-                batch_ranges.clear();
-                for &(_, from, to) in &spans[idx..end] {
-                    batch_ranges.push((from, to));
-                }
-                local_skipped += shadow.filter_nothing_new(&batch_ranges, &mut dirty);
-                for &d in &dirty {
-                    let (_, from, to) = &spans[idx + d];
-                    Self::update(shadow, *from, *to);
-                }
+                idx = end;
             }
-            idx = end;
-        }
+        });
         if local_skipped > 0 {
             FLUSHES[2].fetch_add(local_skipped as u64, Ordering::Relaxed);
         }
