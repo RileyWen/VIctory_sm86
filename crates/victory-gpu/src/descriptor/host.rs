@@ -3791,39 +3791,100 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
+            let persist = list_views_persist();
+            if !persist {
+                if views.recording != recording {
+                    self.flush_table_batch(batch);
+                    views.recording = recording;
+                    views.buffers.clear();
+                    views.textures.clear();
+                }
+            } else {
+                let bgen = crate::shadow::buffer_views_gen();
+                if views.buffer_gen != bgen {
+                    self.flush_table_batch(batch);
+                    views.buffer_gen = bgen;
+                    views.buffers.clear();
+                    LIST_VIEW_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let tgen = crate::resource::host_views_gen();
+                if views.texture_gen != tgen {
+                    self.flush_table_batch(batch);
+                    views.texture_gen = tgen;
+                    views.textures.clear();
+                    LIST_VIEW_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 views.recording = recording;
-                views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            let next_at = 2 * views.made.len() as u32;
             let views_start = views.start;
             let views_step = views.step;
-            let made: &ListView = match views.made.entry(ListViewKey(words)) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    let view = super::view_at(words[1], words[2])?;
-                    // (A constant buffer's bytes are copied for each draw.)
-                    if next_at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+            let key = ListViewKey(words);
+            let made: &mut ListView = if let Some(m) = views.buffers.get_mut(&key) {
+                LIST_VIEW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if m.recording != recording {
+                    m.recording = recording;
+                    m.listed.ready = (0, 0, false);
+                    m.listed.tabled = None;
+                }
+                m
+            } else if let Some(m) = views.textures.get_mut(&key) {
+                LIST_VIEW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if m.recording != recording {
+                    m.recording = recording;
+                    m.listed.ready = (0, 0, false);
+                    m.listed.tabled = None;
+                }
+                m
+            } else {
+                LIST_VIEW_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let view = super::view_at(words[1], words[2])?;
+                // (A constant buffer's bytes are copied for each draw.)
+                if matches!(view, View::Constant(..)) {
+                    return None;
+                }
+                let is_tex = is_texture_view(&view);
+                let (map, slot_base) = if is_tex {
+                    (&mut views.textures, ListViews::HALF_SLOTS)
+                } else {
+                    (&mut views.buffers, 0u32)
+                };
+                if 2 * map.len() as u32 >= ListViews::HALF_SLOTS {
+                    if !persist {
                         return None;
                     }
-                    let twin = twinned(&view);
-                    let slot_main = D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: views_start + next_at as usize * views_step,
-                    };
-                    let slot_twin = D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: views_start + (next_at + 1) as usize * views_step,
-                    };
-                    let kept = make_twinned(&view, slot_main, Some(slot_twin))?;
-                    let stride_word = view_stride_word(&view);
-                    let listed = Listed {
-                        kind: crate::draw::view_kind(&view),
-                        texture: is_texture_view(&view),
-                        ready: (0, 0, false),
-                        tabled: None,
-                    };
-                    v.insert(ListView { view, at: next_at, twin, stride_word, kept, listed })
+                    // Flush any queued descriptor copies referencing old slots in
+                    // this partition before recycling the partition from slot 0.
+                    self.flush_table_batch(batch);
+                    map.clear();
+                    LIST_VIEW_STATS[if is_tex { 3 } else { 2 }]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                let next_at = slot_base + 2 * map.len() as u32;
+                let twin = twinned(&view);
+                let slot_main = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: views_start + next_at as usize * views_step,
+                };
+                let slot_twin = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: views_start + (next_at + 1) as usize * views_step,
+                };
+                let kept = make_twinned(&view, slot_main, twin.then_some(slot_twin))?;
+                let stride_word = view_stride_word(&view);
+                let listed = Listed {
+                    kind: crate::draw::view_kind(&view),
+                    texture: is_tex,
+                    ready: (0, 0, false),
+                    tabled: None,
+                };
+                map.entry(key).or_insert(ListView {
+                    recording,
+                    view,
+                    at: next_at,
+                    twin,
+                    stride_word,
+                    kept,
+                    listed,
+                })
             };
             #[cfg(feature = "diagnostics")]
             if let Some(written) = self.written.get(index as usize) {
@@ -7341,6 +7402,8 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
+    /// Last recording id that touched this entry (for lazy reset of `ready`/`tabled`).
+    recording: u64,
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
@@ -7350,16 +7413,16 @@ struct ListView {
     listed: Listed,
 }
 
-/// The descriptors a thread made for one recording of a list, by the record
-/// they were made from, in a heap the card does not see.
+/// The descriptors a thread made for command lists, partitioned into persistent
+/// buffer and texture caches in a non-shader-visible CPU descriptor heap.
 ///
 /// The title's culling and lighting dispatches each bind a table of their own
 /// that differs in one constant buffer, and the same thirty views beside it:
 /// each was found, checked, made and brought up to date anew for every
-/// dispatch, some 2,500 indirect dispatches in the one recording job the
-/// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
-/// view once, as it makes a table once (`crate::draw::State::tables`), and
-/// copies its descriptor.
+/// dispatch and across all ~208 command lists per frame. Keeping descriptors
+/// across recordings until the underlying buffer/texture generation changes
+/// avoids repeated `CreateShaderResourceView` driver calls while releasing
+/// texture `kept` references immediately on eviction or `sweep()`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ListViewKey([u32; 3]);
 
@@ -7372,16 +7435,46 @@ impl std::hash::Hash for ListViewKey {
     }
 }
 
+/// `[hits, misses, buffer_flushes, texture_flushes]` since the last stats line.
+static LIST_VIEW_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Logs and resets `ListViews` cache hit/miss/flush stats per frame.
+pub(crate) fn list_views_stats_line(frames: f64) {
+    if !list_views() {
+        return;
+    }
+    let [hits, misses, bflush, tflush] =
+        [0, 1, 2, 3].map(|i| LIST_VIEW_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let total = hits + misses;
+    if total == 0 {
+        return;
+    }
+    let pct = 100.0 * hits as f64 / total as f64;
+    tracing::info!(
+        "ListViews cache per frame (VICTORY_LIST_VIEWS_PERSIST={}): {:.0} hits, {:.0} misses ({pct:.1}% hit rate), {:.1} buffer flushes, {:.1} texture flushes",
+        u8::from(list_views_persist()),
+        hits as f64 / frames,
+        misses as f64 / frames,
+        bflush as f64 / frames,
+        tflush as f64 / frames,
+    );
+}
+
 struct ListViews {
     recording: u64,
+    buffer_gen: u64,
+    texture_gen: u64,
     _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<ListViewKey, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    buffers: std::collections::HashMap<ListViewKey, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    textures: std::collections::HashMap<ListViewKey, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    /// 8,192 slots per partition (4,096 `(main, twin)` pairs for buffers + 4,096 for textures).
+    const HALF_SLOTS: u32 = 8192;
+    const SLOTS: u32 = Self::HALF_SLOTS * 2;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7397,7 +7490,16 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, _heap: heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                buffer_gen: crate::shadow::buffer_views_gen(),
+                texture_gen: crate::resource::host_views_gen(),
+                _heap: heap,
+                step,
+                start,
+                buffers: Default::default(),
+                textures: Default::default(),
+            })
         }
     }
 }
@@ -7411,18 +7513,23 @@ thread_local! {
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&ListViewKey(words)).map(|m| m.view.clone())
+        let views = views.as_ref()?;
+        let key = ListViewKey(words);
+        let m = views.buffers.get(&key).or_else(|| views.textures.get(&key))?;
+        (m.recording == recording).then(|| m.view.clone())
     })
 }
 
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&ListViewKey(words))
-        {
-            made.listed = listed;
+        if let Some(views) = views.borrow_mut().as_mut() {
+            let key = ListViewKey(words);
+            if let Some(made) = views.buffers.get_mut(&key).or_else(|| views.textures.get_mut(&key))
+                && made.recording == recording
+            {
+                made.listed = listed;
+            }
         }
     });
 }
@@ -7431,6 +7538,13 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Whether [`ListViews`] persists D3D12 descriptors across command lists until
+/// underlying buffer/texture generations change (`VICTORY_LIST_VIEWS_PERSIST=0`:
+/// clear on every recording, as before).
+pub(crate) fn list_views_persist() -> bool {
+    crate::toggled!("VICTORY_LIST_VIEWS_PERSIST")
 }
 
 #[cfg(test)]
@@ -7535,5 +7649,49 @@ mod bake_flip_tests {
         assert_eq!(bm.alloc(6), None);
         assert_eq!(bm.alloc(5), Some(125));
         assert_eq!(bm.alloc(5), Some(0));
+    }
+
+    #[test]
+    fn list_views_generation_tokens_advance_independently() {
+        let b0 = crate::shadow::buffer_views_gen();
+        let t0 = crate::resource::host_views_gen();
+        crate::resource::bump_host_views_gen();
+        let t1 = crate::resource::host_views_gen();
+        assert_ne!(t0, t1, "texture view gen must advance on bump");
+        assert_eq!(
+            crate::shadow::buffer_views_gen(),
+            b0,
+            "bumping texture view gen must not invalidate buffer view gen"
+        );
+        // Register and unregister a synthetic buffer range and verify buffer gen moves.
+        let res_id = 0x55AA_1234usize;
+        crate::shadow::register(res_id, 0x7000_0000_0000, 0x10000);
+        let b1 = crate::shadow::buffer_views_gen();
+        crate::shadow::unregister(res_id, 0x7000_0000_0000);
+        let b2 = crate::shadow::buffer_views_gen();
+        assert_ne!(b0, b1);
+        assert_ne!(b1, b2);
+        assert_eq!(
+            crate::resource::host_views_gen(),
+            t1,
+            "mutating buffers must not invalidate texture view gen"
+        );
+    }
+
+    #[test]
+    fn list_view_key_hashes_distinct_records() {
+        use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+        let bh: BuildHasherDefault<crate::host::AddressHash> = Default::default();
+        let hash_of = |w: [u32; 3]| {
+            let mut h = bh.build_hasher();
+            std::hash::Hash::hash(&ListViewKey(w), &mut h);
+            h.finish()
+        };
+        let h0 = hash_of([0x4000_0000, 1, 1]);
+        let h1 = hash_of([0x4000_0000, 2, 1]);
+        let h2 = hash_of([0x4000_0000, 1, 2]);
+        assert_ne!(h0, h1);
+        assert_ne!(h0, h2);
+        assert_ne!(h1, h2);
     }
 }

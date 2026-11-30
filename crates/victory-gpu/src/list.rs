@@ -348,6 +348,88 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether landed host lists are reset asynchronously on a background thread
+/// (`VICTORY_ASYNC_RECYCLE=0`: reset synchronously in `recycle`, as before).
+#[cfg(windows)]
+fn async_recycle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_RECYCLE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+struct PendingHost(crate::host::HostList);
+
+// SAFETY: D3D12 command lists/allocators and kept COM interfaces are
+// free-threaded, and each landed list is uniquely owned here until reset
+// (same invariant as `Idle` and `Detached`).
+#[cfg(windows)]
+unsafe impl Send for PendingHost {}
+
+#[cfg(windows)]
+struct Recycler {
+    pending: std::sync::Mutex<std::collections::VecDeque<PendingHost>>,
+    wake: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+fn recycler() -> &'static Recycler {
+    static RECYCLER: std::sync::OnceLock<Recycler> = std::sync::OnceLock::new();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let r = RECYCLER.get_or_init(|| Recycler {
+        pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        wake: std::sync::Condvar::new(),
+    });
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-recycle".into()).spawn(move || {
+            let r = RECYCLER.get().expect("initialized above");
+            loop {
+                let host = {
+                    let mut q = r.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() {
+                        q = r.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    q.pop_front()
+                };
+                if let Some(PendingHost(host)) = host {
+                    recycle_one(host);
+                }
+            }
+        });
+    });
+    r
+}
+
+/// Resets one landed host list and returns it to [`IDLE`] if within budget.
+#[cfg(windows)]
+fn recycle_one(host: crate::host::HostList) {
+    if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        host.give_prelude();
+        return;
+    }
+    // As the title's reset does: what the list kept for its commands
+    // goes, its allocators stay.
+    host.reset();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        let now = crate::host::now_ms();
+        idle.0.push(Idle(host, bytes, now));
+        idle.1 += bytes;
+        // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
+        // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
+        // frames did not need for that long are destroyed, with their
+        // allocators. Their submissions have run, as every idle list's.
+        if let Some(secs) = idle_trim() {
+            let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+            let gone: Vec<Idle> = idle.0.drain(..n).collect();
+            idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+            TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            drop(idle);
+            drop(gone);
+        }
+    }
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -360,10 +442,18 @@ fn fresh_list() -> Option<crate::host::HostList> {
         }
         taken
     };
-    match idle {
-        Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+    if let Some(Idle(list, _, _)) = idle {
+        return Some(list);
     }
+    // If the async recycler has a landed list waiting to be reset, steal one
+    // and reset it inline rather than allocating a brand-new command allocator.
+    if async_recycle()
+        && let Some(PendingHost(host)) = recycler().pending.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    {
+        host.reset();
+        return Some(host);
+    }
+    crate::host::host().and_then(|h| h.new_list().ok())
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -375,6 +465,43 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    if async_recycle() {
+        let mut to_reset = Vec::new();
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            // Free descriptor slots and upload memory immediately.
+            drop(_state);
+            drop(_uploads);
+            if !ran.contains(&i) {
+                continue;
+            }
+            to_reset.push(host);
+        }
+        if to_reset.is_empty() {
+            return;
+        }
+        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let r = recycler();
+        let mut surplus = Vec::new();
+        {
+            let mut q = r.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut room = IDLE_MOST.0.saturating_sub(idle_len + q.len());
+            for host in to_reset {
+                if room > 0 {
+                    q.push_back(PendingHost(host));
+                    room -= 1;
+                } else {
+                    surplus.push(host);
+                }
+            }
+            if !q.is_empty() {
+                r.wake.notify_one();
+            }
+        }
+        for host in surplus {
+            host.give_prelude();
+        }
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -382,33 +509,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            // Its submission has run: its prelude serves another list.
-            host.give_prelude();
-            continue;
-        }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            let now = crate::host::now_ms();
-            idle.0.push(Idle(host, bytes, now));
-            idle.1 += bytes;
-            // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
-            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
-            // frames did not need for that long are destroyed, with their
-            // allocators. Their submissions have run, as every idle list's.
-            if let Some(secs) = idle_trim() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                drop(idle);
-                drop(gone);
-            }
-        }
+        recycle_one(host);
     }
 }
 
@@ -808,7 +909,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
+    // Do not call `with_state` here: `host_list(this)` increments `title_calls`,
+    // which would invalidate `HostList::still_left_open()` and defeat `VICTORY_FRESH_OPEN`.
+    with_state_on(host_list_held(this), this, |host, state| {
         host.reset();
         state.reset(pipeline);
     });

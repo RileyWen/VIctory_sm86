@@ -460,6 +460,9 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    // Periodically flush persistent texture entries in `ListViews` so evicted
+    // textures are never kept pinned across sweep intervals.
+    crate::resource::bump_host_views_gen();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -10001,6 +10004,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
+        crate::descriptor::host::list_views_stats_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);

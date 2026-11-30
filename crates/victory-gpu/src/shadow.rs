@@ -3382,6 +3382,7 @@ pub(crate) fn let_go_idle() {
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
+        LOOSE_CHANGED.fetch_add(1, Ordering::Release);
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -5493,6 +5494,17 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// How often [`LOOSE`] dropped or replaced a host buffer window.
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic generation token for cached buffer descriptors (`ListViews`):
+/// changes whenever `BUFFERS` mutates or a loose buffer window is evicted.
+pub(crate) fn buffer_views_gen() -> u64 {
+    BUFFERS_CHANGED
+        .load(Ordering::Acquire)
+        .wrapping_add(LOOSE_CHANGED.load(Ordering::Acquire).rotate_left(32))
+}
+
 /// Answers a thread remembers: 2-way set-associative (512 sets x 2 ways = 1024
 /// entries) for exact `(address, len)` asks, preceded by an 8-entry MRU range
 /// cache for non-overlapped buffers (catching tens of thousands of sub-range
@@ -5677,6 +5689,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    if n > 0 {
+        LOOSE_CHANGED.fetch_add(1, Ordering::Release);
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }

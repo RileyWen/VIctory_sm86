@@ -1472,8 +1472,27 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        bump_host_views_gen();
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+}
+
+/// Monotonic generation counter bumped whenever any host texture copy is
+/// replaced, evicted, released, or swept, so persistent descriptor caches
+/// (`ListViews`) drop stale texture descriptors and release pinned COM refs.
+#[cfg(windows)]
+static HOST_VIEWS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn host_views_gen() -> u64 {
+    HOST_VIEWS_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn bump_host_views_gen() {
+    HOST_VIEWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -2482,6 +2501,7 @@ pub(crate) fn let_go_idle() {
                 first = Some(at);
             }
             crate::host::retire(host);
+            bump_host_views_gen();
         }
     }
     // The table of textures is let go first: `slot_evict` takes it itself,
@@ -2727,6 +2747,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
                 n += 1;
                 bytes += host.bytes;
                 crate::host::retire(host);
+                bump_host_views_gen();
             }
             None => {
                 // Used meanwhile: its slots are made again before the next
@@ -3357,6 +3378,9 @@ impl Drop for Resource {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        if made.is_some() {
+            bump_host_views_gen();
+        }
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
