@@ -9039,6 +9039,10 @@ impl Batch {
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        } else {
+            // Group by Shadow pointer so each worker chunk checks consecutive
+            // spans of the same host copy under a single lock and hot L1 cache.
+            spans.sort_unstable_by_key(|(shadow, from, _)| (std::sync::Arc::as_ptr(shadow) as usize, *from));
         }
         let ahead = spans.len() > 1;
         if ahead {
@@ -9046,18 +9050,58 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        crate::shadow::wide_chunks(spans.len() + due.len(), move |from_idx, to_idx| {
+            let due_len = due.len();
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
+            let tex_end = to_idx.min(due_len);
+            for i in from_idx..tex_end {
                 due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+            }
+            if to_idx <= due_len {
                 return;
             }
-            Self::update(shadow, *from, *to);
+            let span_from = from_idx.saturating_sub(due_len);
+            let span_to = to_idx - due_len;
+            if !many {
+                for (shadow, from, to) in &spans[span_from..span_to] {
+                    Self::update(shadow, *from, *to);
+                }
+                return;
+            }
+            let mut local_skipped = 0usize;
+            let mut batch_ranges: Vec<(usize, usize)> = Vec::new();
+            let mut dirty: Vec<usize> = Vec::new();
+            let mut idx = span_from;
+            while idx < span_to {
+                let shadow = &spans[idx].0;
+                let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                let mut end = idx + 1;
+                while end < span_to && std::sync::Arc::as_ptr(&spans[end].0) as usize == ptr {
+                    end += 1;
+                }
+                if end - idx == 1 {
+                    let (_, from, to) = &spans[idx];
+                    if shadow.nothing_new(*from, *to - *from) {
+                        local_skipped += 1;
+                    } else {
+                        Self::update(shadow, *from, *to);
+                    }
+                } else {
+                    batch_ranges.clear();
+                    for &(_, from, to) in &spans[idx..end] {
+                        batch_ranges.push((from, to));
+                    }
+                    local_skipped += shadow.filter_nothing_new(&batch_ranges, &mut dirty);
+                    for &d in &dirty {
+                        let (_, from, to) = &spans[idx + d];
+                        Self::update(shadow, *from, *to);
+                    }
+                }
+                idx = end;
+            }
+            if local_skipped > 0 {
+                FLUSHES[2].fetch_add(local_skipped as u64, Ordering::Relaxed);
+            }
         });
         if ahead {
             crate::watch::ask_ahead_done();

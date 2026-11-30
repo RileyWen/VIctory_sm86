@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -48,11 +48,15 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Fast-path flag: true once `ranged` holds any non-zero asking.
+    has_ranged: AtomicBool,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// Fast-path flag: true iff `pending` is non-empty (updated under `pending`).
+    has_pending: AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -1770,22 +1774,43 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
-/// this one, the next number to whichever is free: for thousands of small
-/// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+/// this one, claiming chunks to avoid per-item atomic cache-line bouncing.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    wide_chunks(n, move |from, to| {
+        for i in from..to {
+            work(i);
+        }
+    });
+}
+
+/// Calls `work(from, to)` for contiguous subranges covering `0..n` across the
+/// worker threads and the calling thread.
+pub(crate) fn wide_chunks(n: usize, work: impl Fn(usize, usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    let threads = (wide_threads() + 1).min(n);
+    if threads < 2 {
+        work(0, n);
+        return;
+    }
+    let chunk = (n / (threads * 4)).clamp(1, 32);
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let from = next.fetch_add(chunk, Ordering::Relaxed);
+                    if from >= n {
                         break;
                     }
-                    work(i);
+                    let to = (from + chunk).min(n);
+                    work(from, to);
                 }
             }) as Job
         })
@@ -3378,8 +3403,10 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            has_ranged: AtomicBool::new(false),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            has_pending: AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3492,6 +3519,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.has_pending.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3516,6 +3544,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -3805,6 +3834,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.has_pending.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3862,12 +3892,15 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.has_pending.load(Ordering::Acquire)
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return false;
+        }
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
@@ -4169,7 +4202,9 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -4183,9 +4218,85 @@ impl Shadow {
         same
     }
 
+    /// Batch version of [`Shadow::nothing_new`] for multiple `(from, to)` spans
+    /// of this same host copy: takes `copied` once and `watch::JOURNAL` once,
+    /// pushing indices that need [`Shadow::update`] into `out_dirty` and
+    /// returning how many spans were skipped.
+    pub(crate) fn filter_nothing_new(&self, spans: &[(usize, usize)], out_dirty: &mut Vec<usize>) -> usize {
+        out_dirty.clear();
+        if self.place.is_some() {
+            return spans.len();
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            out_dirty.extend(0..spans.len());
+            return 0;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let mut clipped = Vec::with_capacity(spans.len());
+        let mut batch_idx = Vec::with_capacity(spans.len());
+        let mut skipped = 0usize;
+        let pending = self
+            .has_pending
+            .load(Ordering::Acquire)
+            .then(|| self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        let has_ranged = self.has_ranged.load(Ordering::Acquire);
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged_snap = if has_ranged {
+            *self.ranged.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            [(0, 0, 0); 2]
+        };
+        for (i, &(addr, stop)) in spans.iter().enumerate() {
+            let (from, to) = (addr.max(start), stop.min(end));
+            if from >= to {
+                skipped += 1;
+                continue;
+            }
+            if let Some(p) = &pending
+                && p.iter().any(|&(a, e)| a < to && e > from)
+            {
+                out_dirty.push(i);
+                continue;
+            }
+            let r = if has_ranged {
+                ranged_snap.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+            } else {
+                0
+            };
+            clipped.push((from, to, r));
+            batch_idx.push(i);
+        }
+        drop(pending);
+        if !clipped.is_empty() {
+            let mut local_dirty = Vec::new();
+            let batch_skipped = crate::watch::nothing_new_batch(start / PAGE, &copied, &clipped, &mut local_dirty);
+            skipped += batch_skipped;
+            #[cfg(feature = "diagnostics")]
+            if batch_skipped > 0 {
+                use crate::copystat::{C, add};
+                let mut di = 0usize;
+                for (bi, &(from, to, _)) in clipped.iter().enumerate() {
+                    if local_dirty.get(di) == Some(&bi) {
+                        di += 1;
+                    } else {
+                        add(C::Checked, (to - from) as u64);
+                        add(C::Unchanged, (to - from) as u64);
+                    }
+                }
+            }
+            for bi in local_dirty {
+                out_dirty.push(batch_idx[bi]);
+            }
+        }
+        skipped
+    }
+
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
+        if !self.has_ranged.load(Ordering::Acquire) {
+            return 0;
+        }
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
@@ -4340,6 +4451,7 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            self.has_ranged.store(true, Ordering::Release);
         }
         bytes
     }
@@ -5135,6 +5247,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -5211,8 +5324,9 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
-/// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+/// Answers a thread remembers: 2-way set-associative (512 sets x 2 ways = 1024
+/// entries) to reduce hash conflict misses on hot buffer pairs.
+const FOUND_SETS: usize = 512;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
@@ -5223,7 +5337,7 @@ thread_local! {
     /// ask: the same buffers are asked about draw after draw, from five
     /// threads, each time through the map's lock and a dozen of its nodes
     /// (7 % of the recording threads' time, profile waits-1).
-    static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FOUND: std::cell::RefCell<Vec<[Found; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
@@ -5231,33 +5345,59 @@ fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
 }
 
-fn found_at(address: u64, len: u64) -> usize {
+#[inline]
+fn found_set(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    ((h >> 55) as usize) & (FOUND_SETS - 1)
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let idx = found_set(address, len);
     let shadow = FOUND.with(|f| {
-        let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        let mut f = f.borrow_mut();
+        let set = f.get_mut(idx)?;
+        if (set[0].0, set[0].1, set[0].2) == (address, len, changed) {
+            return set[0].3.upgrade();
+        }
+        if (set[1].0, set[1].1, set[1].2) == (address, len, changed) {
+            let hit = set[1].3.upgrade();
+            if hit.is_some() {
+                set.swap(0, 1);
+            }
+            return hit;
+        }
+        None
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
+    // On x86-64, `Weak::upgrade`'s LOCK CMPXCHG is already a full hardware
+    // barrier; a compiler fence suffices to order the subsequent load.
+    #[cfg(target_arch = "x86_64")]
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    (BUFFERS_CHANGED.load(Ordering::Acquire) == changed).then_some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
 fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+    let idx = found_set(address, len);
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_SETS, || {
+                [(0, 0, 0, std::sync::Weak::new()), (0, 0, 0, std::sync::Weak::new())]
+            });
         }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        let set = &mut f[idx];
+        let entry = (address, len, changed, Arc::downgrade(shadow));
+        if (set[0].0, set[0].1) == (address, len) {
+            set[0] = entry;
+        } else {
+            set[1] = std::mem::replace(&mut set[0], entry);
+        }
     });
 }
 

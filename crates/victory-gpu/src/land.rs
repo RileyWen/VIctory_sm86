@@ -527,17 +527,27 @@ impl Notes {
         let noting = std::time::Instant::now();
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-        if taken() {
+        if taken() && !self.landed.is_empty() {
+            // Sort once by block so lookups run in O((B + L) log L) instead of O(B * L).
+            self.landed.sort_unstable_by_key(|l| l.0);
+            let mut landed_ok = 0u64;
             for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
+                let start = self.landed.partition_point(|l| l.0 < block);
+                let mut end = start;
+                while end < self.landed.len() && self.landed[end].0 == block {
+                    end += 1;
+                }
+                let Some(&(_, copy)) = self.landed.get(start) else {
                     continue;
                 };
-                if !copy.is_null() && through.all(|other| other == copy) {
+                if start < end && !copy.is_null() && self.landed[start + 1..end].iter().all(|&(_, other)| other == copy) {
                     // SAFETY: the job holds its copies until this is done.
                     let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    landed_ok += u64::from(copy.landed(block, before, now));
                 }
+            }
+            if landed_ok > 0 {
+                TAKEN[1].fetch_add(landed_ok, Ordering::Relaxed);
             }
         }
         self.pages.clear();
