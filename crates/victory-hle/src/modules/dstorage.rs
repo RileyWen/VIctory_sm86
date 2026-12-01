@@ -146,11 +146,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         return from_win32(&error);
     }
     let kept = name.clone();
+    let realtime_media = is_realtime_media_path(&name);
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            files,
+            realtime_media,
+        },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -276,8 +283,28 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+/// Returns `true` for real-time audio/movie archives (e.g. `audio.rpf`,
+/// `movies.rpf`, `*.bk2`) whose streaming reads should not be starved behind
+/// GPU workers when DirectStorage workers default to `BELOW_NORMAL` priority.
+fn is_realtime_media_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".bk2")
+        || lower.ends_with(".bik")
+        || lower
+            .split(['\\', '/'])
+            .any(|part| part.contains("audio") || part.contains("movie"))
+}
+
+/// Whether DirectStorage temporarily boosts worker priority for real-time
+/// audio/movie archive reads (`VICTORY_DSTORAGE_MEDIA_BOOST=0`: off).
+fn media_boost_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_MEDIA_BOOST").is_none_or(|v| v != "0"))
+}
+
 struct File {
     files: Files,
+    realtime_media: bool,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -655,7 +682,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                             // SAFETY: this thread's own priority.
                             unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                         }
-                        work(scheduler)
+                        work(scheduler, priority)
                     })
                     .is_ok()
             })
@@ -794,8 +821,56 @@ pub(crate) mod stream_log {
     }
 }
 
+/// Temporarily elevates the current DirectStorage worker priority while
+/// serving a real-time audio/movie archive read, restoring `base` on drop.
+struct MediaBoost {
+    #[cfg(windows)]
+    restore: Option<i32>,
+}
+
+impl MediaBoost {
+    fn enter(request: &Request, base_priority: i32) -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            let is_media = media_boost_on()
+                && base_priority < THREAD_PRIORITY_ABOVE_NORMAL
+                && request.options & MEMORY_SOURCE == 0
+                && !request.source.is_null()
+                // SAFETY: `request.source` is a live `Instance<File>` until the request finishes.
+                && unsafe { &*request.source.cast::<Instance<File>>() }.state.realtime_media;
+            if is_media {
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                return Self {
+                    restore: Some(base_priority),
+                };
+            }
+            Self { restore: None }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (request, base_priority);
+            Self {}
+        }
+    }
+}
+
+impl Drop for MediaBoost {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(base) = self.restore {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), base) };
+        }
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, base_priority: i32) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -806,7 +881,9 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
+        let _boost = MediaBoost::enter(&job.request, base_priority);
         let result = execute(&job.request);
+        drop(_boost);
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -2573,5 +2650,16 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn realtime_media_path_matches_audio_and_movie_archives_only() {
+        assert!(is_realtime_media_path(r"G:\audio.rpf"));
+        assert!(is_realtime_media_path(r"G:\movies.rpf"));
+        assert!(is_realtime_media_path(r"G:\pack\dlc_AUDIO_01.rpf"));
+        assert!(is_realtime_media_path("G:/Movies/intro.bk2"));
+        assert!(!is_realtime_media_path(r"G:\textures.rpf"));
+        assert!(!is_realtime_media_path(r"G:\levels.rpf"));
+        assert!(!is_realtime_media_path(r"G:\pack\story000\story000.rpf"));
     }
 }
