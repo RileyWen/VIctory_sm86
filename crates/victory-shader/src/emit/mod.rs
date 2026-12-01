@@ -1414,7 +1414,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("63")), 63);
-        assert_eq!(parse_shader_opt(Some("255")), all);
+        assert_eq!(parse_shader_opt(Some("255")), 255);
+        assert_eq!(parse_shader_opt(Some("8191")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

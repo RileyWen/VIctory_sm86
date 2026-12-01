@@ -1480,6 +1480,17 @@ pub(super) fn host_rdna() -> u32 {
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
 }
 
+/// Whether hardware-independent float lowering simplifications (Phase K5:
+/// non-zero constant `max_min`, two-constant `med3`, finite/non-zero `legacy_mul`)
+/// are enabled via `VICTORY_SHADER_OPT`.
+fn float_simplify() -> bool {
+    #[cfg(test)]
+    if TEST_RDNA.get().is_some() {
+        return false;
+    }
+    super::shader_opt() & super::bitcode::opt::FLOAT_SIMPLIFY != 0
+}
+
 /// The refusal of a first half of an interpolation whose result is read
 /// as data ([`Lower::interp`]).
 pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
@@ -3632,7 +3643,15 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::rdna::MAX_MIN != 0 {
+        let non_zero_const = |v: V| {
+            self.s
+                .m
+                .float_k(v)
+                .is_some_and(|k| (k.to_bits() & 0x7FFF_FFFF) != 0)
+        };
+        if host_rdna() & super::rdna::MAX_MIN != 0
+            || (float_simplify() && (non_zero_const(a) || non_zero_const(b)))
+        {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -3769,7 +3788,7 @@ impl<'a> Lower<'a> {
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
         // Between two constants in order: the lower one for a NaN either way.
-        if host_rdna() & super::rdna::MED3 != 0 {
+        if host_rdna() & super::rdna::MED3 != 0 || float_simplify() {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -3861,7 +3880,8 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
+        let rdna_legacy = host_rdna() & super::rdna::LEGACY != 0;
+        if rdna_legacy || float_simplify() {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
@@ -3872,15 +3892,20 @@ impl<'a> Lower<'a> {
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
-            let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
-                    let (a, b) = (self.unary(6, a), self.unary(6, b));
-                    self.binary(36, a, b)
-                }
-            };
-            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+            if fa || fb {
+                let asked = if fa { a } else { b };
+                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
+            if rdna_legacy {
+                let (a, b) = (self.unary(6, a), self.unary(6, b));
+                let asked = self.binary(36, a, b);
+                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
+            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+            let z = self.s.m.bin(c, Bin::Or, az, bz);
             return self.s.m.select(c, z, zero, m);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
