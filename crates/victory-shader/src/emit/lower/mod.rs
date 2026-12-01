@@ -308,8 +308,14 @@ struct Lower<'a> {
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
     /// Dirty-page tag base pairs `[word0, view_offset_bytes]` read from
-    /// [`super::shader::SLOT_TAG_BASES`], by block and descriptor load.
+    /// [`super::shader::SLOT_TAG_BASES`], by IR block and descriptor load.
     tag_bases: HashMap<(usize, Site, u8), (V, V)>,
+    /// Dirty-page tag base pairs `[word0, view_offset_bytes]` read from root
+    /// constants (`USER_ROOT_TAG_BASE`/`OFF`), by IR block and root slot.
+    root_tag_bases: HashMap<(usize, u8), (V, V)>,
+    /// Deferred intra-block dirty-page tags awaiting coalesced flush at IR block
+    /// end (or before a pixel `discard`).
+    pending_tags: Vec<write_tag::PendingDirtyTag>,
     /// Whether buffer UAV stores emit GPU dirty-page write-tags.
     write_tag: bool,
     /// Blocks splitting the edge from one IR block to another.
@@ -2055,6 +2061,8 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             tag_bases: HashMap::new(),
+            root_tag_bases: HashMap::new(),
+            pending_tags: Vec::new(),
             write_tag: super::write_tag_emit(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -2815,6 +2823,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            self.flush_dirty_tags();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();

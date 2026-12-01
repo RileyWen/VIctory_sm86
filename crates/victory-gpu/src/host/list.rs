@@ -76,6 +76,11 @@ pub(crate) struct HostList {
     /// Set if any draw/dispatch recorded on this list used a shader without
     /// full GPU write-tag instrumentation (forces fallback to `card_pass`).
     pub(super) untagged_write: std::sync::atomic::AtomicBool,
+    /// Whether GPU writes (draws, dispatches, copies, clears) may have occurred
+    /// since the last global `UAV_BARRIER(NULL)` on this list. Starts `true` on
+    /// creation/reset so the first barrier on a list is always conservatively
+    /// preserved across command list boundaries.
+    pub(super) uav_dirty: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
     /// the present after its submission; 0 for none.
     pub(super) upscale: std::sync::atomic::AtomicU64,
@@ -1556,6 +1561,25 @@ impl HostList {
         self.untagged_write.load(Ordering::Relaxed)
     }
 
+    /// Notes that a GPU command on this list may have written memory so the
+    /// next global UAV barrier cannot be elided.
+    #[inline]
+    pub(crate) fn mark_uav_dirty(&self) {
+        self.uav_dirty.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn uav_dirty(&self) -> bool {
+        self.uav_dirty.load(Ordering::Relaxed)
+    }
+
+    /// Notes that a global UAV barrier (or stronger global sync) has just been
+    /// recorded with no GPU work after it yet.
+    #[inline]
+    pub(crate) fn clear_uav_dirty(&self) {
+        self.uav_dirty.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
@@ -1564,6 +1588,7 @@ impl HostList {
         self.has_placed.store(false, Ordering::Relaxed);
         self.write_tag_stamp.store(write_tag::next_stamp(), Ordering::Relaxed);
         self.untagged_write.store(false, Ordering::Relaxed);
+        self.uav_dirty.store(true, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();

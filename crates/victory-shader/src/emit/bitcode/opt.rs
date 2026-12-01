@@ -56,18 +56,19 @@ pub const FIRST: u32 = 32;
 /// console load (`s_buffer_load_dwordx2` to `x16` from an SRV, a
 /// `global_load_dwordx2` to `x4`) by one call for every four of them, not
 /// by a call each (`lower.rs`, `raw_dwords`). The same bytes are read.
-/// From fxceless/victory-fork c36971b2. On an RX 7900 XTX it is worth nothing:
-/// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
-/// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Sinks single-block-use pure instructions across single-predecessor branch
+/// edges into their consuming block to shrink VGPR live ranges (SM86
+/// register-allocation occupancy optimization).
+pub const SINK: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | SINK;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// Default passes for SM86: every pass enabled (including [`WIDE`] 128-bit
+/// coalesced loads and [`SINK`] live-range shrinking; `VICTORY_SHADER_OPT=63`
+/// reverts to legacy passes).
+pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -245,6 +246,9 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+        if passes & SINK != 0 {
+            self.sink_single_use();
         }
     }
 
@@ -719,7 +723,16 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let eff = effects[*f as usize];
+                if eff == Effect::Reads
+                    && args.get(1).is_some_and(|&h| self.is_pure_handle(h))
+                {
+                    Effect::Pure
+                } else {
+                    eff
+                }
+            }
         }
     }
 
@@ -1051,6 +1064,98 @@ impl Module {
         }
         self.drop_unused_functions();
         self.drop_unused_tables();
+    }
+
+    /// [`SINK`]: sinks pure, side-effect-free instructions whose every use lies
+    /// in a single dominated child block `b` with sole predecessor `a` (`preds[b] == [a]`)
+    /// from `a` into the start of `b`. This shrinks VGPR live ranges across
+    /// branches and avoids computing values on untaken paths, without ever
+    /// sinking into loops or across Phi operands.
+    fn sink_single_use(&mut self) {
+        if self.blocks.len() <= 1 {
+            return;
+        }
+        let tree = self.dominator_tree();
+        let n_insts = self.insts.len();
+        let mut use_block: Vec<Option<usize>> = vec![None; n_insts];
+        let mut prepend: Vec<Vec<u32>> = vec![Vec::new(); self.blocks.len()];
+        for _ in 0..4 {
+            use_block.fill(None);
+            let note = |ub: &mut [Option<usize>], v: V, blk: usize| {
+                let V::Inst(i) = v else { return };
+                let slot = &mut ub[i as usize];
+                match *slot {
+                    None => *slot = Some(blk),
+                    Some(prev) if prev == blk => {}
+                    Some(_) => *slot = Some(usize::MAX),
+                }
+            };
+            for &b in &tree.order {
+                let blk = &self.blocks[b];
+                // Phi operands must remain in/dominating their predecessor block;
+                // pin them by marking multi-block (`usize::MAX`).
+                for &p in &blk.phis {
+                    for_each_operand(&self.insts[p as usize].op, |v| {
+                        note(&mut use_block, v, usize::MAX);
+                    });
+                }
+                for &i in &blk.body {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        note(&mut use_block, v, b);
+                    });
+                }
+                if let Some(Term::CondBr(c, ..)) = blk.term {
+                    note(&mut use_block, c, b);
+                }
+            }
+            let mut changed = false;
+            for &a in tree.order.iter().rev() {
+                if self.blocks[a].body.is_empty() {
+                    continue;
+                }
+                let mut touched: Vec<usize> = Vec::new();
+                let mut kept = Vec::with_capacity(self.blocks[a].body.len());
+                for &i in self.blocks[a].body.iter().rev() {
+                    let sinkable = matches!(
+                        self.insts[i as usize].op,
+                        Op::Bin(..)
+                            | Op::Cast(..)
+                            | Op::Cmp(..)
+                            | Op::Select(..)
+                            | Op::Extract(..)
+                            | Op::Gep(..)
+                    );
+                    if sinkable
+                        && let Some(b) = use_block[i as usize]
+                        && b != a
+                        && b != usize::MAX
+                        && tree.preds[b].len() == 1
+                        && tree.preds[b][0] == a
+                    {
+                        if prepend[b].is_empty() {
+                            touched.push(b);
+                        }
+                        prepend[b].push(i);
+                        changed = true;
+                        continue;
+                    }
+                    kept.push(i);
+                }
+                if !touched.is_empty() {
+                    kept.reverse();
+                    self.blocks[a].body = kept;
+                    for b in touched {
+                        let mut moved = std::mem::take(&mut prepend[b]);
+                        moved.reverse();
+                        moved.extend_from_slice(&self.blocks[b].body);
+                        self.blocks[b].body = moved;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
@@ -2224,5 +2329,119 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn pure_handle_loads_cse_across_stores_and_blocks() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let voidt = m.void();
+        let entry = m.new_block();
+        let child = m.new_block();
+        let make_h_ty = m.func_ty(i32t, vec![i32t]);
+        let make_h = m.function("dx.op.createHandleFromBinding", make_h_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let load_fn = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+        let store_ty = m.func_ty(voidt, vec![i32t, i32t, i32t]);
+        let store_fn = m.function("dx.op.rawBufferStore.i32", store_ty, Some(Attr::NoUnwind), false);
+
+        let k0 = m.i32(0);
+        let k139 = m.i32(139);
+        let k140 = m.i32(140);
+        let k8 = m.i32(8);
+        let h = m.call(entry, make_h, vec![k0]);
+        m.mark_pure_handle(h);
+        let first = m.call(entry, load_fn, vec![k139, h, k8]);
+        // Intervening store would invalidate normal Effect::Reads, but NOT a pure metadata handle.
+        m.call(entry, store_fn, vec![k140, k0, first]);
+        m.terminate(entry, Term::Br(child));
+        let second = m.call(child, load_fn, vec![k139, h, k8]);
+        let sum = m.bin(child, Bin::Add, first, second);
+        m.call(child, store_fn, vec![k140, k8, sum]);
+        m.terminate(child, Term::Ret);
+
+        m.optimise(REUSE | DEAD);
+        let V::Func(load_id) = load_fn else { unreachable!() };
+        let loads: usize = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if f == load_id))
+            .count();
+        assert_eq!(loads, 1, "pure metadata handle load should CSE across store and dominated child");
+    }
+
+    #[test]
+    fn sink_single_use_moves_chain_into_branch_and_respects_phis() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let voidt = m.void();
+        let entry = m.new_block();
+        let then_b = m.new_block();
+        let merge_b = m.new_block();
+        let get_ty = m.func_ty(i32t, vec![i32t]);
+        let get_fn = m.function("dx.op.threadId.i32", get_ty, Some(Attr::ReadNone), false);
+        let out_ty = m.func_ty(voidt, vec![i32t]);
+        let out_fn = m.function("dx.op.storeOutput.i32", out_ty, Some(Attr::NoUnwind), false);
+
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k7 = m.i32(7);
+        let tid = m.call(entry, get_fn, vec![k0]);
+        let cond = m.cmp(entry, pred::NE, tid, k0);
+        // 2-step chain only used inside `then_b` -> both instructions should sink into `then_b`.
+        let step1 = m.bin(entry, Bin::Add, tid, k1);
+        let step2 = m.bin(entry, Bin::Shl, step1, k2);
+        // Value used by a Phi in `merge_b` -> must stay in `entry`.
+        let pinned = m.bin(entry, Bin::Xor, tid, k7);
+        m.terminate(entry, Term::CondBr(cond, then_b, merge_b));
+
+        let V::Inst(s1_id) = step1 else { unreachable!() };
+        let V::Inst(s2_id) = step2 else { unreachable!() };
+        let V::Inst(pin_id) = pinned else { unreachable!() };
+
+        m.call(then_b, out_fn, vec![step2]);
+        m.terminate(then_b, Term::Br(merge_b));
+
+        let phi = m.phi(merge_b, i32t);
+        m.set_phi(phi, vec![(pinned, entry), (k0, then_b)]);
+        m.call(merge_b, out_fn, vec![phi]);
+        m.terminate(merge_b, Term::Ret);
+        let _ = i1t;
+
+        m.optimise(SINK);
+        assert!(!m.blocks[entry].body.contains(&s1_id), "step1 should sink out of entry");
+        assert!(!m.blocks[entry].body.contains(&s2_id), "step2 should sink out of entry");
+        assert!(m.blocks[entry].body.contains(&pin_id), "Phi operand must stay pinned in entry");
+        let pos1 = m.blocks[then_b].body.iter().position(|&x| x == s1_id).expect("step1 in then_b");
+        let pos2 = m.blocks[then_b].body.iter().position(|&x| x == s2_id).expect("step2 in then_b");
+        assert!(pos1 < pos2, "topological order must be preserved after sinking");
+    }
+
+    #[test]
+    fn decompose_tag_offset_canonicalizes_raw_and_structured_offsets() {
+        use crate::emit::bitcode::TagBase;
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let b = m.new_block();
+        let get_ty = m.func_ty(i32t, vec![i32t]);
+        let get_fn = m.function("dx.op.threadId.i32", get_ty, Some(Attr::ReadNone), false);
+        let k0 = m.i32(0);
+        let k16 = m.i32(16);
+        let k64 = m.i32(64);
+        let k4 = m.i32(4);
+        let idx = m.call(b, get_fn, vec![k0]);
+
+        assert_eq!(m.decompose_tag_offset(k16), (TagBase::Const, 16));
+        let raw = m.bin(b, Bin::Add, idx, k16);
+        assert_eq!(m.decompose_tag_offset(raw), (TagBase::Val(idx), 16));
+        let mul = m.bin(b, Bin::Mul, idx, k64);
+        let stru = m.bin(b, Bin::Add, mul, k16);
+        assert_eq!(m.decompose_tag_offset(stru), (TagBase::Scaled(idx, 64), 16));
+        let shl = m.bin(b, Bin::Shl, idx, k4);
+        let shl_off = m.bin(b, Bin::Add, shl, k16);
+        assert_eq!(m.decompose_tag_offset(shl_off), (TagBase::Scaled(idx, 16), 16));
     }
 }

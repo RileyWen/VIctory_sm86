@@ -1283,6 +1283,7 @@ impl Host {
                 has_placed: std::sync::atomic::AtomicBool::new(false),
                 write_tag_stamp: std::sync::atomic::AtomicU32::new(write_tag::next_stamp()),
                 untagged_write: std::sync::atomic::AtomicBool::new(false),
+                uav_dirty: std::sync::atomic::AtomicBool::new(true),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],

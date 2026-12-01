@@ -255,6 +255,7 @@ impl HostList {
             (None, None) => return false,
         }
         unsafe { wait_for_all(host, &self.list) };
+        self.clear_uav_dirty();
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);

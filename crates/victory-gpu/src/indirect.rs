@@ -425,6 +425,15 @@ pub(crate) fn bound_ahead(
     clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
 }
 
+/// Whether [`record_clamp_as`] emits the legacy global `uav_barrier()` after
+/// clamping (`VICTORY_INDIRECT_POST_UAV=1` restores it). Off by default: the
+/// `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` transition on `dst` already makes
+/// clamped records visible to `ExecuteIndirect` (matching `indirect::batch`).
+fn indirect_post_uav() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_POST_UAV").is_some_and(|v| v == "1"))
+}
+
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
 /// the list left it in; afterwards the list knows it is readable as
 /// indirect arguments.
@@ -440,9 +449,15 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let pre_dirty = list.uav_dirty() || !crate::list::smart_barriers();
+    let recorded = record_clamp_with(c, &list.list, (dst, before), budget, src, count, spec, ahead, pre_dirty);
     if recorded {
         list.indirect_readable(dst);
+        if spec.2 > 0 {
+            list.mark_uav_dirty();
+        } else if pre_dirty {
+            list.clear_uav_dirty();
+        }
     }
     recorded
 }
@@ -453,7 +468,22 @@ fn clamp_into(
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn record_clamp_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_with(c, l, dst, budget, src, count, spec, ahead, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_with(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
@@ -462,6 +492,7 @@ fn record_clamp_as(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    pre_dirty: bool,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -533,10 +564,11 @@ fn record_clamp_as(
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         ),
     ];
-    let skip = usize::from(!waits);
+    let skip_first = usize::from(!(waits && pre_dirty));
+    let skip_second = usize::from(!(waits && indirect_post_uav()));
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        l.ResourceBarrier(&first[skip_first..]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -547,7 +579,7 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.ResourceBarrier(&second[skip_second..]);
     }
     true
 }
@@ -603,7 +635,9 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    let pre_dirty = list.uav_dirty() || !crate::list::smart_barriers();
+    batch::record_with(c, &list.list, (&dst, before), budget, sources, jobs, pre_dirty);
+    list.mark_uav_dirty();
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))

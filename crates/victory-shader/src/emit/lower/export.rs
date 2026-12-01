@@ -11,13 +11,14 @@ impl<'a> Lower<'a> {
         }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
-        let c = self.cur;
         if let Some(g) = guard
             && !mesh
         {
             if !(e.done && self.s.pixel) {
                 return Err("a conditional export");
             }
+            self.flush_dirty_tags();
+            let c = self.cur;
             let t = self.s.m.bool(true);
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
             self.s

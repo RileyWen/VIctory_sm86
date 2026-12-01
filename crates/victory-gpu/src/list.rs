@@ -990,6 +990,44 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
+/// Whether smart buffer-barrier filtering & redundant global `UAV_BARRIER(NULL)`
+/// elision are active (`VICTORY_SMART_BARRIERS=0` reverts to unconditional global
+/// UAV barriers on every buffer barrier).
+#[cfg(windows)]
+pub(crate) fn smart_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMART_BARRIERS").is_none_or(|v| v != "0"))
+}
+
+/// Pure classifier for whether a console barrier on a buffer requires a host
+/// global `UAV_BARRIER(NULL)`:
+/// - `kind == 2` (explicit UAV barrier): always `true`.
+/// - `kind == 0` (transition): `false` for `BEGIN_ONLY` split halves and for
+///   pure read-to-read transitions where neither `state_before` nor
+///   `state_after` contains a GPU write state (`UAV`, `COPY_DEST`,
+///   `RENDER_TARGET`, `DEPTH_WRITE`, `STREAM_OUT`).
+/// - `kind == 1` (aliasing) or unknown: `false`.
+#[inline]
+pub(crate) const fn buffer_barrier_needs_uav(
+    kind: u32,
+    flags: u32,
+    state_before: u32,
+    state_after: u32,
+) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400;
+    match kind {
+        2 => true,
+        0 => {
+            if flags & BEGIN_ONLY != 0 {
+                return false;
+            }
+            ((state_before | state_after) & WRITE_STATES) != 0
+        }
+        _ => false,
+    }
+}
+
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
 const UAV_BARRIER: Barrier = Barrier {
@@ -1011,15 +1049,45 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        let smart = smart_barriers();
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        let buffer_needs_uav = barriers.iter().any(|b| {
+            !b.first.is_null()
+                && crate::resource::buffer_bytes(b.first).is_some()
+                && if smart {
+                    buffer_barrier_needs_uav(b.kind, b.flags, (b.second >> 32) as u32, b.last as u32)
+                } else {
+                    b.kind != 1
+                }
+        });
+        if smart {
+            let mut had_global_uav = false;
+            host.retain(|b| {
+                let is_global = b.kind == 2 && b.first.is_null();
+                if !is_global {
+                    return true;
+                }
+                if had_global_uav || !list.uav_dirty() {
+                    return false;
+                }
+                had_global_uav = true;
+                true
+            });
+            if buffer_needs_uav && !had_global_uav && list.uav_dirty() {
+                host.push(UAV_BARRIER);
+                had_global_uav = true;
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+            if had_global_uav {
+                list.clear_uav_dirty();
+            }
+        } else if buffer_needs_uav {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -1051,6 +1119,30 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
+}
+
+/// Moves multiple title textures to their target states in a single batched
+/// `ResourceBarrier` call, avoiding per-texture barrier overhead and driver WFI splits.
+#[cfg(windows)]
+pub(crate) fn ensure_states(list: &crate::host::HostList, items: &[(This, u32)]) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES as State,
+    };
+    let mut batch: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    for &(resource, state) in items {
+        if let Some((texture, before)) = list.transition(resource, state) {
+            let legal = crate::host::legal_state(texture, state);
+            batch.push(crate::host::transition(
+                texture,
+                State(before as i32),
+                State(legal as i32),
+            ));
+        }
+    }
+    if !batch.is_empty() {
+        // SAFETY: an open list and live host textures.
+        unsafe { list.list.ResourceBarrier(&batch) };
     }
 }
 
@@ -1174,12 +1266,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
+            ensure_states(list, &[(dst, COPY_DEST), (src, COPY_SOURCE)]);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            list.mark_uav_dirty();
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1409,6 +1501,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        list.mark_uav_dirty();
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1474,6 +1567,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    list.mark_uav_dirty();
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -1523,8 +1617,7 @@ extern "system" fn resolve(
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
-        ensure_state(list, dst, RESOLVE_DEST);
-        ensure_state(list, src, RESOLVE_SOURCE);
+        ensure_states(list, &[(dst, RESOLVE_DEST), (src, RESOLVE_SOURCE)]);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
@@ -1556,6 +1649,7 @@ extern "system" fn resolve(
                 );
             }
         }
+        list.mark_uav_dirty();
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -1610,6 +1704,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        list.mark_uav_dirty();
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1657,6 +1752,7 @@ extern "system" fn clear_dsv(
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
+        list.mark_uav_dirty();
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -2689,5 +2785,36 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn buffer_barrier_classifier_filters_read_to_read_and_begin_only() {
+        const SRV: u32 = 0x40 | 0x80;
+        const VERTEX: u32 = 0x1;
+        const INDEX: u32 = 0x2;
+        const INDIRECT: u32 = 0x200;
+        const UAV: u32 = 0x8;
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SRC: u32 = 0x800;
+
+        // Pure read -> read transitions need no global UAV barrier.
+        assert!(!buffer_barrier_needs_uav(0, 0, SRV, VERTEX));
+        assert!(!buffer_barrier_needs_uav(0, 0, INDEX, INDIRECT));
+        assert!(!buffer_barrier_needs_uav(0, 0, COPY_SRC, SRV));
+
+        // BEGIN_ONLY split barrier halves never emit a barrier.
+        assert!(!buffer_barrier_needs_uav(0, 1, UAV, SRV));
+        assert!(!buffer_barrier_needs_uav(0, 1, COPY_DEST, SRV));
+
+        // END_ONLY (flags == 2) or normal (flags == 0) involving write states MUST sync.
+        assert!(buffer_barrier_needs_uav(0, 0, UAV, SRV));
+        assert!(buffer_barrier_needs_uav(0, 2, UAV, INDIRECT));
+        assert!(buffer_barrier_needs_uav(0, 0, SRV, UAV));
+        assert!(buffer_barrier_needs_uav(0, 0, COPY_DEST, SRV));
+        assert!(buffer_barrier_needs_uav(0, 0, SRV, COPY_DEST));
+
+        // Explicit UAV barrier (kind == 2) always needs sync; aliasing (kind == 1) does not.
+        assert!(buffer_barrier_needs_uav(2, 0, 0, 0));
+        assert!(!buffer_barrier_needs_uav(1, 0, 0, 0));
     }
 }

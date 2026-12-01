@@ -1889,8 +1889,15 @@ impl State {
         let epoch = list.epoch();
         if epoch == 0 || self.targets_ready != (list_ptr, epoch, depth_read_as_srv) {
             const RENDER_TARGET: u32 = 0x4;
+            let mut batch: [(This, u32); 16] = [(std::ptr::null(), 0); 16];
+            let mut n = 0usize;
             for &t in &self.targets {
-                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                if n < batch.len() {
+                    batch[n] = (t as This, RENDER_TARGET);
+                    n += 1;
+                } else {
+                    crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                }
             }
             if self.depth != 0 {
                 // A depth texture shaders also write: what they wrote, first.
@@ -1909,7 +1916,15 @@ impl State {
                 } else {
                     DEPTH_WRITE
                 };
-                crate::list::ensure_state(list, self.depth as This, state);
+                if n < batch.len() {
+                    batch[n] = (self.depth as This, state);
+                    n += 1;
+                } else {
+                    crate::list::ensure_state(list, self.depth as This, state);
+                }
+            }
+            if n > 0 {
+                crate::list::ensure_states(list, &batch[..n]);
             }
             self.targets_ready = (list_ptr, list.epoch(), depth_read_as_srv);
         }
@@ -3897,6 +3912,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.mark_uav_dirty();
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4492,6 +4508,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+            list.mark_uav_dirty();
             self.drew(Some(p));
             self.mesh_scissor(list, false);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5000,6 +5017,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.mark_uav_dirty();
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5187,6 +5205,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.mark_uav_dirty();
             self.drew(p);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5541,6 +5560,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                list.mark_uav_dirty();
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

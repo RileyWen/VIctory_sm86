@@ -420,6 +420,9 @@ impl Shader {
             &[bind, r, f],
         );
         let h = self.annotate(block, h, 11, 0);
+        if matches!(slot, SLOT_TAG_BASES | SLOT_STRIDES | SLOT_TABLE_STRIDES) {
+            self.m.mark_pure_handle(h);
+        }
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
         h

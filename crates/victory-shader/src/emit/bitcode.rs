@@ -226,6 +226,19 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Immutable host metadata SRV handles (e.g. `SLOT_TAG_BASES`,
+    /// `SLOT_STRIDES`, `SLOT_TABLE_STRIDES`) whose `rawBufferLoad`s are
+    /// invariant across the entire invocation and safe for dominator-tree CSE.
+    pure_handles: Vec<V>,
+}
+
+/// Canonical decomposition of a byte offset expression for intra-block
+/// write-tag coalescing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TagBase {
+    Const,
+    Val(V),
+    Scaled(V, u32),
 }
 
 impl Module {
@@ -384,6 +397,76 @@ impl Module {
         {
             self.tags.insert(i, tag);
         }
+    }
+
+    /// Marks `h` as an immutable host metadata SRV handle whose `rawBufferLoad`
+    /// results are invariant across the shader invocation.
+    pub(crate) fn mark_pure_handle(&mut self, h: V) {
+        if !self.pure_handles.contains(&h) {
+            self.pure_handles.push(h);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_pure_handle(&self, h: V) -> bool {
+        self.pure_handles.contains(&h)
+    }
+
+    /// Extracts an unsigned 32-bit constant from `v` if `v` is an integer constant.
+    pub(crate) fn const_u32(&self, v: V) -> Option<u32> {
+        let V::Const(c) = v else {
+            return None;
+        };
+        match self.consts[c as usize].1 {
+            Const::Int(n) => Some(n as u32),
+            _ => None,
+        }
+    }
+
+    /// Decomposes a byte offset SSA value into `(TagBase, const_byte_offset)` so
+    /// intra-block write-tag coalescing recognizes consecutive fields of the same
+    /// raw or structured buffer element (`base + k`, `idx * stride + k`, `(idx << s) + k`).
+    pub(crate) fn decompose_tag_offset(&self, v: V) -> (TagBase, u32) {
+        if let Some(k) = self.const_u32(v) {
+            return (TagBase::Const, k);
+        }
+        let mut base = v;
+        let mut off = 0u32;
+        if let V::Inst(i) = base
+            && let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op
+        {
+            if let Some(k) = self.const_u32(b) {
+                base = a;
+                off = k;
+            } else if let Some(k) = self.const_u32(a) {
+                base = b;
+                off = k;
+            }
+        }
+        if let Some(k) = self.const_u32(base) {
+            return (TagBase::Const, k.wrapping_add(off));
+        }
+        if let V::Inst(i) = base {
+            match self.insts[i as usize].op {
+                Op::Bin(Bin::Mul, a, b) => {
+                    if let Some(s) = self.const_u32(b) {
+                        return (TagBase::Scaled(a, s), off);
+                    }
+                    if let Some(s) = self.const_u32(a) {
+                        return (TagBase::Scaled(b, s), off);
+                    }
+                }
+                Op::Bin(Bin::Shl, a, b) => {
+                    if let Some(sh) = self.const_u32(b)
+                        && sh < 32
+                    {
+                        return (TagBase::Scaled(a, 1u32 << sh), off);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (TagBase::Val(base), off)
     }
 
     pub fn new_block(&mut self) -> usize {
