@@ -25,7 +25,8 @@ pub(crate) struct TableBatch {
     pub(super) twin_srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     pub(super) dst_ranges: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     pub(super) dst_sizes: Vec<u32>,
-    pub(super) pinned: Vec<std::sync::Arc<SharedHeap>>,
+    pub(super) pinned: Vec<std::sync::Arc<Chunk<SharedHeap>>>,
+    pub(super) last_pinned_ptr: usize,
     pub(super) retired: Vec<ID3D12Resource>,
 }
 
@@ -39,6 +40,7 @@ thread_local! {
             dst_ranges: Vec::new(),
             dst_sizes: Vec::new(),
             pinned: Vec::new(),
+            last_pinned_ptr: 0,
             retired: Vec::new(),
         })
     };
@@ -89,10 +91,21 @@ impl TableBatch {
     /// its write-once slots cannot be recycled until `flush_table_batch` finishes
     /// `CopyDescriptors`.
     #[inline]
-    pub(super) fn pin(&mut self, heap: &std::sync::Arc<SharedHeap>) {
-        if !self.pinned.iter().any(|h| std::sync::Arc::ptr_eq(h, heap)) {
-            self.pinned.push(std::sync::Arc::clone(heap));
+    pub(super) fn pin(&mut self, chunk: &std::sync::Arc<Chunk<SharedHeap>>) {
+        let ptr = std::sync::Arc::as_ptr(chunk) as usize;
+        if self.last_pinned_ptr == ptr {
+            return;
         }
+        self.last_pinned_ptr = ptr;
+        if !self.pinned.iter().any(|h| std::sync::Arc::ptr_eq(h, chunk)) {
+            self.pinned.push(std::sync::Arc::clone(chunk));
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_pinned(&mut self) {
+        self.pinned.clear();
+        self.last_pinned_ptr = 0;
     }
 
     /// Returns a flushed batch to the thread-local cache to retain capacity.
@@ -103,7 +116,7 @@ impl TableBatch {
         self.twin_srcs.clear();
         self.dst_ranges.clear();
         self.dst_sizes.clear();
-        self.pinned.clear();
+        self.clear_pinned();
         self.retired.clear();
         let _ = SPARE_TABLE_BATCH.try_with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut() {
@@ -382,4 +395,269 @@ pub(super) static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// 4-way cache-line false sharing.
 #[repr(align(64))]
 pub(super) struct DynamicKeptSlot(pub(super) Mutex<Option<ID3D12Resource>>);
+
+// ============================================================================
+// Dynamic descriptor slot sizing, allocation, release, and backpressure (I2)
+// ============================================================================
+
+/// Slots past the title's in a view heap, for tables a draw needs made
+/// afresh (constant buffers copied per draw). A list holds the slots it
+/// took until it is reset (its submissions have run) or released.
+pub(crate) const DYNAMIC: u32 = 1 << 18;
+
+/// Low/high watermarks for lookahead backpressure on `victory-list` workers
+/// (~19% / 25% of `DYNAMIC = 262,144`) so dense-forest frames never exhaust
+/// dynamic slots across two in-flight frames while preserving all 737,855
+/// title slots on NVIDIA's 1,000,000-view heap.
+pub(super) const DYNAMIC_LOW_WATERMARK: u32 = 49_152;
+pub(super) const DYNAMIC_RESUME_WATERMARK: u32 = 65_536;
+
+/// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
+/// (0: none): up to four times as many where the host heap has the room (a
+/// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
+/// sets the most).
+pub(super) fn dynamic_slots(count: u32, null: u32) -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_DYNAMIC_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DYNAMIC << 2)
+    });
+    if null < PORTABLE_VIEWS {
+        return DYNAMIC;
+    }
+    null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
+static DYNAMIC_PRESSURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DYNAMIC_FREED_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static DYNAMIC_WAITERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DYNAMIC_FREED_LOCK: Mutex<()> = Mutex::new(());
+static DYNAMIC_FREED_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Whether any full-sized host view heap is currently below its dynamic-slot
+/// low watermark (`< DYNAMIC_LOW_WATERMARK` free slots).
+#[inline]
+pub(crate) fn dynamic_pressure() -> bool {
+    DYNAMIC_PRESSURE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn update_dynamic_pressure(free: u32, total: u32) {
+    if total < DYNAMIC_RESUME_WATERMARK {
+        return;
+    }
+    if free < DYNAMIC_LOW_WATERMARK {
+        if !DYNAMIC_PRESSURE.load(std::sync::atomic::Ordering::Relaxed) {
+            DYNAMIC_PRESSURE.store(true, std::sync::atomic::Ordering::Release);
+        }
+    } else if free >= DYNAMIC_RESUME_WATERMARK
+        && DYNAMIC_PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        DYNAMIC_PRESSURE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Signals waiting recording / lookahead threads that dynamic slots were freed.
+/// Zero-lock fast path when `DYNAMIC_WAITERS == 0`.
+#[inline]
+pub(crate) fn notify_dynamic_freed() {
+    use std::sync::atomic::Ordering::SeqCst;
+    DYNAMIC_FREED_SEQ.fetch_add(1, SeqCst);
+    if DYNAMIC_WAITERS.load(SeqCst) > 0 {
+        let _guard = DYNAMIC_FREED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DYNAMIC_FREED_CV.notify_all();
+    }
+}
+
+struct DynamicWaiterGuard;
+
+impl DynamicWaiterGuard {
+    #[inline]
+    fn enter() -> Self {
+        DYNAMIC_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for DynamicWaiterGuard {
+    #[inline]
+    fn drop(&mut self) {
+        DYNAMIC_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Waits up to `timeout` for `notify_dynamic_freed()` to advance past `seen_seq`,
+/// returning the latest sequence number.
+pub(crate) fn wait_dynamic_freed(seen_seq: u64, timeout: std::time::Duration) -> u64 {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _waiter = DynamicWaiterGuard::enter();
+    let cur = DYNAMIC_FREED_SEQ.load(SeqCst);
+    if cur != seen_seq {
+        return cur;
+    }
+    let guard = DYNAMIC_FREED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = DYNAMIC_FREED_SEQ.load(SeqCst);
+    if cur != seen_seq {
+        return cur;
+    }
+    let _ = DYNAMIC_FREED_CV
+        .wait_timeout(guard, timeout)
+        .unwrap_or_else(|e| e.into_inner());
+    DYNAMIC_FREED_SEQ.load(SeqCst)
+}
+
+#[inline]
+pub(crate) fn dynamic_freed_seq() -> u64 {
+    DYNAMIC_FREED_SEQ.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+impl HostHeap {
+    /// Silent non-blocking attempt to reserve `n` consecutive dynamic slots.
+    pub(crate) fn try_dynamic(&self, n: u32) -> Option<u32> {
+        if self.sampler || n == 0 || n > self.dynamic {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
+            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let found = if enough { guard.alloc(n as usize) } else { None };
+        let Some(first) = found else {
+            if enough {
+                self.too_long
+                    .fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+            }
+            if self.dynamic >= DYNAMIC_RESUME_WATERMARK {
+                DYNAMIC_PRESSURE.store(true, std::sync::atomic::Ordering::Release);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+            return None;
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+        let prev = self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        update_dynamic_pressure(prev.saturating_sub(n), self.dynamic);
+        Some(self.count + first as u32)
+    }
+
+    /// `n` consecutive free dynamic slots (view heaps only), taken until
+    /// [`HostHeap::release`]: the first's index. Logs once if refused.
+    pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        if let Some(first) = self.try_dynamic(n) {
+            return Some(first);
+        }
+        Self::note_dynamic_refused(n);
+        None
+    }
+
+    /// Reserves `n` consecutive dynamic slots, first trying non-blocking, then
+    /// settling in-flight GPU work, and finally performing a deadlock-safe
+    /// progress-aware wait while earlier translated submissions drain through
+    /// `queue::behind` -> `victory-submit` -> `relay_land`.
+    pub(crate) fn dynamic_or_recover(&self, n: u32) -> Option<u32> {
+        if let Some(first) = self.try_dynamic(n) {
+            return Some(first);
+        }
+        // Step 1: drain already-submitted GPU flights (`host.line`).
+        crate::host::settle_for_fence();
+        if let Some(first) = self.try_dynamic(n) {
+            return Some(first);
+        }
+        // Step 2: if earlier translated submissions are queued in `queue::behind`
+        // and `victory-submit` is NOT blocked waiting for THIS recording, wait in
+        // short slices on `DYNAMIC_FREED` while `victory-submit` submits & lands them.
+        if crate::queue::queued() > 0 && !crate::list::thin::is_awaited_by_submit() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            loop {
+                if crate::list::thin::is_awaited_by_submit() {
+                    break;
+                }
+                let seq = dynamic_freed_seq();
+                if let Some(first) = self.try_dynamic(n) {
+                    return Some(first);
+                }
+                crate::host::settle_for_fence();
+                if let Some(first) = self.try_dynamic(n) {
+                    return Some(first);
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let slice = (deadline - now).min(std::time::Duration::from_millis(2));
+                let _ = wait_dynamic_freed(seq, slice);
+                if crate::queue::queued() == 0 {
+                    crate::host::settle_for_fence();
+                    if let Some(first) = self.try_dynamic(n) {
+                        return Some(first);
+                    }
+                    break;
+                }
+            }
+        }
+        Self::note_dynamic_refused(n);
+        None
+    }
+
+    fn note_dynamic_refused(n: u32) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
+    }
+
+    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
+    /// returned), only if `id` matches this host heap.
+    ///
+    /// [`dynamic`]: HostHeap::dynamic
+    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+        if id != self.id {
+            return;
+        }
+        let Some(at) = first.checked_sub(self.count) else {
+            return;
+        };
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let given = guard.clear_range(at as usize, n as usize);
+        if given > 0 {
+            let prev = self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long
+                .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            update_dynamic_pressure(prev + given, self.dynamic);
+            drop(guard);
+            notify_dynamic_freed();
+        }
+    }
+
+    /// Releases many dynamic ranges of this host heap under a single lock.
+    pub(crate) fn release_batch(&self, id: u64, ranges: &[(u32, u32)]) {
+        if id != self.id || ranges.is_empty() {
+            return;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = 0u32;
+        for &(first, n) in ranges {
+            if let Some(at) = first.checked_sub(self.count) {
+                given += guard.clear_range(at as usize, n as usize);
+            }
+        }
+        if given > 0 {
+            let prev = self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long
+                .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            update_dynamic_pressure(prev + given, self.dynamic);
+            drop(guard);
+            notify_dynamic_freed();
+        }
+    }
+}
 

@@ -176,9 +176,51 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(1);
+/// Recording ID currently awaited by `victory-submit` in [`Recording::wait`].
+/// A `victory-list` thread translating this recording MUST NOT stall waiting
+/// for `victory-submit` to free dynamic descriptor slots (deadlock guard).
+static SUBMIT_AWAITED_RECORDING: AtomicU64 = AtomicU64::new(0);
+/// Number of `victory-list` worker threads currently translating a recording.
+static ACTIVE_TRANSLATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static CURRENT_RECORDING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns `true` if the current thread is translating the exact `Recording`
+/// that `victory-submit` is currently blocked waiting on.
+#[inline]
+pub(crate) fn is_awaited_by_submit() -> bool {
+    let cur = CURRENT_RECORDING.get();
+    cur != 0 && SUBMIT_AWAITED_RECORDING.load(Acquire) == cur
+}
+
+struct ActiveTranslatorGuard {
+    prev_recording: u64,
+}
+
+impl ActiveTranslatorGuard {
+    #[inline]
+    fn enter(recording_id: u64) -> Self {
+        ACTIVE_TRANSLATORS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let prev_recording = CURRENT_RECORDING.replace(recording_id);
+        Self { prev_recording }
+    }
+}
+
+impl Drop for ActiveTranslatorGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CURRENT_RECORDING.set(self.prev_recording);
+        ACTIVE_TRANSLATORS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
+    id: u64,
     kind: u32,
     inner: Mutex<Inner>,
     /// Translated to its end.
@@ -203,6 +245,7 @@ struct Inner {
 impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
+            id: NEXT_RECORDING_ID.fetch_add(1, Relaxed),
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
@@ -217,10 +260,24 @@ impl Recording {
 
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
+        if self.done() {
+            return;
+        }
+        let prev = SUBMIT_AWAITED_RECORDING.swap(self.id, std::sync::atomic::Ordering::AcqRel);
+        // Wake any `victory-list` thread paused on dynamic-slot backpressure
+        // so the recording `victory-submit` needs completes without delay.
+        crate::descriptor::host::notify_dynamic_freed();
         let mut inner = held(&self.inner);
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
+        drop(inner);
+        let _ = SUBMIT_AWAITED_RECORDING.compare_exchange(
+            self.id,
+            prev,
+            std::sync::atomic::Ordering::AcqRel,
+            Relaxed,
+        );
     }
 
     /// The list of ours it went to (null: it was never begun).
@@ -299,16 +356,21 @@ fn back_list(kind: u32) -> This {
     list
 }
 
-fn start() {
-    let cpus = std::thread::available_parallelism().map_or(12usize, |n| n.get());
-    // On <=12 logical CPUs (6-core), cap THIN to 4 workers at BELOW_NORMAL priority
-    // so background command-list translation never starves real-time audio or
-    // `victory-submit` (`VICTORY_THIN_THREADS` / `VICTORY_THIN_PRIORITY` override).
-    let default_threads = if cpus <= 12 {
-        (cpus / 3).clamp(2, 4)
+pub(crate) fn default_thin_threads(cpus: usize) -> usize {
+    // On <=12 logical CPUs (6-core), cap THIN to 3 workers at BELOW_NORMAL
+    // priority: with Phase I's lock-free L1 + stride-1 double-buffered
+    // SharedViewPool, 3 threads finish a frame well inside GPU frame time
+    // while keeping total steady-state CPU utilization below 100%.
+    if cpus <= 12 {
+        (cpus / 4).clamp(2, 3)
     } else {
         (cpus / 2).clamp(2, 8)
-    };
+    }
+}
+
+fn start() {
+    let cpus = std::thread::available_parallelism().map_or(12usize, |n| n.get());
+    let default_threads = default_thin_threads(cpus);
     let threads = std::env::var("VICTORY_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -330,6 +392,27 @@ fn start() {
             crate::cores::assign_role("victory-list", crate::cores::CoreRole::ThinList);
             crate::queue::no_drain_here();
             loop {
+                // Phase I2b: lookahead backpressure when dynamic descriptor
+                // slots dip below the low watermark. Always keeps >=1 active
+                // translator (and immediately wakes if `victory-submit` is
+                // waiting on any recording) so forward progress is guaranteed.
+                while crate::descriptor::host::dynamic_pressure()
+                    && ACTIVE_TRANSLATORS.load(Acquire) >= 1
+                    && SUBMIT_AWAITED_RECORDING.load(Acquire) == 0
+                    && crate::queue::queued() > 0
+                {
+                    let seq = crate::descriptor::host::dynamic_freed_seq();
+                    if !crate::descriptor::host::dynamic_pressure()
+                        || ACTIVE_TRANSLATORS.load(Acquire) == 0
+                        || SUBMIT_AWAITED_RECORDING.load(Acquire) != 0
+                    {
+                        break;
+                    }
+                    let _ = crate::descriptor::host::wait_dynamic_freed(
+                        seq,
+                        std::time::Duration::from_millis(2),
+                    );
+                }
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
@@ -339,6 +422,7 @@ fn start() {
                         }
                     }
                 };
+                let _active = ActiveTranslatorGuard::enter(recording.id);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }

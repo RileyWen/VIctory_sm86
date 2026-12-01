@@ -33,7 +33,10 @@ mod view_meta;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use alloc::TableBatch;
+pub(crate) use alloc::{
+    DYNAMIC, TableBatch, dynamic_freed_seq, dynamic_pressure, notify_dynamic_freed,
+    wait_dynamic_freed,
+};
 use alloc::*;
 pub(crate) use spans::{
     FLIPPED, NEW_LATER, PAGE_WRITES, PendingListFlip, SPANS_QUICK, STALE, Spans,
@@ -48,8 +51,7 @@ pub(crate) use texture_queue::{
 };
 use texture_queue::*;
 pub(crate) use view_cache::{
-    Listed, list_views, list_views_persist, list_views_stats_line, note_listed,
-    shared_list_views, sweep_shared_views,
+    ListViewMode, Listed, list_view_mode, list_views_stats_line, note_listed, sweep_shared_views,
 };
 use view_cache::*;
 #[cfg(feature = "diagnostics")]
@@ -272,39 +274,6 @@ pub(crate) fn probe_view_limit() {
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
     });
-}
-
-/// Slots past the title's in a view heap, for tables a draw needs made
-/// afresh (constant buffers copied per draw). A list holds the slots it
-/// took until it is reset (its submissions have run) or released.
-/// 2^16 ran out in the world ("no free dynamic descriptor slots", run 11;
-/// upstream PR #336 takes 2^18). On a host heap capped at 1,000,000 views
-/// (NVIDIA) these come out of the title's slots, whose highest seen is
-/// about 720,000: 2^17 left 868,000 of them, and ran out in the opening
-/// cutscene (a frame asks for up to 16,000 tables while the frame before
-/// still holds its own; a draw refused its table read slots never made
-/// for it, and the card stopped within frames). 2^18 leaves 737,000; a
-/// table past them is made afresh in these slots like any other.
-pub(crate) const DYNAMIC: u32 = 1 << 18;
-
-/// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
-/// (0: none): up to four times as many where the host heap has the room (a
-/// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
-/// sets the most). 2^18 ran out in the title's bigger places (session
-/// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
-/// refused, with 2,639 indirect draws and dispatches).
-fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
-        std::env::var("VICTORY_DYNAMIC_SLOTS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
-    });
-    if null < PORTABLE_VIEWS {
-        return DYNAMIC;
-    }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
 impl HostHeap {
@@ -544,40 +513,6 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 
 impl HostHeap {
-    /// `n` consecutive free dynamic slots (view heaps only), taken until
-    /// [`HostHeap::release`]: the first's index.
-    pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
-        if self.sampler || n == 0 || n > self.dynamic {
-            return None;
-        }
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let found = if enough { guard.alloc(n as usize) } else { None };
-        let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
-            }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
-            return None;
-        };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
-        Some(self.count + first as u32)
-    }
-
     /// The title slots this heap has host slots for; fewer than the title's
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
@@ -1329,43 +1264,6 @@ impl HostHeap {
         self.id
     }
 
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned), only if `id` matches this host heap.
-    ///
-    /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
-        if id != self.id {
-            return;
-        }
-        let Some(at) = first.checked_sub(self.count) else {
-            return;
-        };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let given = guard.clear_range(at as usize, n as usize);
-        if given > 0 {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Releases many dynamic ranges of this host heap under a single lock.
-    pub(crate) fn release_batch(&self, id: u64, ranges: &[(u32, u32)]) {
-        if id != self.id || ranges.is_empty() {
-            return;
-        }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let mut given = 0u32;
-        for &(first, n) in ranges {
-            if let Some(at) = first.checked_sub(self.count) {
-                given += guard.clear_range(at as usize, n as usize);
-            }
-        }
-        if given > 0 {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     #[cfg(test)]
@@ -1423,107 +1321,102 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
-        let persist = list_views_persist();
-        if persist && shared_list_views() {
+        let mode = list_view_mode();
+        if matches!(mode, ListViewMode::SharedWithL1 | ListViewMode::SharedNoL1) {
             let key = ListViewKey(words);
             let twins = self.twins.get(index as usize).is_some();
-            // Phase G3: try lock-free thread-local 1024-entry L1 cache first
-            // (0 RwLock, 0 HashMap, 0 Arc::clone if pinned, 0 COM AddRef/Release).
+            let use_l1 = mode == ListViewMode::SharedWithL1;
+            let cur_frame = crate::frame::current();
             let mut need_view = Some(need_view);
-            let mut l1_fallback: Option<(Listed, bool)> = None;
-            let use_l1 = list_views_l1();
+            // Phase I1c: 100% lock-free 2-way L1 cache via `Arc<SharedEntry>`.
+            // Serves BOTH `wants_view` and `slot_kept_matches == false` directly
+            // from L1 with ZERO `RwLock` and ZERO `HashMap` lookups!
             if use_l1 {
                 let bgen = crate::shadow::buffer_views_gen();
                 let tgen = crate::resource::host_views_gen();
-                let l1_hit = THREAD_VIEW_L1.with(|cell| {
+                let l1_res = THREAD_VIEW_L1.with(|cell| {
                     let mut l1 = cell.borrow_mut();
-                    let slot = l1.lookup(key, recording, bgen, tgen)?;
-                    let listed = slot.listed;
-                    let wants_view = need_view.take().expect("need_view once")(listed);
-                    if !wants_view && self.slot_kept_matches(index, slot.kept_raw) {
-                        LIST_VIEW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (entry, listed) = l1.lookup(key, recording, bgen, tgen)?;
+                    LIST_VIEW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    LIST_VIEW_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    entry.touch_frame(cur_frame);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(written) = self.written.get(index as usize) {
+                        written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    batch.pin(&entry.chunk);
+                    batch.dsts.push(self.cpu(index));
+                    batch.srcs.push(entry.slot_main);
+                    if entry.twin && twins {
                         #[cfg(feature = "diagnostics")]
-                        if let Some(written) = self.written.get(index as usize) {
+                        if let Some(written) = self.written.get((self.raw + index) as usize) {
                             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
                         }
-                        if let Some(heap) = slot.heap.as_ref() {
-                            batch.pin(heap);
-                        }
-                        batch.dsts.push(self.cpu(index));
-                        batch.srcs.push(slot.slot_main);
-                        if slot.twin && twins {
-                            #[cfg(feature = "diagnostics")]
-                            if let Some(written) = self.written.get((self.raw + index) as usize) {
-                                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            batch.twin_dsts.push(self.cpu(self.raw + index));
-                            batch.twin_srcs.push(slot.slot_twin);
-                            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-                        } else {
-                            self.clear_twin(index);
-                        }
-                        self.write_stride(index, slot.stride_word);
-                        self.write_tag_base(index, slot.tag_info);
-                        Some(Ok(listed))
+                        batch.twin_dsts.push(self.cpu(self.raw + index));
+                        batch.twin_srcs.push(entry.slot_twin);
+                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                     } else {
-                        Some(Err((listed, wants_view)))
+                        self.clear_twin(index);
                     }
+                    self.write_stride(index, entry.stride_word);
+                    self.write_tag_base(index, entry.tag_info);
+                    if !self.slot_kept_matches(index, entry.kept_raw)
+                        && let Some(old) = self.replace_kept_ref(index, entry.kept.as_ref())
+                    {
+                        batch.retired.push(old);
+                    }
+                    let view = need_view.take().expect("need_view once")(listed)
+                        .then(|| entry.view.clone());
+                    Some((listed, view))
                 });
-                match l1_hit {
-                    Some(Ok(listed)) => return Some((listed, None)),
-                    Some(Err(fb)) => l1_fallback = Some(fb),
-                    None => {}
+                if let Some(hit) = l1_res {
+                    return Some(hit);
                 }
             }
-            let hit = if let Some((listed, wants_view)) = l1_fallback {
-                SharedViewPool::global().get_or_make(
-                    key,
-                    Some(listed),
-                    |_| wants_view,
-                    |raw| self.slot_kept_matches(index, raw),
-                )?
-            } else {
-                let cached_listed = THREAD_LISTED.with(|tl| tl.borrow_mut().get(recording, key));
-                let need_view = need_view.take().expect("need_view unused on L1 miss");
-                SharedViewPool::global().get_or_make(
-                    key,
-                    cached_listed,
-                    need_view,
-                    |raw| self.slot_kept_matches(index, raw),
-                )?
-            };
-            if use_l1 {
-                THREAD_VIEW_L1.with(|cell| {
-                    cell.borrow_mut().insert(key, recording, &hit);
+            let entry = SharedViewPool::global().get_or_make(key)?;
+            let listed = THREAD_LISTED
+                .with(|tl| tl.borrow_mut().get(recording, key))
+                .unwrap_or(Listed {
+                    kind: entry.kind,
+                    texture: entry.texture,
+                    ready: (0, 0, false),
+                    tabled: None,
                 });
-            }
             #[cfg(feature = "diagnostics")]
             if let Some(written) = self.written.get(index as usize) {
                 written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            batch.pin(&hit.heap);
+            batch.pin(&entry.chunk);
             batch.dsts.push(self.cpu(index));
-            batch.srcs.push(hit.heap.slot(hit.at));
-            if hit.twin && twins {
+            batch.srcs.push(entry.slot_main);
+            if entry.twin && twins {
                 #[cfg(feature = "diagnostics")]
                 if let Some(written) = self.written.get((self.raw + index) as usize) {
                     written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
                 }
                 batch.twin_dsts.push(self.cpu(self.raw + index));
-                batch.twin_srcs.push(hit.heap.slot(hit.at + 1));
+                batch.twin_srcs.push(entry.slot_twin);
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
-            self.write_stride(index, hit.stride_word);
-            self.write_tag_base(index, hit.tag_info);
-            if let Some(kept) = hit.kept
-                && let Some(old) = self.replace_kept_ref(index, kept.as_ref())
+            self.write_stride(index, entry.stride_word);
+            self.write_tag_base(index, entry.tag_info);
+            if !self.slot_kept_matches(index, entry.kept_raw)
+                && let Some(old) = self.replace_kept_ref(index, entry.kept.as_ref())
             {
                 batch.retired.push(old);
             }
-            return Some((hit.listed, hit.view));
+            let view = need_view.take().expect("need_view once")(listed)
+                .then(|| entry.view.clone());
+            if use_l1 {
+                THREAD_VIEW_L1.with(|cell| {
+                    cell.borrow_mut().insert_entry(key, recording, entry, listed);
+                });
+            }
+            return Some((listed, view));
         }
+        let persist = mode == ListViewMode::PerThreadPersist;
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -1587,7 +1480,8 @@ impl HostHeap {
                 } else {
                     (&mut views.buffers, 0u32)
                 };
-                if 2 * map.len() as u32 >= ListViews::HALF_SLOTS {
+                let stride = if raw_twins_enabled() { 2 } else { 1 };
+                if stride * map.len() as u32 >= ListViews::HALF_SLOTS {
                     if !persist {
                         return None;
                     }
@@ -1598,8 +1492,8 @@ impl HostHeap {
                     LIST_VIEW_STATS[if is_tex { 5 } else { 4 }]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                let next_at = slot_base + 2 * map.len() as u32;
-                let twin = twinned(&view);
+                let next_at = slot_base + stride * map.len() as u32;
+                let twin = stride == 2 && twinned(&view);
                 let slot_main = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: views_start + next_at as usize * views_step,
                 };
@@ -1708,7 +1602,7 @@ impl HostHeap {
             batch.dst_ranges.clear();
             batch.dst_sizes.clear();
         }
-        batch.pinned.clear();
+        batch.clear_pinned();
         if !batch.retired.is_empty() {
             crate::host::retire_resources_from(&mut batch.retired);
         }

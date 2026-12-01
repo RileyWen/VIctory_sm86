@@ -241,10 +241,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = host.dynamic_or_recover(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 SELECTED_SCRATCH.set(selected);
@@ -269,13 +266,15 @@ impl State {
                     }
                 }
             }
-            let list_views = crate::descriptor::host::list_views();
+            let list_views = crate::descriptor::host::list_view_mode()
+                != crate::descriptor::host::ListViewMode::Off;
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
             let mut batch = crate::descriptor::host::TableBatch::take();
+            let mut list_epoch = list.epoch();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -289,7 +288,6 @@ impl State {
                     let used_kind = group.entry(k).map(|u| u.kind);
                     let in_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
                     let tested = TESTED_DEPTH.get();
-                    let list_epoch = list.epoch();
                     if let Some((mut listed, maybe_view)) = host.make_listed_into(
                         recording,
                         words,
@@ -313,10 +311,11 @@ impl State {
                                 let _ = crate::residency::take_staging_deferred();
                                 TESTED_DEPTH.set((tested.0, false));
                                 readable(list, kind, &view);
+                                list_epoch = list.epoch();
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                 if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                    listed.ready = (list.epoch(), tested.0, depth);
+                                    listed.ready = (list_epoch, tested.0, depth);
                                 }
                             }
                         }

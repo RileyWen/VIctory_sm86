@@ -9,6 +9,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 mod behind;
+#[cfg(all(windows, test))]
+pub(crate) use behind::default_runs_most;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(

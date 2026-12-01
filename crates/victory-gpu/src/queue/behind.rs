@@ -723,11 +723,23 @@ const JOINED: usize = 10;
 /// given to the title's lists), under the line's lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
 
+pub(crate) fn default_runs_most(cpus: usize) -> usize {
+    // On <=12 logical CPUs (6-core), cap lookahead queue depth to 32
+    // submissions (~1 dense-forest frame) to halve in-flight dynamic
+    // descriptor slot pressure without stalling the title.
+    if cpus <= 12 { 32 } else { 64 }
+}
+
 /// How many submissions may be in the line when a submit call returns
-/// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
+/// (`VICTORY_SUBMIT_DEPTH`; 32 on <=12 CPUs, 64 on >12 CPUs).
 fn runs_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH").unwrap_or(64).max(1))
+    *MOST.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(12usize, |n| n.get());
+        number("VICTORY_SUBMIT_DEPTH")
+            .unwrap_or_else(|| default_runs_most(cpus))
+            .max(1)
+    })
 }
 
 /// How many presents may be in the line when a present call returns

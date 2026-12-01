@@ -1507,10 +1507,12 @@ mod bake_flip_tests {
         let k0 = ListViewKey([1, 10, 1]);
         let k1 = ListViewKey([1, 11, 1]);
         let k2 = ListViewKey([1, 12, 1]);
+        let k3 = ListViewKey([1, 13, 1]);
+        let k4 = ListViewKey([1, 14, 1]);
 
-        // Fill capacity (2 pairs) on heap #0.
+        // Fill capacity (2 entries) on chunk #0.
         let (h0, p0, g0, c0) = part.reserve(1, make_heap).unwrap();
-        assert_eq!((*h0, p0, g0, c0), (0, 0, false, false));
+        assert_eq!((h0.heap, p0, g0, c0), (0, 0, false, false));
         assert!(part.publish(1, &h0, k0, 100));
 
         let (h0_b, p1, g1, c1) = part.reserve(1, make_heap).unwrap();
@@ -1518,25 +1520,48 @@ mod bake_flip_tests {
         assert_eq!((p1, g1, c1), (1, false, false));
         assert!(part.publish(1, &h0_b, k1, 101));
 
-        // Keep `h0` pinned (simulating an in-flight TableBatch referencing heap #0!).
-        // Capacity rollover MUST allocate a brand-new heap #1 and NEVER reuse pinned heap #0!
+        // Double-buffered rollover #1: chunk #0 is demoted to `previous` (so k0/k1
+        // STAY HOT in `map`!), and chunk #1 becomes `current`.
         let (h1, p2, g2, c2) = part.reserve(1, make_heap).unwrap();
-        assert_eq!((*h1, p2, g2, c2), (1, 0, false, true));
+        assert_eq!((h1.heap, p2, g2, c2), (1, 0, false, true));
         assert!(!Arc::ptr_eq(&h0, &h1));
         assert!(part.publish(1, &h1, k2, 102));
-        // Publishing against stale heap #0 must be rejected.
+        // Entries in `previous` (chunk #0) remain valid and readable!
+        assert_eq!(part.get(1, &k0).map(|(_, &v)| v), Some(100));
+        assert_eq!(part.get(1, &k1).map(|(_, &v)| v), Some(101));
+
+        let (h1_b, p3, _, _) = part.reserve(1, make_heap).unwrap();
+        assert!(Arc::ptr_eq(&h1, &h1_b));
+        assert_eq!(p3, 1);
+        assert!(part.publish(1, &h1_b, k3, 103));
+
+        // Keep `h0` pinned (simulating an in-flight TableBatch referencing chunk #0!).
+        // Rollover #2 retires `previous` (chunk #0) into `spare` and demotes chunk #1
+        // to `previous`. Because `h0` is pinned (`strong_count > 1`), it MUST allocate
+        // brand-new chunk #2 instead of reusing pinned chunk #0!
+        let (h2, p4, g4, c4) = part.reserve(1, make_heap).unwrap();
+        assert_eq!((h2.heap, p4, g4, c4), (2, 0, false, true));
+        assert!(!Arc::ptr_eq(&h0, &h2));
+        assert!(part.publish(1, &h2, k4, 104));
+        // Chunk #0's entries were evicted; chunk #1's entries remain hot!
+        assert!(part.get(1, &k0).is_none());
+        assert_eq!(part.get(1, &k2).map(|(_, &v)| v), Some(102));
+        // Publishing against retired chunk #0 must be rejected.
         assert!(!part.publish(1, &h0, k0, 999));
 
         // Now drop `h0` and `h0_b` (simulating `flush_table_batch` finishing CopyDescriptors).
         drop(h0);
         drop(h0_b);
+        drop(h1);
+        drop(h1_b);
+        drop(h2);
 
-        // Generation bump invalidates heap #1 and puts it in spare; next reserve should
-        // recycle unpinned heap #0 from spare WITHOUT allocating a 3rd heap!
-        let (h_reused, p3, g3, c3) = part.reserve(2, make_heap).unwrap();
-        assert_eq!((p3, g3, c3), (0, true, false));
-        assert_eq!(*h_reused, 0, "unpinned spare heap #0 should be recycled");
-        assert_eq!(created.load(Ordering::Relaxed), 2, "must not allocate a 3rd heap");
+        // Generation bump invalidates both chunks and puts them in spare; next reserve
+        // should recycle an unpinned spare chunk WITHOUT allocating a 4th heap!
+        let (h_reused, p5, g5, c5) = part.reserve(2, make_heap).unwrap();
+        assert_eq!((p5, g5, c5), (0, true, false));
+        assert!(h_reused.heap <= 2, "unpinned spare chunk should be recycled");
+        assert_eq!(created.load(Ordering::Relaxed), 3, "must not allocate a 4th heap");
         assert!(part.get(2, &k2).is_none());
         assert!(part.publish(2, &h_reused, k0, 200));
         assert_eq!(part.get(2, &k0).map(|(_, &v)| v), Some(200));
@@ -1558,32 +1583,35 @@ mod bake_flip_tests {
             handles.push(std::thread::spawn(move || {
                 for step in 0..200u32 {
                     let key = ListViewKey([0x4000_0000, (step % 48) + 1, 1]);
-                    // Fast path read
-                    {
+                    // Fast path read + lock-free atomic bump reserve under `read()`.
+                    let mut reserved = {
                         let guard = part.read().unwrap();
-                        if let Some((heap, &slot)) = guard.get(1, &key) {
-                            let val = heap[slot as usize].load(Ordering::Acquire);
+                        if let Some((chunk, &slot)) = guard.get(1, &key) {
+                            let val = chunk.heap[slot as usize].load(Ordering::Acquire);
                             assert_eq!(val, key.0[1], "slot must hold published descriptor value");
                             continue;
                         }
-                    }
-                    // Miss path: reserve under write lock, write outside lock, publish under write lock.
-                    let reserved = {
+                        guard.try_reserve_read(1)
+                    };
+                    // Slow path: initialize/rotate under write lock.
+                    if reserved.is_none() {
                         let mut guard = part.write().unwrap();
-                        if let Some((heap, &slot)) = guard.get(1, &key) {
-                            let val = heap[slot as usize].load(Ordering::Acquire);
+                        if let Some((chunk, &slot)) = guard.get(1, &key) {
+                            let val = chunk.heap[slot as usize].load(Ordering::Acquire);
                             assert_eq!(val, key.0[1]);
                             continue;
                         }
-                        guard.reserve(1, |cap| {
-                            allocs.fetch_add(1, Ordering::Relaxed);
-                            Some((0..cap).map(|_| AtomicU32::new(0)).collect())
-                        })
-                    };
-                    if let Some((heap, pair, _, _)) = reserved {
-                        heap[pair as usize].store(key.0[1], Ordering::Release);
+                        reserved = guard
+                            .reserve(1, |cap| {
+                                allocs.fetch_add(1, Ordering::Relaxed);
+                                Some((0..cap).map(|_| AtomicU32::new(0)).collect())
+                            })
+                            .map(|(c, s, _, _)| (c, s));
+                    }
+                    if let Some((chunk, slot)) = reserved {
+                        chunk.heap[slot as usize].store(key.0[1], Ordering::Release);
                         let mut guard = part.write().unwrap();
-                        guard.publish(1, &heap, key, pair);
+                        guard.publish(1, &chunk, key, slot);
                         let _ = t;
                     }
                 }
@@ -1596,8 +1624,8 @@ mod bake_flip_tests {
         let guard = part.read().unwrap();
         for id in 1..=48u32 {
             let key = ListViewKey([0x4000_0000, id, 1]);
-            let (heap, &slot) = guard.get(1, &key).expect("key must be cached");
-            assert_eq!(heap[slot as usize].load(Ordering::Acquire), id);
+            let (chunk, &slot) = guard.get(1, &key).expect("key must be cached");
+            assert_eq!(chunk.heap[slot as usize].load(Ordering::Acquire), id);
         }
     }
 
@@ -1712,7 +1740,7 @@ mod bake_flip_tests {
 
         // Pruning stale entries drops only dead ones without touching live ones.
         s_rebuilt.store(true, Ordering::Release);
-        part.map.retain(|_, e| !e.is_stale());
+        part.map.retain(|_, (_, e)| !e.is_stale());
         assert!(part.get(1, &k_dead).is_none());
         assert!(part.get(1, &k_live).is_some());
     }
@@ -1763,5 +1791,148 @@ mod bake_flip_tests {
         assert!(bufs.get(bgen0, &k_a).filter(|(_, e)| !e.is_stale()).is_none());
         assert_eq!(bufs.get(bgen0, &k_b).filter(|(_, e)| !e.is_stale()).unwrap().1.slot, p1);
         let _ = ev0;
+    }
+
+    #[test]
+    fn phase_i_thread_view_l1_two_way_associativity_stale_and_epoch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MockL1 {
+            id: u32,
+            stale: Arc<AtomicBool>,
+        }
+
+        let mut l1 = ThreadViewL1::<MockL1>::new();
+        let base_listed = Listed {
+            kind: None,
+            texture: false,
+            ready: (0, 0, false),
+            tabled: None,
+        };
+
+        // Find three distinct keys that hash into the exact same L1 set.
+        let k0 = ListViewKey([1, 100, 1]);
+        let set0 = ThreadViewL1::<MockL1>::set_index(k0);
+        let mut colliding = Vec::new();
+        for x in 101u32..50_000 {
+            let k = ListViewKey([1, x, 1]);
+            if ThreadViewL1::<MockL1>::set_index(k) == set0 {
+                colliding.push(k);
+                if colliding.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(colliding.len(), 2);
+        let (k1, k2) = (colliding[0], colliding[1]);
+
+        let s0 = Arc::new(AtomicBool::new(false));
+        let s1 = Arc::new(AtomicBool::new(false));
+        let s2 = Arc::new(AtomicBool::new(false));
+        let e0 = Arc::new(MockL1 { id: 0, stale: Arc::clone(&s0) });
+        let e1 = Arc::new(MockL1 { id: 1, stale: Arc::clone(&s1) });
+        let e2 = Arc::new(MockL1 { id: 2, stale: Arc::clone(&s2) });
+
+        // Both colliding keys k0 and k1 coexist in the 2-way set with zero thrashing.
+        l1.insert_entry(k0, 1, Arc::clone(&e0), base_listed);
+        l1.insert_entry(k1, 1, Arc::clone(&e1), base_listed);
+        assert_eq!(
+            l1.lookup_with(k0, 1, |e| !e.stale.load(Ordering::Acquire))
+                .map(|(e, _)| e.id),
+            Some(0)
+        );
+        assert_eq!(
+            l1.lookup_with(k1, 1, |e| !e.stale.load(Ordering::Acquire))
+                .map(|(e, _)| e.id),
+            Some(1)
+        );
+
+        // Touch k0 so k0 becomes MRU and k1 becomes LRU; inserting k2 must evict k1, keeping k0.
+        let _ = l1.lookup_with(k0, 1, |e| !e.stale.load(Ordering::Acquire));
+        l1.insert_entry(k2, 1, Arc::clone(&e2), base_listed);
+        assert_eq!(
+            l1.lookup_with(k0, 1, |e| !e.stale.load(Ordering::Acquire))
+                .map(|(e, _)| e.id),
+            Some(0)
+        );
+        assert!(l1.lookup_with(k1, 1, |e| !e.stale.load(Ordering::Acquire)).is_none());
+        assert_eq!(
+            l1.lookup_with(k2, 1, |e| !e.stale.load(Ordering::Acquire))
+                .map(|(e, _)| e.id),
+            Some(2)
+        );
+
+        // Individual stale invalidation drops only k0 without bumping L1_EPOCH.
+        s0.store(true, Ordering::Release);
+        assert!(l1.lookup_with(k0, 1, |e| !e.stale.load(Ordering::Acquire)).is_none());
+        assert_eq!(
+            l1.lookup_with(k2, 1, |e| !e.stale.load(Ordering::Acquire))
+                .map(|(e, _)| e.id),
+            Some(2)
+        );
+
+        // Switching recording lazily resets `ready` and `tabled` while keeping the cached entry.
+        l1.note_listed(
+            1,
+            k2,
+            Listed {
+                kind: None,
+                texture: false,
+                ready: (9, 7, true),
+                tabled: Some((55, true)),
+            },
+        );
+        let (_, listed_same) = l1
+            .lookup_with(k2, 1, |e| !e.stale.load(Ordering::Acquire))
+            .unwrap();
+        assert_eq!(listed_same.ready, (9, 7, true));
+        let (_, listed_next) = l1
+            .lookup_with(k2, 2, |e| !e.stale.load(Ordering::Acquire))
+            .unwrap();
+        assert_eq!(listed_next.ready, (0, 0, false));
+        assert_eq!(listed_next.tabled, None);
+
+        // Global L1_EPOCH bump clears all entries cleanly.
+        bump_l1_epoch();
+        assert!(l1.lookup_with(k2, 2, |e| !e.stale.load(Ordering::Acquire)).is_none());
+    }
+
+    #[test]
+    fn phase_i_dynamic_backpressure_hysteresis_and_condvar_wakeup() {
+        // Test hysteresis: below low watermark sets pressure; between low & resume keeps
+        // pressure; reaching resume watermark clears pressure.
+        update_dynamic_pressure(DYNAMIC, DYNAMIC);
+        assert!(!dynamic_pressure());
+        update_dynamic_pressure(DYNAMIC_LOW_WATERMARK - 1, DYNAMIC);
+        assert!(dynamic_pressure());
+        update_dynamic_pressure(DYNAMIC_LOW_WATERMARK + 1000, DYNAMIC);
+        assert!(dynamic_pressure(), "hysteresis must hold pressure until resume watermark");
+        update_dynamic_pressure(DYNAMIC_RESUME_WATERMARK, DYNAMIC);
+        assert!(!dynamic_pressure());
+
+        // Test cross-thread condvar wakeup via `wait_dynamic_freed` + `notify_dynamic_freed`.
+        let seq0 = dynamic_freed_seq();
+        let waiter = std::thread::spawn(move || {
+            wait_dynamic_freed(seq0, std::time::Duration::from_secs(2))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        notify_dynamic_freed();
+        let seq1 = waiter.join().unwrap();
+        assert!(seq1 > seq0, "notify_dynamic_freed must wake waiter and advance sequence");
+    }
+
+    #[test]
+    fn phase_i_worker_and_depth_defaults_right_sized_for_6c_12t() {
+        // 6C/12T (<=12 logical CPUs)
+        assert_eq!(crate::list::thin::default_thin_threads(12), 3);
+        assert_eq!(crate::list::thin::default_thin_threads(8), 2);
+        assert_eq!(crate::queue::default_runs_most(12), 32);
+        // High-core (>12 logical CPUs) stays unchanged
+        assert_eq!(crate::list::thin::default_thin_threads(16), 8);
+        assert_eq!(crate::queue::default_runs_most(16), 64);
+        // Stride-1 single-slot capacity doubles buffer & texture shard capacity
+        assert_eq!(SharedViewPool::SHARD_BUFFER_SINGLE, SharedViewPool::SHARD_BUFFER_PAIRS * 2);
+        assert_eq!(SharedViewPool::SHARD_TEXTURE_SINGLE, SharedViewPool::SHARD_TEXTURE_PAIRS * 2);
     }
 }

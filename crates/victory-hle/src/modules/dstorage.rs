@@ -670,9 +670,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             Some(n) if n > 0 => n as usize,
             _ => {
                 let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-                // On 6-core (<=12 logical CPU) systems, spawning 12 simultaneous
-                // decompression workers thrashes L3 cache and starves real-time audio.
-                if cpus <= 12 { (cpus / 2).clamp(2, 6) } else { cpus }
+                default_dstorage_workers(cpus)
             }
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
@@ -698,6 +696,17 @@ fn scheduler() -> Option<&'static Scheduler> {
         tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
     });
     Some(scheduler)
+}
+
+fn default_dstorage_workers(cpus: usize) -> usize {
+    // On 6-core (<=12 logical CPU) systems, 3 decompression workers saturate
+    // NVMe streaming on the isolated background cores (Cores 3-5) without
+    // oversubscribing the title, `victory-list`, or L3 cache.
+    if cpus <= 12 {
+        (cpus / 4).clamp(2, 3)
+    } else {
+        cpus
+    }
 }
 
 impl Scheduler {
@@ -2669,5 +2678,13 @@ mod tests {
         assert!(!is_realtime_media_path(r"G:\textures.rpf"));
         assert!(!is_realtime_media_path(r"G:\levels.rpf"));
         assert!(!is_realtime_media_path(r"G:\pack\story000\story000.rpf"));
+    }
+
+    #[test]
+    fn phase_i_default_dstorage_workers_right_sized_for_6c_12t() {
+        assert_eq!(default_dstorage_workers(8), 2);
+        assert_eq!(default_dstorage_workers(12), 3);
+        assert_eq!(default_dstorage_workers(16), 16);
+        assert_eq!(default_dstorage_workers(24), 24);
     }
 }
