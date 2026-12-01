@@ -290,20 +290,30 @@ impl Bools {
             }
         }
         work.truncate(kept);
-        if kept == at || *budget == 0 {
+        if kept == at {
             work.truncate(at);
             return true;
         }
         // As a set: neither order nor repeats change the search.
+        // Adjacent entries differing only in bit 0 are `(b, false)` and
+        // `(b, true)`: contradictory in O(1) with zero case splits.
         work[at..].sort_unstable();
         let mut end = at + 1;
         for i in at + 1..kept {
+            if (work[i] ^ work[end - 1]) == 1 {
+                work.truncate(at);
+                return false;
+            }
             if work[i] != work[end - 1] {
                 work[end] = work[i];
                 end += 1;
             }
         }
         work.truncate(end);
+        if *budget == 0 {
+            work.truncate(at);
+            return true;
+        }
         if let Some(&splits) = seen.none.get(&work[at..]) {
             let within = splits <= *budget;
             *budget = budget.saturating_sub(splits);
@@ -1033,6 +1043,14 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+        // Deduplicate two mask phis at the same block that carry identical
+        // masks on every edge (e.g. a waterfall loop's `EXEC` phi and saved
+        // remaining-mask `s[X:Y]` phi initialized by `s_mov_b64 s[X:Y], exec`
+        // and both updated identically by `s_andn2_wrexec_b64`).
+        if let Some(existing) = self.equivalent_phi_join(block, &args) {
+            let born = self.index[block];
+            return Some((self.b.atom(Atom::Phi(existing), born), derived));
+        }
         if self.phi_join_ids.insert(id) {
             self.phi_joins.push(PhiJoin {
                 block,
@@ -1043,6 +1061,56 @@ impl<'a> Lanes<'a> {
         }
         let born = self.index[block];
         Some((self.b.atom(Atom::Phi(id), born), derived))
+    }
+
+    /// Finds an already-registered [`PhiJoin`] at `block` provably identical
+    /// to a phi with incoming `args` on every forward edge (same resolved
+    /// `Bool`) and every back-edge (same SSA key or both outputs of the same
+    /// `*_wrexec_*` instruction, which writes the exact same mask to `sdst`
+    /// and `EXEC`).
+    fn equivalent_phi_join(&mut self, block: usize, args: &[Key]) -> Option<Value> {
+        let mut candidates: Vec<(Value, Vec<Key>)> = self
+            .phi_joins
+            .iter()
+            .filter(|pj| pj.block == block && pj.args.len() == args.len())
+            .map(|pj| (pj.id, pj.args.clone()))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let p = self.p;
+        for (cand_id, cand_args) in candidates.drain(..) {
+            let mut same = true;
+            for (n, (&a, &b)) in args.iter().zip(cand_args.iter()).enumerate() {
+                if a == b {
+                    continue;
+                }
+                let (q, _) = self.incoming[block][n];
+                if self.index[q] < self.index[block] {
+                    if self.mask(a).0 != self.mask(b).0 {
+                        same = false;
+                        break;
+                    }
+                } else {
+                    // Back-edge: check if both keys are written identically by
+                    // the same `s_*_wrexec_*` instruction (dst + EXEC).
+                    let same_wrexec = self.defs.get(&a.0).is_some_and(|&(db, di)| {
+                        self.defs.get(&a.1) == Some(&(db, di))
+                            && self.defs.get(&b.0) == Some(&(db, di))
+                            && self.defs.get(&b.1) == Some(&(db, di))
+                            && p.blocks[db].insts[di].name().contains("_wrexec_")
+                    });
+                    if !same_wrexec {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if same {
+                return Some(cand_id);
+            }
+        }
+        None
     }
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Option<(Bool, bool)> {
@@ -1475,6 +1543,12 @@ mod tests {
             return false;
         }
         all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
+        if all
+            .iter()
+            .any(|&(x, h)| all.iter().any(|&(y, h2)| x == y && h != h2))
+        {
+            return false;
+        }
         if all.is_empty() || *budget == 0 {
             return true;
         }

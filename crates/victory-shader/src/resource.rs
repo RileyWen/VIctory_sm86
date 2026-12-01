@@ -550,6 +550,18 @@ impl<'a> Tracer<'a> {
     ///
     /// [`Bools::meet`]: crate::structure::Bools::meet
     fn meet(&self, lanes: &Structured, conditions: &[(Bool, bool)]) -> bool {
+        // Sound fast-path: `c0 ∧ (c1 ∧ ...)` is unsatisfiable whenever the
+        // local tail `(c1 ∧ ...)` is already proven unsatisfiable on its own.
+        // Avoids blowing `MAX_MEET` splitting a large `reach` BDD before
+        // reaching a trivial local contradiction (such as `retry && selected`
+        // inside a descriptor waterfall loop).
+        if conditions.len() >= 3
+            && !lanes
+                .bools
+                .meet_seen(&conditions[1..], &mut self.meets.borrow_mut())
+        {
+            return false;
+        }
         lanes
             .bools
             .meet_seen(conditions, &mut self.meets.borrow_mut())
