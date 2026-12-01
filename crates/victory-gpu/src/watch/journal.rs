@@ -406,7 +406,7 @@ pub(super) fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u1
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range). Overridable via `VICTORY_WATCH_GAP_KB` (64 KiB..=64 MiB).
-pub(super) const AHEAD_GAP: usize = (8 << 20) / PAGE;
+pub(super) const AHEAD_GAP: usize = (16 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 pub(super) const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -690,12 +690,24 @@ pub(super) fn wide_watch() -> bool {
 
 /// Groups sorted page ranges into strictly disjoint `(start_idx, end_idx)` runs
 /// bounded by [`ahead_gap`] and [`AHEAD_MAX`].
+#[cfg(test)]
 pub(super) fn group_disjoint_pieces(pieces: &[(usize, usize)]) -> Vec<(usize, usize)> {
     group_disjoint_pieces_with_gap(pieces, ahead_gap())
 }
 
+#[cfg(test)]
 pub(super) fn group_disjoint_pieces_with_gap(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
+    group_disjoint_pieces_into(pieces, gap, &mut groups);
+    groups
+}
+
+pub(super) fn group_disjoint_pieces_into(
+    pieces: &[(usize, usize)],
+    gap: usize,
+    groups: &mut Vec<(usize, usize)>,
+) {
+    groups.clear();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -711,7 +723,6 @@ pub(super) fn group_disjoint_pieces_with_gap(pieces: &[(usize, usize)], gap: usi
         groups.push((i, k));
         i = k;
     }
-    groups
 }
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
@@ -724,21 +735,35 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
+    thread_local! {
+        static ASK_SCRATCH: std::cell::Cell<(
+            Vec<(usize, usize)>,
+            Vec<(usize, usize)>,
+            Vec<(usize, usize)>,
+            Vec<(usize, u16)>,
+        )> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+    }
+    let (mut pieces, mut groups, mut ahead, mut written) = ASK_SCRATCH.take();
+    pieces.clear();
+    pieces.extend(
+        ranges
+            .iter()
+            .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))),
+    );
     if pieces.is_empty() {
+        ASK_SCRATCH.set((pieces, groups, ahead, written));
         return;
     }
     pieces.sort_unstable();
     pieces.dedup();
-    let groups = group_disjoint_pieces(&pieces);
+    group_disjoint_pieces_into(&pieces, ahead_gap(), &mut groups);
 
+    ahead.clear();
+    written.clear();
     let _all = Asking::hold_all();
-    let (mut ahead, written) = if wide_watch() && groups.len() >= 2 {
-        let shared = std::sync::Arc::new((pieces, groups));
+    if wide_watch() && groups.len() >= 2 {
+        let shared = std::sync::Arc::new((std::mem::take(&mut pieces), std::mem::take(&mut groups)));
         let group_count = shared.1.len();
         let slots: std::sync::Arc<Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>>> =
             std::sync::Arc::new((0..group_count).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect());
@@ -751,34 +776,35 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             let mut slot = slots_w[g].lock().unwrap_or_else(|e| e.into_inner());
             *slot = (a, w);
         });
-        let (mut ahead, mut written) = (Vec::new(), Vec::new());
         for slot in slots.iter() {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             ahead.append(&mut guard.0);
             written.append(&mut guard.1);
         }
-        (ahead, written)
     } else {
-        let (mut ahead, mut written) = (Vec::new(), Vec::new());
         for &(s, e) in &groups {
             ask_run_all(&pieces[s..e], &mut ahead, &mut written);
         }
-        (ahead, written)
-    };
+    }
 
     sort_ahead(&mut ahead);
     note_hot(&written);
-    let mut j = journal_mut();
-    let now = next_asking();
-    j.ahead_asked = now;
-    for (page, parts) in written {
-        j.note(page, parts, now);
+    {
+        let mut j = journal_mut();
+        let now = next_asking();
+        j.ahead_asked = now;
+        for &(page, parts) in &written {
+            j.note(page, parts, now);
+        }
+        j.flush_flat();
+        let kept = !ahead.is_empty();
+        j.kept = kept;
+        KEPT.store(kept, std::sync::atomic::Ordering::Release);
+        std::mem::swap(&mut j.ahead, &mut ahead);
     }
-    j.flush_flat();
-    let kept = !ahead.is_empty();
-    j.kept = kept;
-    KEPT.store(kept, std::sync::atomic::Ordering::Release);
-    j.ahead = ahead;
+    ahead.clear();
+    written.clear();
+    ASK_SCRATCH.set((pieces, groups, ahead, written));
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,

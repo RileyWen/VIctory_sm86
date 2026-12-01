@@ -293,6 +293,11 @@ pub(super) struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     pub(super) ranges: Vec<(usize, usize)>,
     pub(super) touches: Vec<Touch>,
+    /// Reusable scratch for [`front_spans_into`] and dirty pre-filtering in
+    /// [`Batch::refresh_front`], avoiding per-submission `HashMap`/`Vec` churn.
+    pub(super) front_at: ByCopy<usize>,
+    pub(super) front_spans: Vec<(usize, usize, usize)>,
+    pub(super) front_given: Vec<u32>,
 }
 
 thread_local! {
@@ -339,12 +344,26 @@ pub(super) fn refresh_front() -> bool {
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
     let mut at: ByCopy<usize> = ByCopy::default();
-    // (Copy, from, to), in the order they come, and the part that gave it to
-    // shaders last.
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
     let mut given: Vec<u32> = Vec::new();
+    front_spans_into(steps, &mut at, &mut spans, &mut given);
+    spans
+}
+
+pub(super) fn front_spans_into(
+    steps: impl Iterator<Item = Touch>,
+    at: &mut ByCopy<usize>,
+    spans: &mut Vec<(usize, usize, usize)>,
+    given: &mut Vec<u32>,
+) {
+    at.clear();
+    spans.clear();
+    given.clear();
+    // (Copy, from, to), in the order they come, and the part that gave it to
+    // shaders last.
     let (mut part, mut last) = (1, usize::MAX);
     for step in steps {
         match step {
@@ -378,7 +397,6 @@ pub(super) fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usi
         }
     }
     spans.retain(|s| s.1 < s.2);
-    spans
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -475,6 +493,9 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.front_at.clear();
+        self.front_spans.clear();
+        self.front_given.clear();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -645,63 +666,98 @@ impl Batch {
                 }
             }
         }
-        let found = front_spans(self.touches.drain(..));
-        let spans: Vec<_> = found
-            .into_iter()
-            .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
-            .collect();
+        let Batch {
+            touches,
+            front_at,
+            front_spans,
+            front_given,
+            spans: copy_spans,
+            spans_at,
+            ahead,
+            ..
+        } = self;
+        front_spans_into(touches.drain(..), front_at, front_spans, front_given);
         self.front = true;
-        for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
-        }
+        let total = front_spans.len();
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(total as u64, Ordering::Relaxed);
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are filtered under a single `JOURNAL` read
-        // lock here (for small flushes), or one `JOURNAL` read lock per worker
-        // chunk in `update_span_chunk` (for large flushes).
-        const FEW: usize = 256;
-        let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
+        // Filter out clean copies under ONE shared `JOURNAL` read lock using
+        // borrowed `&Shadow` references (zero `Arc` clones for the ~88% clean
+        // copies, zero `wide` worker wakeups on all-clean flushes).
+        let mut dirty_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+        let mut skipped = 0usize;
+        let prefilter = {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("VICTORY_FRONT_PREFILTER").is_none_or(|v| v != "0"))
+        };
+        if prefilter {
             crate::watch::with_journal(|j| {
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(j, *from, *to - *from));
+                for &(key, from, to) in front_spans.iter() {
+                    let Some(&idx) = spans_at.get(&key) else {
+                        continue;
+                    };
+                    let shadow = &copy_spans[idx].0;
+                    ahead.insert(key, (from, to));
+                    if shadow.nothing_new_with(j, from, to - from) {
+                        skipped += 1;
+                    } else {
+                        dirty_spans.push((shadow.clone(), from, to));
+                    }
+                }
             });
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
+            }
+        } else {
+            for &(key, from, to) in front_spans.iter() {
+                let Some(&idx) = spans_at.get(&key) else {
+                    continue;
+                };
+                ahead.insert(key, (from, to));
+                dirty_spans.push((copy_spans[idx].0.clone(), from, to));
+            }
         }
+        let spans = dirty_spans;
         if spans.is_empty() && due.is_empty() {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
         }
-        let ahead = spans.len() > 1 && !crate::watch::is_kept();
-        if ahead {
+        let ask_ahead_needed = spans.len() > 1 && !crate::watch::is_kept();
+        if ask_ahead_needed {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        if !many && due.is_empty() && spans.len() < 4 {
+        let mut spans = spans;
+        if prefilter && due.is_empty() && spans.len() < 4 {
             for (shadow, from, to) in &spans {
                 Self::update(shadow, *from, *to);
             }
         } else {
             FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            if prefilter && spans.len() >= 4 {
+                // LPT scheduling: start largest dirty buffer refreshes first so
+                // multi-MB copies do not straggle at the end of a parallel wave.
+                spans.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+            }
             if due.len() >= 2 {
                 // LPT scheduling: start the largest textures first on separate
                 // worker threads so a multi-MB texture does not straggle at the end.
                 due.sort_unstable_by(|a, b| b.read_bytes().cmp(&a.read_bytes()));
             }
+            let check_in_worker = !prefilter;
             crate::shadow::wide_each_and_chunks(
                 due.len(),
                 spans.len(),
                 move |i| due[i].refresh(),
                 move |span_from, span_to| {
-                    Self::update_span_chunk(&spans, span_from, span_to, many);
+                    Self::update_span_chunk(&spans, span_from, span_to, check_in_worker);
                 },
             );
         }
-        if ahead {
+        if ask_ahead_needed {
             crate::watch::ask_ahead_done();
         }
         // The time counted is the time it took, not the threads' sum.

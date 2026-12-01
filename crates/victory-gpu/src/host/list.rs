@@ -70,6 +70,11 @@ pub(crate) struct HostList {
     pub(super) holding: std::sync::atomic::AtomicBool,
     /// Whether this recording has any `Step::Placed` copy (`place::HostList::place_constant`).
     pub(super) has_placed: std::sync::atomic::AtomicBool,
+    /// Lock-free flags for whether `states`, `twins`, or `deferred.prelude_uploads`
+    /// have any entries in this recording (avoids locking empty Mutexes per list/draw).
+    pub(super) has_states: std::sync::atomic::AtomicBool,
+    pub(super) has_twins: std::sync::atomic::AtomicBool,
+    pub(super) has_prelude_uploads: std::sync::atomic::AtomicBool,
     /// Monotonic stamp passed as `USER_FLIGHT_STAMP` for shader write-tagging
     /// (`VICTORY_WRITE_TAG`), refreshed on each list reset.
     pub(super) write_tag_stamp: std::sync::atomic::AtomicU32,
@@ -134,7 +139,7 @@ impl Drop for HostList {
 }
 
 /// The most preludes [`PRELUDES`] keeps.
-pub(super) const PRELUDES_KEPT: usize = 256;
+pub(super) const PRELUDES_KEPT: usize = 512;
 
 pub(super) fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1598,8 +1603,13 @@ impl HostList {
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear();
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_prelude_uploads.store(false, Ordering::Relaxed);
+        if self.has_states.swap(false, Ordering::Relaxed) {
+            self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_twins.swap(false, Ordering::Relaxed) {
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1702,8 +1712,7 @@ impl HostList {
     /// Whether any deferred steps or texture state transitions have been
     /// recorded into this list since creation or its last [`HostList::reset`].
     pub(crate) fn has_recorded_work(&self) -> bool {
-        !self.deferred().copies.is_empty()
-            || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.has_states.load(Ordering::Relaxed) || !self.deferred().copies.is_empty()
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -1724,6 +1733,7 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
+                self.has_states.store(true, Ordering::Relaxed);
                 self.changed_something();
                 None
             }
@@ -1748,6 +1758,7 @@ impl HostList {
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
+                self.has_states.store(true, Ordering::Relaxed);
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -1797,6 +1808,7 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_twins.store(true, Ordering::Relaxed);
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
             .or_insert_with(|| TwinUse {
@@ -1899,6 +1911,9 @@ impl HostList {
     /// (in a captured frame of the title no table names a shadow
     /// map for reading but the pass that fills the next one).
     pub(super) fn twins_to_depth(&self) {
+        if !self.has_twins.load(Ordering::Relaxed) {
+            return;
+        }
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
@@ -1956,6 +1971,9 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if !self.has_twins.load(Ordering::Relaxed) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
@@ -1974,6 +1992,11 @@ impl HostList {
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
     pub(super) fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+        let has_states = self.has_states.load(Ordering::Relaxed);
+        let has_twins = self.has_twins.load(Ordering::Relaxed);
+        if !has_states && !has_twins && uploads.is_empty() {
+            return None;
+        }
         #[derive(Default)]
         struct PreludeScratch {
             syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
@@ -1997,8 +2020,8 @@ impl HostList {
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        if states.is_empty() && twins.is_empty() && uploads.is_empty() {
+        let twins = has_twins.then(|| self.twins.lock().unwrap_or_else(|e| e.into_inner()));
+        if states.is_empty() && twins.as_ref().is_none_or(|t| t.is_empty()) && uploads.is_empty() {
             return None;
         }
         let mut s = SCRATCH.take();
@@ -2009,20 +2032,22 @@ impl HostList {
         s.copying.clear();
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
-        for u in twins.values() {
-            let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    s.syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
+        if let Some(twins) = twins {
+            for u in twins.values() {
+                let real = u.twin.behind.load(Ordering::Relaxed);
+                let mut behind = [real & 1 != 0, real & 2 != 0];
+                for side in [0, 1] {
+                    if u.needs[side] && behind[side] {
+                        s.syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                        behind = [false; 2];
+                    }
                 }
+                let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
+                let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
+                u.twin.behind.store(left, Ordering::Relaxed);
             }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
-            u.twin.behind.store(left, Ordering::Relaxed);
+            drop(twins);
         }
-        drop(twins);
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
@@ -2756,31 +2781,38 @@ impl HostList {
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
     /// prelude records if the check finds it due
-    /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
+    /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads_into`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Texture(upload.staging()));
         deferred.prelude_uploads.push(upload);
+        self.has_prelude_uploads.store(true, Ordering::Relaxed);
     }
 
-    /// At submission, after the list's steps: the textures whose upload its
-    /// prelude records, each with whether it is the first upload into its
-    /// host copy. Their staging buffers are refreshed first (those the
+    /// At submission, after the list's steps: appends the textures whose upload
+    /// its prelude records into `out`, each with whether it is the first upload
+    /// into its host copy. Their staging buffers are refreshed first (those the
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
-    pub(super) fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
+    pub(super) fn prelude_uploads_into(
+        &self,
+        batch: &mut Batch,
+        out: &mut Vec<(crate::texture::PreludeUpload, bool)>,
+    ) {
+        out.clear();
+        if !self.has_prelude_uploads.load(Ordering::Relaxed) {
+            return;
+        }
         if self.deferred().prelude_uploads.is_empty() {
-            return Vec::new();
+            return;
         }
         batch.refresh_textures();
         let d = self.deferred();
-        let mut out = Vec::new();
         for upload in &d.prelude_uploads {
             if let Some(first) = upload.finish_refresh() {
                 out.push((upload.clone(), first));
             }
         }
-        out
     }
 
     /// A copy source owned exclusively by this list until reset after its

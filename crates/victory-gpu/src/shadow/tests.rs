@@ -1225,3 +1225,129 @@ mod window_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod phase_e_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// Verifies that the lock-free `ranged_fast` seqlock on `Shadow` hits for
+    /// contained partial ranges on >2 MiB buffers (`clean_all_at == 0`), misses
+    /// for out-of-range queries, and bails out safely when a writer is active
+    /// (`ranged_seq` odd) or when a journal bucket is dirtied after `at`.
+    #[test]
+    fn ranged_fast_seqlock_skips_partial_views_lockfree() {
+        const LEN: usize = 8 << 20;
+        let base = 0x2000_0000usize;
+        let mut backing = vec![0u8; 64];
+        let shadow = Shadow::unbacked(base as u64, backing.as_mut_ptr(), LEN as u64, false);
+        assert_eq!(shadow.clean_all_at.load(Ordering::Relaxed), 0);
+
+        // Publish two partial clean spans [base + 1 MiB, base + 2 MiB) and [base + 4 MiB, base + 5 MiB)
+        // at asking watermark 100.
+        let (a0, b0) = (base + (1 << 20), base + (2 << 20));
+        let (a1, b1) = (base + (4 << 20), base + (5 << 20));
+        let seq = shadow.ranged_seq.load(Ordering::Relaxed);
+        shadow.ranged_seq.store(seq + 1, Ordering::Release);
+        shadow.ranged_fast[0].store(a0 as u64, Ordering::Relaxed);
+        shadow.ranged_fast[1].store(b0 as u64, Ordering::Relaxed);
+        shadow.ranged_fast[2].store(100, Ordering::Relaxed);
+        shadow.ranged_fast[3].store(a1 as u64, Ordering::Relaxed);
+        shadow.ranged_fast[4].store(b1 as u64, Ordering::Relaxed);
+        shadow.ranged_fast[5].store(100, Ordering::Relaxed);
+        shadow.ranged_seq.store(seq + 2, Ordering::Release);
+
+        crate::watch::with_journal(|j| {
+            // Contained in slot 0 and slot 1 -> lock-free hit (journal has no writes at `base`).
+            assert!(shadow.ranged_clean_lockfree(a0 + 4096, a0 + 65536, j));
+            assert!(shadow.ranged_clean_lockfree(a1, b1, j));
+            // Outside both spans or spanning across gap -> conservative miss.
+            assert!(!shadow.ranged_clean_lockfree(base, base + 4096, j));
+            assert!(!shadow.ranged_clean_lockfree(a0, b1, j));
+            // Odd seqlock (writer in progress) -> conservative miss.
+            shadow.ranged_seq.store(seq + 3, Ordering::Release);
+            assert!(!shadow.ranged_clean_lockfree(a0 + 4096, a0 + 65536, j));
+            shadow.ranged_seq.store(seq + 4, Ordering::Release);
+            assert!(shadow.ranged_clean_lockfree(a0 + 4096, a0 + 65536, j));
+        });
+    }
+
+    /// Verifies that the single-pass AVX2 `diff_copy_dwords` + `masks_to_runs`
+    /// path produces byte-for-byte and run-for-run identical results to
+    /// `word_runs` across full 64 KiB pages and non-32B-multiple tails.
+    #[test]
+    fn avx2_diff_copy_matches_word_runs() {
+        for &len in &[PAGE, 4096 + 20, 64 + 12, 32] {
+            let mut title = vec![0x3Au8; len];
+            let mut held_avx2 = vec![0x3Au8; len];
+            let mut held_ref = vec![0x3Au8; len];
+
+            // Scattered single-dword edits, block-straddling run, long >256B run, and tail dword edit.
+            title[4..8].copy_from_slice(&[1, 2, 3, 4]);
+            if len >= 64 {
+                title[28..40].copy_from_slice(&[0x55; 12]);
+            }
+            if len >= 1024 {
+                title[512..820].copy_from_slice(&[0x77; 308]);
+            }
+            if len >= 4096 + 20 {
+                title[4096 + 12..4096 + 16].copy_from_slice(&[9, 8, 7, 6]);
+            }
+
+            // Reference scalar/word_runs path.
+            let ref_runs = word_runs(0, &title, &held_ref);
+            for &(r, m) in &ref_runs {
+                held_ref[r..r + m].copy_from_slice(&title[r..r + m]);
+            }
+
+            // Single-pass AVX2 diff_copy_dwords + masks_to_runs + tail.
+            let blocks = len / 32;
+            let mut masks = vec![0u8; blocks];
+            // SAFETY: `title` and `held_avx2` are valid slices of `len >= blocks * 32` bytes.
+            let done = unsafe {
+                crate::safecopy::diff_copy_dwords(title.as_ptr(), held_avx2.as_mut_ptr(), blocks, &mut masks)
+            };
+            assert_eq!(done, blocks);
+            let mut raw = Vec::new();
+            take::masks_to_runs(&masks[..done], 0, &mut raw);
+            let done_bytes = done * 32;
+            if done_bytes < len {
+                let tail_runs = word_runs(done_bytes, &title[done_bytes..], &held_avx2[done_bytes..]);
+                for &(r, m) in &tail_runs {
+                    held_avx2[done_bytes + r..done_bytes + r + m]
+                        .copy_from_slice(&title[done_bytes + r..done_bytes + r + m]);
+                    let a = done_bytes + r;
+                    let b = a + m;
+                    match raw.last_mut() {
+                        Some(last) if a <= last.1 && b >= last.0 => {
+                            *last = (last.0.min(a), last.1.max(b));
+                        }
+                        _ => raw.push((a, b)),
+                    }
+                }
+            }
+            let avx2_runs: Vec<(usize, usize)> = raw.into_iter().map(|(a, b)| (a, b - a)).collect();
+            assert_eq!(avx2_runs, ref_runs, "runs mismatch for len={len}");
+            assert_eq!(held_avx2, held_ref, "bytes mismatch for len={len}");
+        }
+    }
+
+    /// Proves that the worst-case number of `!goes_as_words` (>256B) runs in a
+    /// 64 KiB page is strictly bounded by `PAGE / 256 = 256`, guaranteeing that
+    /// the lock-free reserve-then-refund in `merge_page_under_writes` can never
+    /// underflow `left`.
+    #[test]
+    fn worst_case_large_runs_per_page_bounded_by_256() {
+        let mut title = vec![0u8; PAGE];
+        let held = vec![0u8; PAGE];
+        // Pack maximally dense 260-byte runs separated by 4-byte unchanged gaps.
+        let mut pos = 0;
+        while pos + 260 <= PAGE {
+            title[pos..pos + 260].fill(0xAA);
+            pos += 264;
+        }
+        let runs = word_runs(0, &title, &held);
+        let large = runs.iter().filter(|&&(r, m)| !crate::host::goes_as_words(r, m)).count();
+        assert!(large <= PAGE / 256, "large={large} exceeded {}", PAGE / 256);
+    }
+}

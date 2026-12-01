@@ -648,12 +648,18 @@ impl Host {
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
+        thread_local! {
+            static RANGE_SCRATCH: std::cell::Cell<(Vec<(usize, usize)>, Vec<(usize, usize)>)> =
+                const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+        }
+        let (mut sorted, mut spans) = RANGE_SCRATCH.take();
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
+            sorted.clear();
+            sorted.extend_from_slice(ranges);
             sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
+            spans.clear();
+            for &(from, to) in &sorted {
                 match spans.last_mut() {
                     Some(last) if from <= last.1 => last.1 = last.1.max(to),
                     _ => spans.push((from, to)),
@@ -662,7 +668,7 @@ impl Host {
             let is_untagged = shadow_is_untagged(shadow);
             let (tag_base, use_tag_only) = range_tag_decision(skip_compare, tag_min_stamp, shadow.tag_base(), is_untagged);
             let twin = shadow.card_before_gpu().is_some();
-            for (from, to) in spans {
+            for &(from, to) in &spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -693,6 +699,7 @@ impl Host {
                 }
             }
         }
+        RANGE_SCRATCH.set((sorted, spans));
         for (shadow, from, len) in looked {
             let is_untagged = shadow_is_untagged(shadow);
             let (tag_base, use_tag_only) = range_tag_decision(skip_compare, tag_min_stamp, shadow.tag_base(), is_untagged);

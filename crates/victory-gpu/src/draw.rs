@@ -2213,8 +2213,25 @@ impl State {
                     }
                 }
             }
-            if crate::host::write_tag::active() && !t.host.write_tagged() {
-                list.mark_untagged_write();
+            if crate::host::write_tag::active() {
+                static DRAW_ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let isolate = *DRAW_ISOLATE
+                    .get_or_init(|| std::env::var_os("VICTORY_WRITE_TAG_DRAW_ISOLATE").is_none_or(|v| v != "0"));
+                // Shaders that only read `SLOT_MEMORY` (e.g. BVH traversal with
+                // `Use::Reads`) still write-tag all of their buffer UAV stores;
+                // only raw-address writers (`stores_by_address` / `is_builder`)
+                // bypass write-tagging and require `card_pass` fallback.
+                let untagged_stage = if isolate {
+                    let raw_addr_writes =
+                        crate::pipeline::is_builder(self.pipeline as This) || (writes && t.stores_by_address);
+                    !victory_shader::emit::write_tag_emit()
+                        || (t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) && raw_addr_writes)
+                } else {
+                    !t.host.write_tagged()
+                };
+                if untagged_stage {
+                    list.mark_untagged_write();
+                }
             }
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_DIRTY_TAGS {

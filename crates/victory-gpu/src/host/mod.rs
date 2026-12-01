@@ -1281,6 +1281,9 @@ impl Host {
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
+                has_states: std::sync::atomic::AtomicBool::new(false),
+                has_twins: std::sync::atomic::AtomicBool::new(false),
+                has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 write_tag_stamp: std::sync::atomic::AtomicU32::new(write_tag::next_stamp()),
                 untagged_write: std::sync::atomic::AtomicBool::new(false),
                 uav_dirty: std::sync::atomic::AtomicBool::new(true),
@@ -1875,12 +1878,13 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        let mut uploads: Vec<(crate::texture::PreludeUpload, bool)> = Vec::new();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             let prelude_start = std::time::Instant::now();
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
-            let uploads = list.prelude_uploads(&mut batch);
+            list.prelude_uploads_into(&mut batch, &mut uploads);
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }

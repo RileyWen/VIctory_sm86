@@ -351,7 +351,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     // Run scatter-pair packing and bulk upload copies in a single `wide`
     // dispatch wave (they write strictly disjoint ranges of `memory.data`) so
-    // the submitting thread pays one barrier instead of two.
+    // the submitting thread pays one barrier instead of two. Keep
+    // `short_runs_pool` alive on the stack across synchronous `copy_all_with`
+    // so its heap capacity stays warm in `SCRATCH` instead of moving into an
+    // `Arc` and reallocating from zero on every submission.
     let mut pack_jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(pending_work.len());
     if !pending_work.is_empty() {
         let base_dst = memory.data;
@@ -360,24 +363,26 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             let to = (base_dst + off as usize) as *mut [u32; 2];
             // SAFETY: inside the copy's mapping and `memory.data` (disjoint).
             unsafe { pack_pairs_wc(from, &short_runs_pool[pos..end], to) };
-            SCRATCH.set((short_runs_pool, pending_work, merged_ranges));
         } else {
-            let shared_runs = std::sync::Arc::new(short_runs_pool);
+            let runs_ptr = short_runs_pool.as_ptr() as usize;
+            let runs_len = short_runs_pool.len();
             for &(from, pos, end, off) in &pending_work {
-                let runs = shared_runs.clone();
+                debug_assert!(pos <= end && end <= runs_len);
                 pack_jobs.push(Box::new(move || {
                     let to = (base_dst + off as usize) as *mut [u32; 2];
-                    // SAFETY: inside the copy's mapping (its CPU side, which
-                    // the submitting thread alone updates before `send::take`)
-                    // and inside `memory.data`, each chunk writes a disjoint
-                    // slice of pairs.
-                    unsafe { pack_pairs_wc(from, &runs[pos..end], to) };
+                    // SAFETY: `short_runs_pool` stays live and immutable on
+                    // the caller's stack until `copy_all_with` joins all
+                    // workers; `from` and `to` point into disjoint live regions.
+                    unsafe {
+                        let runs = std::slice::from_raw_parts(
+                            (runs_ptr as *const (usize, usize)).add(pos),
+                            end - pos,
+                        );
+                        pack_pairs_wc(from, runs, to);
+                    }
                 }));
             }
-            SCRATCH.set((Vec::new(), pending_work, merged_ranges));
         }
-    } else {
-        SCRATCH.set((short_runs_pool, pending_work, merged_ranges));
     }
     STATS[0].fetch_add(total_move_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(total_move_runs, Ordering::Relaxed);
@@ -385,6 +390,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if !moves.is_empty() || !pack_jobs.is_empty() {
         crate::shadow::copy_all_with(moves, pack_jobs);
     }
+    SCRATCH.set((short_runs_pool, pending_work, merged_ranges));
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }

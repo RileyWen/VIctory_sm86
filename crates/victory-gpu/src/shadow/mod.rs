@@ -72,6 +72,12 @@ pub(crate) struct Shadow {
     ranged: Mutex<[(usize, usize, u64); 2]>,
     /// Fast-path flag: true once `ranged` holds any non-zero asking.
     has_ranged: AtomicBool,
+    /// Lock-free seqlock mirror of `ranged[0..2]` (`[from0, to0, now0, from1, to1, now1]`).
+    /// Odd `ranged_seq` indicates a writer updating under `copied`/`ranged`; even
+    /// non-zero `ranged_seq` allows O(1) lock-free `nothing_new_with` skips even
+    /// on partial ranges and >2 MiB buffers where `clean_all_at == 0`.
+    ranged_seq: AtomicU64,
+    ranged_fast: [AtomicU64; 6],
     /// Monotonic asking watermark at which EVERY page of `[start, start + len)`
     /// was already copied and clean (`0` until the full copy is populated).
     /// Paired with `watch::JournalView::bucket_clean_since`, proves `nothing_new`
@@ -537,6 +543,8 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
             has_ranged: AtomicBool::new(false),
+            ranged_seq: AtomicU64::new(0),
+            ranged_fast: [const { AtomicU64::new(0) }; 6],
             clean_all_at: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -1177,12 +1185,28 @@ impl Shadow {
                 return true;
             }
             // A page's part in the range, compared and put in: the runs it
-            // changed; none for a page that is not there (left as it is, and
-            // looked at again next time) or that had too many.
-            type Done = Option<Vec<(usize, usize)>>;
+            // changed, and whether the full page range `[lo, hi)` was readable
+            // (so partial mid-page faults still flush updated prefix runs
+            // without falsely marking the page as fully taken).
+            struct PageMerged {
+                runs: Vec<(usize, usize)>,
+                complete: bool,
+            }
+            struct DoneSlots(Vec<std::cell::UnsafeCell<Option<PageMerged>>>);
+            // SAFETY: each worker index `i` in `0..stale.len()` writes only
+            // its own disjoint slot `self.0[i]` before `each_under` joins.
+            unsafe impl Sync for DoneSlots {}
+            impl DoneSlots {
+                #[inline]
+                unsafe fn set(&self, i: usize, value: PageMerged) {
+                    // SAFETY: caller guarantees exclusive access to slot `i`.
+                    unsafe { *self.0[i].get() = Some(value) };
+                }
+            }
+
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
-            let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
+            let done = DoneSlots((0..stale.len()).map(|_| std::cell::UnsafeCell::new(None)).collect());
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
@@ -1193,7 +1217,11 @@ impl Shadow {
                     // no two pages are the same.
                     let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
                     match runs {
-                        Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
+                        Ok(Some((runs, complete))) => {
+                            // SAFETY: index `i` is owned exclusively by this invocation.
+                            unsafe { done.set(i, PageMerged { runs, complete }) };
+                        }
+                        Ok(None) => {}
                         Err(()) => over.store(true, Ordering::Relaxed),
                     }
                 }
@@ -1207,8 +1235,8 @@ impl Shadow {
             }
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
-            for (i, runs) in done.into_iter().enumerate() {
-                let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
+            for (i, slot) in done.0.into_iter().enumerate() {
+                let Some(PageMerged { runs, complete }) = slot.into_inner() else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
@@ -1216,9 +1244,9 @@ impl Shadow {
                 MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
                 self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
                 // Taken, if the range holds all of the page that is in the
-                // copy; else the rest of it is the refresh's, which notes
-                // only whole pages, and the page is looked at again.
-                if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
+                // copy and every byte of the range was readable; else the rest
+                // is looked at again next time.
+                if complete && lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
                     taken.push(stale[i]);
                 }
             }
@@ -1242,8 +1270,9 @@ impl Shadow {
 
     /// Of [`Shadow::merge_under_writes`]: title memory `[lo, lo + n)`, in one
     /// page, compared with the reference, which begins at `held`, and put in.
-    /// The runs that changed, none if it cannot be read, and an error if
-    /// there were more to copy one by one than `left`.
+    /// Returns `Ok(Some((runs, complete)))` where `runs` are `(offset, len)`
+    /// relative to `lo`, `Ok(None)` if nothing could be read, and `Err(())` if
+    /// there were more `!goes_as_words` runs to copy one by one than `left`.
     ///
     /// # Safety
     /// The reference holds the copy's length, and nothing else writes these
@@ -1254,7 +1283,100 @@ impl Shadow {
         n: usize,
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
-    ) -> Result<Option<Vec<(usize, usize)>>, ()> {
+    ) -> Result<Option<(Vec<(usize, usize)>, bool)>, ()> {
+        static UNDER_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let avx2_on = *UNDER_AVX2.get_or_init(|| std::env::var_os("VICTORY_UNDER_AVX2").is_none_or(|v| v != "0"));
+
+        let at = lo - self.start as usize;
+        // Single-pass SEH-guarded AVX2 compare-and-copy fast path for card-backed
+        // copies when `words_under()` is on. A 64 KiB page holds at most
+        // `PAGE / 256 = 256` runs > 256 B (`!goes_as_words`), so atomically
+        // reserving 256 from `left` guarantees the budget cannot be exceeded
+        // even under concurrent workers; unused budget is refunded immediately.
+        const MAX_OWN_COPIES_PER_PAGE: i64 = (PAGE / 256) as i64;
+        if avx2_on
+            && self.card.is_some()
+            && crate::host::words_under()
+            && !crate::host::upcheck::on()
+            && crate::safecopy::on()
+            && lo.is_multiple_of(4)
+            && at.is_multiple_of(4)
+            && n >= 32
+            && crate::watch::soft_runs(lo, n).is_empty()
+        {
+            let prev = left.fetch_sub(MAX_OWN_COPIES_PER_PAGE, Ordering::AcqRel);
+            if prev >= MAX_OWN_COPIES_PER_PAGE {
+                thread_local! {
+                    static UNDER_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> =
+                        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                }
+                let (runs, complete, copies) = UNDER_SCRATCH.with_borrow_mut(|(diff_masks, raw_runs)| {
+                    let blocks = n / 32;
+                    if diff_masks.len() < blocks {
+                        diff_masks.resize(blocks, 0);
+                    }
+                    raw_runs.clear();
+                    // SAFETY: `held.add(at)` holds `n` exclusively-owned writable
+                    // bytes; `safecopy::on()` was checked above.
+                    let done = unsafe {
+                        crate::safecopy::diff_copy_dwords(
+                            lo as *const u8,
+                            held.add(at),
+                            blocks,
+                            &mut diff_masks[..blocks],
+                        )
+                    };
+                    if done == 0 {
+                        return (None, false, 0i64);
+                    }
+                    MERGED[0].fetch_add(1, Ordering::Relaxed);
+                    take::masks_to_runs(&diff_masks[..done], 0, raw_runs);
+                    let done_bytes = done * 32;
+                    let mut complete = done == blocks;
+                    if complete && done_bytes < n {
+                        let tail_n = n - done_bytes;
+                        let mut tail = [0u8; 32];
+                        let tail_slice = &mut tail[..tail_n];
+                        if crate::host::read_into((lo + done_bytes) as *const u8, tail_slice) {
+                            // SAFETY: `done_bytes + tail_n == n`, inside the copy.
+                            let held_tail = unsafe { std::slice::from_raw_parts_mut(held.add(at + done_bytes), tail_n) };
+                            let tail_runs = word_runs(lo + done_bytes, tail_slice, held_tail);
+                            for &(r, m) in &tail_runs {
+                                held_tail[r..r + m].copy_from_slice(&tail_slice[r..r + m]);
+                                let a = done_bytes + r;
+                                let b = a + m;
+                                match raw_runs.last_mut() {
+                                    Some(last) if a <= last.1 && b >= last.0 => {
+                                        *last = (last.0.min(a), last.1.max(b));
+                                    }
+                                    _ => raw_runs.push((a, b)),
+                                }
+                            }
+                        } else {
+                            complete = false;
+                        }
+                    }
+                    let mut runs = Vec::with_capacity(raw_runs.len());
+                    let mut copies = 0i64;
+                    for &(a, b) in raw_runs.iter() {
+                        let m = b - a;
+                        if !crate::host::goes_as_words(at + a, m) {
+                            copies += 1;
+                        }
+                        runs.push((a, m));
+                    }
+                    (Some(runs), complete, copies)
+                });
+                let refund = MAX_OWN_COPIES_PER_PAGE - copies;
+                if refund != 0 {
+                    left.fetch_add(refund, Ordering::AcqRel);
+                }
+                return Ok(runs.map(|r| (r, complete)));
+            } else {
+                left.fetch_add(MAX_OWN_COPIES_PER_PAGE, Ordering::AcqRel);
+            }
+        }
+
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -1265,7 +1387,6 @@ impl Shadow {
                 return Ok(None);
             }
             MERGED[0].fetch_add(1, Ordering::Relaxed);
-            let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
             if self.card.is_some() {
@@ -1284,7 +1405,7 @@ impl Shadow {
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at, &was, held);
                 }
-                return Ok(Some(runs));
+                return Ok(Some((runs, true)));
             }
             let runs = changed_runs(title, held);
             for &(r, m) in &runs {
@@ -1294,7 +1415,7 @@ impl Shadow {
                 unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
             }
-            Ok(Some(runs))
+            Ok(Some((runs, true)))
         })
     }
 
@@ -1387,10 +1508,14 @@ impl Shadow {
             return false;
         }
         // O(1) lock-free clean watermark fast path: if every page of this copy
-        // was already copied at `clean` and no page in its 1 MiB address buckets
-        // was written after `clean`, skip `self.copied.lock()` and `written_flat`.
+        // was already copied at `clean` (or `[from, to)` lies inside a recently
+        // whole-refreshed range in `ranged_fast`) and no page in its 1 MiB
+        // address buckets was written after that asking, skip `self.copied.lock()`,
+        // `self.ranged.lock()`, and `written_flat`.
         let clean = self.clean_all_at.load(Ordering::Acquire);
-        if clean != 0 && j.bucket_clean_since(from, to, clean) {
+        if (clean != 0 && j.bucket_clean_since(from, to, clean))
+            || self.ranged_clean_lockfree(from, to, j)
+        {
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1408,6 +1533,35 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// Lock-free seqlock read of `ranged_fast`: returns `true` only when
+    /// `[from, to)` is contained in a previously whole-refreshed range whose
+    /// 1 MiB write-watch buckets have not been written since that asking.
+    #[inline]
+    fn ranged_clean_lockfree(&self, from: usize, to: usize, j: &crate::watch::JournalView) -> bool {
+        let seq1 = self.ranged_seq.load(Ordering::Acquire);
+        if seq1 == 0 || (seq1 & 1) != 0 {
+            return false;
+        }
+        let f0 = self.ranged_fast[0].load(Ordering::Relaxed) as usize;
+        let t0 = self.ranged_fast[1].load(Ordering::Relaxed) as usize;
+        let n0 = self.ranged_fast[2].load(Ordering::Relaxed);
+        let f1 = self.ranged_fast[3].load(Ordering::Relaxed) as usize;
+        let t1 = self.ranged_fast[4].load(Ordering::Relaxed) as usize;
+        let n1 = self.ranged_fast[5].load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.ranged_seq.load(Ordering::Relaxed) != seq1 {
+            return false;
+        }
+        let mut best = 0u64;
+        if n0 != 0 && f0 <= from && to <= t0 {
+            best = best.max(n0);
+        }
+        if n1 != 0 && f1 <= from && to <= t1 {
+            best = best.max(n1);
+        }
+        best != 0 && j.bucket_clean_since(from, to, best)
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -1583,6 +1737,16 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            let seq = self.ranged_seq.load(Ordering::Relaxed);
+            self.ranged_seq.store(seq + 1, Ordering::Release);
+            std::sync::atomic::fence(Ordering::Release);
+            self.ranged_fast[0].store(ranged[0].0 as u64, Ordering::Relaxed);
+            self.ranged_fast[1].store(ranged[0].1 as u64, Ordering::Relaxed);
+            self.ranged_fast[2].store(ranged[0].2, Ordering::Relaxed);
+            self.ranged_fast[3].store(ranged[1].0 as u64, Ordering::Relaxed);
+            self.ranged_fast[4].store(ranged[1].1 as u64, Ordering::Relaxed);
+            self.ranged_fast[5].store(ranged[1].2, Ordering::Relaxed);
+            self.ranged_seq.store(seq + 2, Ordering::Release);
             self.has_ranged.store(true, Ordering::Release);
         }
         bytes
