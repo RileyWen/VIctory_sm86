@@ -74,9 +74,13 @@ pub(crate) fn use_folder(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
-/// What `victory warm` adds to its fingerprint: pipelines made with the
-/// samplers in another order are not the driver's to find again.
+/// What `victory warm` adds to its fingerprint: pipelines made under dynamic
+/// immediate sampler descriptor tables use a fixed scheme tag independent of
+/// `static-samplers.txt`; legacy static-sampler mode hashes the list order.
 pub(crate) fn order() -> Vec<u8> {
+    if super::host::dynamic_samplers() {
+        return b"dynamic immediate sampler descriptor tables\n".to_vec();
+    }
     if !on() {
         return Vec::new();
     }
@@ -90,8 +94,13 @@ pub(crate) fn order() -> Vec<u8> {
 }
 
 /// Makes the samplers of the list, in its order: called when the device is
-/// made, before anything else has a static sampler.
+/// made, before anything else has a static sampler. Skipped when dynamic
+/// immediate sampler descriptor tables are active (`NumStaticSamplers == 0`).
 pub(crate) fn prime(device: &ID3D12Device) {
+    if super::host::dynamic_samplers() {
+        tracing::info!("dynamic immediate sampler descriptor tables active; skipping static sampler priming");
+        return;
+    }
     if on() {
         let made = sync(device, &[]);
         tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
