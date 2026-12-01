@@ -137,26 +137,51 @@ enum Command {
     },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
+    /// Pre-compile known host pipelines offline so gameplay loads them in milliseconds.
+    ///
+    /// Built-in optimal defaults match `play-VIctory_sm86.ps1` / `victory play`
+    /// automatically (no manual environment variables required). Safe to stop
+    /// with Ctrl+C at any time and resume later.
     #[cfg(windows)]
+    #[command(after_help = "\
+EXAMPLES:
+  # Fast (recommended): warm only pipelines seen in past runs (~3,100) and pack host-pipelines.bin
+  victory warm --used --library --jobs 8
+
+  # Full: warm all known pipelines in known-pipelines.bin and pack loading+slow ones into host-pipelines.bin
+  victory warm --library --jobs 8
+
+BUILT-IN OPTIMAL PIPELINE SWITCHES (applied automatically unless overridden in env):
+  VICTORY_DYNAMIC_SAMPLERS=1   Bind immediate samplers via dynamic descriptor tables (NumStaticSamplers=0),
+                               eliminating NVIDIA's static-sampler PipelineLibrary bug so 100% of PSOs cache.
+                               Set =0 to revert to legacy static samplers.
+  VICTORY_EARLY_DEPTH=1        Keep console early-Z depth test in pixel shaders (matches play profile).
+                               Set =0 to disable early-Z optimization.
+  VICTORY_WRITE_TAG=1          Enable GPU shader dirty-page write-tagging (matches play profile;
+                               affects root signature & DXIL). Set =0 to disable write-tagging.
+  VICTORY_LEAVE_OUT=<hashes>   Skip known-unneeded passes (default: decal defrag & heat-haze).
+
+INTERRUPT / RESUME:
+  Both stages are interrupt-safe (Ctrl+C):
+  - Warming records each completed pipeline immediately to warm-done.txt.
+  - --library checkpoints host-pipelines.bin every 250 pipelines; re-running skips cached entries in ms.")]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Parallel worker processes (default: 2/3 of logical CPUs, e.g. 8 on 12T).
         #[arg(long)]
         jobs: Option<usize>,
-        /// At most this many pipelines.
+        /// Stop after at most this many pipelines.
         #[arg(long)]
         limit: Option<usize>,
-        /// Those made before too.
+        /// Re-warm pipelines already recorded in warm-done.txt for this fingerprint.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
+        /// Only warm (and with --library, pack) pipelines actually drawn in earlier runs (early-pipelines.txt).
         #[arg(long)]
         used: bool,
-        /// Also pack loading and slow pipelines into `host-pipelines.bin` after warming.
+        /// Pack warmed pipelines into host-pipelines.bin for millisecond startup loading (checkpoints every 250).
         #[arg(long)]
         library: bool,
-        /// (What the processes it starts are given.)
+        /// (Internal worker batch list.)
         #[arg(long, hide = true)]
         these: Option<String>,
     },
@@ -322,6 +347,7 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Preload { paths } => {
+            warm::apply_optimal_pipeline_defaults();
             play::explain_preload();
             translate::precompile(paths, None)?;
             warm::run(None, None, false, false, None)?;

@@ -38,6 +38,28 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+/// Optimal shader/pipeline switches shared with `play-VIctory_sm86.ps1` and
+/// `victory play`. Applied automatically when unset so `victory warm` /
+/// `victory preload` produce DXIL and root signatures that match gameplay 100%
+/// without requiring manual environment variables.
+const OPTIMAL_PIPELINE_DEFAULTS: &[(&str, &str)] = &[
+    ("VICTORY_DYNAMIC_SAMPLERS", "1"),
+    ("VICTORY_EARLY_DEPTH", "1"),
+    ("VICTORY_WRITE_TAG", "1"),
+    ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+];
+
+/// Applies [`OPTIMAL_PIPELINE_DEFAULTS`] for any switch not already set in the
+/// current environment, before any shader translation or worker spawn begins.
+pub(crate) fn apply_optimal_pipeline_defaults() {
+    for &(name, value) in OPTIMAL_PIPELINE_DEFAULTS {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: called on the main thread before worker threads/processes start.
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+}
+
 fn log_active_pipeline_switches() {
     let flag = |name: &str, default: &str| {
         std::env::var(name).unwrap_or_else(|_| default.to_owned())
@@ -45,8 +67,8 @@ fn log_active_pipeline_switches() {
     println!(
         "pipeline switches: VICTORY_DYNAMIC_SAMPLERS={} VICTORY_EARLY_DEPTH={} VICTORY_WRITE_TAG={}",
         flag("VICTORY_DYNAMIC_SAMPLERS", "1"),
-        flag("VICTORY_EARLY_DEPTH", "0"),
-        flag("VICTORY_WRITE_TAG", "0"),
+        flag("VICTORY_EARLY_DEPTH", "1"),
+        flag("VICTORY_WRITE_TAG", "1"),
     );
 }
 
@@ -55,6 +77,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    apply_optimal_pipeline_defaults();
     log_active_pipeline_switches();
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
@@ -197,6 +220,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub fn into_library(jobs: Option<usize>, used_only: bool) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
+    apply_optimal_pipeline_defaults();
     log_active_pipeline_switches();
     known::use_library(cfg.cache_subdir("shaders")?);
     let keys = known::keys(&dir);
