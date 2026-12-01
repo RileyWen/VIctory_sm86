@@ -738,11 +738,11 @@ fn scheduler() -> Option<&'static Scheduler> {
 }
 
 fn default_dstorage_workers(cpus: usize) -> usize {
-    // On 6-core (<=12 logical CPU) systems, 4 decompression workers keep
-    // high-LOD geometry and texture RPF decompression flowing across isolated
-    // background cores (Cores 3-5) without oversubscribing `victory-list`.
+    // On 6-core (<=12 logical CPU) systems, 3 decompression workers comfortably
+    // cover streaming load (~1.3 avg busy workers in gameplay) with 128 MiB
+    // staging while leaving Core 3-5 headroom for `victory-list`.
     if cpus <= 12 {
-        (cpus / 3).clamp(2, 4)
+        (cpus / 4).clamp(2, 3)
     } else {
         cpus
     }
@@ -2748,8 +2748,7 @@ mod tests {
 
         assert_eq!(default_dstorage_workers(6), 2);
         assert_eq!(default_dstorage_workers(8), 2);
-        assert_eq!(default_dstorage_workers(9), 3);
-        assert_eq!(default_dstorage_workers(12), 4);
+        assert_eq!(default_dstorage_workers(12), 3);
         assert_eq!(default_dstorage_workers(16), 16);
         assert_eq!(default_dstorage_workers(24), 24);
     }

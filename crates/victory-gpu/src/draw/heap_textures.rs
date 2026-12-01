@@ -1724,24 +1724,25 @@ static PREP_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// True due-backlog threshold above which `effective_texspk_cap_ms` expands
 /// the per-frame net upload cap from `VICTORY_TEXSPK_PASS_MS` (8 ms) up to
-/// `VICTORY_TEXSPK_BACKLOG_MS` (default 18 ms).
-const TEXSPK_BACKLOG_THRESHOLD: u64 = 256;
+/// `VICTORY_TEXSPK_BACKLOG_MS` (default 12 ms). Set above steady-state
+/// streaming churn (~1,000-1,800) so only genuine scene-cut surges trigger it.
+const TEXSPK_BACKLOG_THRESHOLD: u64 = 2048;
 
 /// Adaptive backlog upload cap in milliseconds (`VICTORY_TEXSPK_BACKLOG_MS`,
-/// default `18`; `0` disables adaptive expansion).
+/// default `12`; `0` disables adaptive expansion).
 fn texspk_backlog_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
         std::env::var("VICTORY_TEXSPK_BACKLOG_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(18)
+            .unwrap_or(12)
             .min(1000)
     })
 }
 
 /// Effective per-frame net upload cap in milliseconds: keeps `base_cap_ms` in
-/// steady state (`due_backlog < 256`), expanding gently to `backlog_ms` while
+/// steady state (`due_backlog < 2048`), expanding gently to `backlog_ms` while
 /// a scene cut / cutscene replay backlog drains.
 fn effective_texspk_cap_ms(base_cap_ms: u64, backlog_ms: u64, due_backlog: u64) -> u64 {
     if backlog_ms > base_cap_ms && due_backlog >= TEXSPK_BACKLOG_THRESHOLD {
@@ -1880,12 +1881,13 @@ mod tests {
     #[test]
     fn phase_j_adaptive_backlog_budget() {
         use super::effective_texspk_cap_ms;
-        // Steady state (< 256 due) stays on base 8 ms cap.
-        assert_eq!(effective_texspk_cap_ms(8, 18, 0), 8);
-        assert_eq!(effective_texspk_cap_ms(8, 18, 255), 8);
-        // Active scene/cutscene backlog (>= 256 due) expands gently to 18 ms.
-        assert_eq!(effective_texspk_cap_ms(8, 18, 256), 18);
-        assert_eq!(effective_texspk_cap_ms(8, 18, 12_964), 18);
+        // Steady state (< 2048 due) stays strictly on base 8 ms cap.
+        assert_eq!(effective_texspk_cap_ms(8, 12, 0), 8);
+        assert_eq!(effective_texspk_cap_ms(8, 12, 1800), 8);
+        assert_eq!(effective_texspk_cap_ms(8, 12, 2047), 8);
+        // Active scene/cutscene surge (>= 2048 due) expands gently to 12 ms.
+        assert_eq!(effective_texspk_cap_ms(8, 12, 2048), 12);
+        assert_eq!(effective_texspk_cap_ms(8, 12, 12_964), 12);
         // Explicitly disabled (backlog_ms == 0 or <= base_cap_ms) stays at base.
         assert_eq!(effective_texspk_cap_ms(8, 0, 12_964), 8);
         assert_eq!(effective_texspk_cap_ms(16, 12, 12_964), 16);

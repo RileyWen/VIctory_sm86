@@ -287,6 +287,10 @@ pub(crate) struct State {
     /// `Host::immediate_sampler_heap()` (dedicated 2048-slot dynamic sampler
     /// heap) rather than the title's heap or the 1-slot `fallback_sampler_heap`.
     host_sampler_dedicated: bool,
+    /// Last bound dynamic immediate-sampler descriptor tables per
+    /// `[compute][stage]` (`(root_param, gpu_handle_ptr)`), cleared whenever
+    /// the corresponding root signature or descriptor heaps change.
+    host_sampler_tables: [[(u32, u64); 2]; 2],
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -1076,6 +1080,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.host_sampler_dedicated = false;
+        self.host_sampler_tables = [[(0, 0); 2]; 2];
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1441,16 +1446,21 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
-        // Use the dedicated 2048-slot dynamic sampler heap (isolated from the
-        // 1-slot fallback heap) whenever this pipeline binds immediate sampler
-        // tables and no usable title sampler heap is available.
+        // When the title omitted a sampler heap and dynamic samplers are on,
+        // ALWAYS bind the dedicated 2048-slot dynamic sampler heap (slot 0
+        // holds the exact same default point-clamp fallback) so draws with and
+        // without immediate samplers never ping-pong `SetDescriptorHeaps`.
         let title_sampler_host = (self.heaps[1] != 0)
             .then(|| crate::descriptor::heap(self.heaps[1] as This).host())
             .flatten();
-        let use_dedicated_sampler = p.has_immediate_samplers
-            && title_sampler_host
-                .and_then(|h| h.sampler_pool())
-                .is_none_or(|pool| pool.is_exhausted());
+        let use_dedicated_sampler = if title_sampler_host.is_none() {
+            crate::pipeline::host::dynamic_samplers()
+        } else {
+            p.has_immediate_samplers
+                && title_sampler_host
+                    .and_then(|h| h.sampler_pool())
+                    .is_none_or(|pool| pool.is_exhausted())
+        };
         if !self.host_heaps_set
             || self.host_heaps != self.heaps
             || self.host_sampler_dedicated != use_dedicated_sampler
@@ -1498,6 +1508,7 @@ impl State {
             self.host_heaps_set = true;
             self.host_sampler_dedicated = use_dedicated_sampler;
             self.host_roots = [0; 2];
+            self.host_sampler_tables = [[(0, 0); 2]; 2];
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -1508,7 +1519,8 @@ impl State {
         };
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        let kind_idx = usize::from(compute);
+        if self.host_roots[kind_idx] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -1517,7 +1529,8 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[kind_idx] = root;
+            self.host_sampler_tables[kind_idx] = [(0, 0); 2];
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1537,7 +1550,7 @@ impl State {
         } else {
             None
         };
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             if let Some(imm) = &stage.immediate_samplers {
                 let (Some(pool), Some(host)) = (sampler_pool, crate::host::host()) else {
                     once!("a draw with dynamic immediate samplers had no sampler table pool");
@@ -1547,14 +1560,21 @@ impl State {
                     once!("a draw whose dynamic sampler table could not be allocated is dropped");
                     return false;
                 };
-                // SAFETY: an open list, matching shader-visible sampler heap bound
-                // above, and `gpu` points to a valid sampler descriptor table in it.
-                unsafe {
-                    let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu };
-                    if compute {
-                        l.SetComputeRootDescriptorTable(imm.param, handle);
-                    } else {
-                        l.SetGraphicsRootDescriptorTable(imm.param, handle);
+                let key = (imm.param, gpu);
+                let cached_slot = self.host_sampler_tables[kind_idx].get_mut(stage_idx);
+                if cached_slot.as_deref() != Some(&key) {
+                    // SAFETY: an open list, matching shader-visible sampler heap bound
+                    // above, and `gpu` points to a valid sampler descriptor table in it.
+                    unsafe {
+                        let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu };
+                        if compute {
+                            l.SetComputeRootDescriptorTable(imm.param, handle);
+                        } else {
+                            l.SetGraphicsRootDescriptorTable(imm.param, handle);
+                        }
+                    }
+                    if let Some(slot) = cached_slot {
+                        *slot = key;
                     }
                 }
             }
