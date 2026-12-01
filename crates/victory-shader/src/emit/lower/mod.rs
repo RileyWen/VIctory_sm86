@@ -25,6 +25,12 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// Static CFG safety and cost verification for Wave64→Wave32 branch widening.
+pub(crate) mod wave_verify;
+
+/// Static range, spill-forwarding, and cross-lane Wave64→Wave32 optimizations.
+pub(crate) mod wave_opt;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -366,6 +372,14 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// With `exchange`: constant-lane `v_writelane_b32` → `v_readlane_b32` SGPR spill map
+    /// (Opt W1b), forwarding wave-uniform scalars without LDS exchange or barriers.
+    spills: wave_opt::SpillMap,
+    /// Exact BDD-backed `v0 == 0` / `v0 < 32` lane-range predicates for 1-D compute groups.
+    lane_range: wave_opt::LaneRange,
+    /// Dwords reserved per console wave in `exchange` (`4` for 2-word paired exchange when
+    /// LDS fits within 32 KiB, else `2`).
+    exchange_stride: u32,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -1093,90 +1107,12 @@ pub(super) struct LdsOrder {
     pub(super) looped: HashSet<(usize, usize)>,
 }
 
-/// Compares that test `v0 == 0` in a 1D `[N, 1, 1]` compute threadgroup:
-/// whenever a block's reachability or instruction guard forces such an atom
-/// true, at most one single thread in the entire group can run there.
-fn thread_zero_compares(p: &crate::ir::Program, native: &NativeProgram) -> HashSet<Value> {
-    let mut out = HashSet::new();
-    let StageIo::Cs(cs) = native.io else {
-        return out;
-    };
-    if cs.threads[1] != 1 || cs.threads[2] != 1 {
-        return out;
-    }
-    let Some(v0) = p.inputs.iter().find(|&&(r, _)| r == Reg::V(0)).map(|&(_, v)| v) else {
-        return out;
-    };
-    for blk in &p.blocks {
-        for inst in &blk.insts {
-            if !matches!(
-                inst.name(),
-                "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32"
-            ) {
-                continue;
-            }
-            let Fields::Valu(v) = &inst.fields else {
-                continue;
-            };
-            let tests_v0_zero = match v.src.as_slice() {
-                [Operand::Const(128), Operand::Vector { reg, .. }]
-                | [Operand::Vector { reg, .. }, Operand::Const(128)] => {
-                    inst.read(Reg::V(*reg)) == Some(v0)
-                }
-                _ => false,
-            };
-            if !tests_v0_zero {
-                continue;
-            }
-            if inst.name().starts_with("v_cmpx") {
-                if let Some(w) = inst.write(Reg::S(EXEC)) {
-                    out.insert(w);
-                }
-            } else if let Some(Operand::Scalar { code, .. }) = v.dst
-                && let Some(w) = inst.write(Reg::S(code))
-            {
-                out.insert(w);
-            }
-        }
-    }
-    out
-}
-
-/// True when BDD `root == true` logically requires at least one atom in
-/// `t0_cmps` to be true (i.e., `Bool::TRUE` is unreachable when all `t0_cmps`
-/// are forced false).
-fn forces_thread_zero(
-    bools: &crate::structure::Bools,
-    root: Bool,
-    t0_cmps: &HashSet<Value>,
-) -> bool {
-    if t0_cmps.is_empty() {
-        return false;
-    }
-    let mut seen = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
-        if cur == Bool::TRUE {
-            return false;
-        }
-        if cur == Bool::FALSE || !seen.insert(cur) {
-            continue;
-        }
-        if let Some((atom, lo, hi)) = bools.node(cur) {
-            stack.push(lo);
-            if !matches!(atom, Atom::Lane(v) if t0_cmps.contains(&v)) {
-                stack.push(hi);
-            }
-        }
-    }
-    true
-}
-
 /// [`LdsOrder`] of `p`: the program cut at its `s_barrier`s into pieces joined by the edges
 /// between blocks; an access is ordered when a plain write stands in a piece it can reach or
 /// be reached from (or it is a plain write that can reach itself or another access).
-/// A piece whose every LDS access runs exclusively on thread 0 of a 1D group
-/// has at most one participating thread and needs no inter-wave meeting.
+/// A piece whose every LDS access runs exclusively on thread 0 (`v0 == 0`) or
+/// within the single lower 32-lane host wave (`v0 < 32`) of a 1-D group needs
+/// no inter-wave meeting.
 pub(super) fn lds_order(
     p: &crate::ir::Program,
     st: &Structured,
@@ -1189,10 +1125,7 @@ pub(super) fn lds_order(
         Atomic,
     }
     let n = st.exits.len().min(p.blocks.len());
-    let t0_cmps = thread_zero_compares(p, native);
-    let block_t0: Vec<bool> = (0..n)
-        .map(|b| forces_thread_zero(&st.bools, st.reach[b], &t0_cmps))
-        .collect();
+    let range = wave_opt::LaneRange::analyze(p, native);
     // pieces: per block, the barriers' places; piece k of block b lies after its k-th barrier
     let mut first = vec![0usize; n + 1];
     for b in 0..n {
@@ -1201,7 +1134,8 @@ pub(super) fn lds_order(
     }
     let pieces = first[n];
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); pieces];
-    let mut accesses: Vec<Vec<(usize, usize, Kind, bool)>> = vec![Vec::new(); pieces];
+    // (block, inst, kind, thread_zero_only, single_low_half_only)
+    let mut accesses: Vec<Vec<(usize, usize, Kind, bool, bool)>> = vec![Vec::new(); pieces];
     for b in 0..n {
         let mut k = first[b];
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
@@ -1220,15 +1154,9 @@ pub(super) fn lds_order(
             } else {
                 Kind::Atomic
             };
-            let t0_only = block_t0[b]
-                || st
-                    .guards
-                    .get(b)
-                    .and_then(|g| g.get(i))
-                    .copied()
-                    .flatten()
-                    .is_some_and(|g| forces_thread_zero(&st.bools, g, &t0_cmps));
-            accesses[k].push((b, i, kind, t0_only));
+            let t0_only = range.inst_is_thread_zero(st, b, i);
+            let lo_half_only = t0_only || range.inst_is_low_half(st, b, i);
+            accesses[k].push((b, i, kind, t0_only, lo_half_only));
         }
         let last = first[b + 1] - 1;
         let to: Vec<usize> = match st.exits[b] {
@@ -1264,19 +1192,24 @@ pub(super) fn lds_order(
             continue;
         }
         let (fwd, bwd) = (reach(&succ, k), reach(&pred, k));
-        let near: Vec<&(usize, usize, Kind, bool)> = (0..pieces)
+        let near: Vec<&(usize, usize, Kind, bool, bool)> = (0..pieces)
             .filter(|&x| x == k || fwd[x] || bwd[x])
             .flat_map(|x| accesses[x].iter())
             .collect();
         let all_t0 = near.iter().all(|a| a.3);
+        let all_single_wave = near.iter().all(|a| a.4);
         let writes = near.iter().any(|a| a.2 == Kind::Write);
         let atomics = near.iter().any(|a| a.2 == Kind::Atomic);
+        let all_disjoint = !all_single_wave && writes && {
+            let sites: Vec<(usize, usize)> = near.iter().map(|a| (a.0, a.1)).collect();
+            wave_opt::piece_is_thread_disjoint(p, native, &sites)
+        };
         // (on a cycle, and nothing but atomics in it and in what leads to it)
         if fwd[k] && (0..pieces).filter(|&x| x == k || bwd[x]).flat_map(|x| accesses[x].iter()).all(|a| a.2 == Kind::Atomic) {
             out.looped.extend(accesses[k].iter().map(|a| (a.0, a.1)));
         }
-        for &(b, i, kind, _) in &accesses[k] {
-            let ordered = if all_t0 {
+        for &(b, i, kind, _, _) in &accesses[k] {
+            let ordered = if all_single_wave || all_disjoint {
                 false
             } else {
                 match kind {
@@ -1286,7 +1219,7 @@ pub(super) fn lds_order(
             };
             if !ordered {
                 out.unordered.insert((b, i));
-                if kind == Kind::Read && atomics && !all_t0 {
+                if kind == Kind::Read && atomics && !all_t0 && !all_disjoint {
                     out.unstable.insert((b, i));
                 }
             }
@@ -1891,6 +1824,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange_stride: u32 = 2;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
@@ -1900,7 +1834,9 @@ impl<'a> Lower<'a> {
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
-            let need_unordered = PAIR_MEETINGS.get() || LOCAL_WAVES.get();
+            let need_unordered = PAIR_MEETINGS.get()
+                || LOCAL_WAVES.get()
+                || (x.native.wave64 && host_max_wave() == 32);
             let all = if need_unordered || loop_atomics_on() {
                 lds_order(p, x.st, x.native)
             } else {
@@ -1996,11 +1932,19 @@ impl<'a> Lower<'a> {
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
-                                // (local waves run each host wave on its own and never touch them)
+                                // numbers go through exchange dwords past the program's LDS
+                                // (local waves run each host wave on its own and never touch them).
+                                // Reserve 4 dwords per console wave (2-word paired exchange, Opt W2)
+                                // when it fits within D3D12's 32 KiB (8,192 dword) TGSM limit.
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if !LOCAL_WAVES.get() {
-                                    s.lds_dwords += 2 * group.div_ceil(64);
+                                    let waves = group.div_ceil(64);
+                                    let need_pairs = PAIR_MEETINGS.get() && group > 64 && group % 64 == 0;
+                                    let pair_extra = if need_pairs { 9 * (group / 64) } else { 0 };
+                                    if !need_pairs && s.lds_dwords + 4 * waves + 1 + pair_extra <= 8192 {
+                                        exchange_stride = 4;
+                                    }
+                                    s.lds_dwords += exchange_stride * waves;
                                 }
                             }
                         }
@@ -2239,6 +2183,14 @@ impl<'a> Lower<'a> {
                 }
                 _ => Default::default(),
             },
+            spills: match &exchange {
+                Some((_, false, all)) if !LOCAL_WAVES.get() => {
+                    wave_opt::compute_writelane_spills(p, x.st, all)
+                }
+                _ => Default::default(),
+            },
+            lane_range: wave_opt::LaneRange::analyze(p, x.native),
+            exchange_stride,
             exchange,
             clane: None,
             pair: None,
@@ -2739,8 +2691,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo)?;
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi)?;
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves_pair(self.cur, r_lo, r_hi)?;
             let c = self.cur;
             let d0 = self
                 .s
@@ -3567,6 +3518,11 @@ impl<'a> Lower<'a> {
             }
             return Err(MASK_ELSEWHERE);
         }
+        // Opt W5: if mask `m` logically requires `v0 < 32` in a 1-D group,
+        // lanes 32..63 can never satisfy `m`, so the high 32 bits are always 0.
+        if high && self.lane_range.forces_low_half(&self.x.st.bools, m) {
+            return Ok(self.s.m.i32(0));
+        }
         let (x, y) = match self.ballots.get(&lo) {
             Some(&xy) => xy,
             None => {
@@ -3592,16 +3548,27 @@ impl<'a> Lower<'a> {
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
-                    if self.local {
-                        if !self.local_ok && !self.local_any {
-                            return Err("a lane mask read as data in a half-wave");
+                    let low_half_only = b.is_some_and(|db| {
+                        self.lane_range
+                            .forces_low_half(&self.x.st.bools, self.x.st.reach[db])
+                    }) && self.lane_range.forces_low_half(&self.x.st.bools, m)
+                        && self.lane_range.uses_all_in_low_half(self.x.p, self.x.st, lo);
+                    if low_half_only {
+                        // Opt W5: both producer and every consumer lie strictly inside
+                        // host wave 0 (`v0 < 32`), so no inter-wave exchange is needed.
+                        xy = (xy.0, self.s.m.i32(0));
+                    } else {
+                        if self.local {
+                            if !self.local_ok && !self.local_any {
+                                return Err("a lane mask read as data in a half-wave");
+                            }
+                        } else if !self.exchange.as_ref().is_some_and(|e| e.1) && !b.is_none_or(|b| self.all_lanes(b)) {
+                            // (a group of 32 or fewer has no other half to exchange with)
+                            need(b.unwrap_or(0));
+                            return Err(DIVERGENT_MASK_EXCHANGE);
                         }
-                    } else if !self.exchange.as_ref().is_some_and(|e| e.1) && !b.is_none_or(|b| self.all_lanes(b)) {
-                        // (a group of 32 or fewer has no other half to exchange with)
-                        need(b.unwrap_or(0));
-                        return Err(DIVERGENT_MASK_EXCHANGE);
+                        xy = self.exchange_halves(at, xy.0)?;
                     }
-                    xy = self.exchange_halves(at, xy.0)?;
                 }
                 self.ballots.insert(lo, xy);
                 xy
@@ -4499,8 +4466,59 @@ impl<'a> Lower<'a> {
         Ok((lo, hi))
     }
 
-    /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// Batched two-word exchange (Opt W2): exchanges `(a, b)` between the two
+    /// 32-lane halves of a console wave in a single synchronization round
+    /// (cutting 4 group barriers down to 2, or 1 `exchange_pairs` meeting).
+    fn exchange_halves_pair(&mut self, at: usize, a: V, b: V) -> Result<((V, V), (V, V)), Why> {
+        if self.pairs.is_some() {
+            if at != self.cur {
+                return Err("a lane mask exchanged after its block, in a group of several console waves");
+            }
+            let both = self.exchange_pairs(&[a, b]);
+            return Ok((both[0], both[1]));
+        }
+        let Some((slot, small, _)) = self.exchange.as_ref().map(|(s, sm, _)| (*s, *sm, ())) else {
+            let z = self.s.m.i32(0);
+            return Ok(((a, z), (b, z)));
+        };
+        if small || self.local || self.exchange_stride < 4 {
+            let ra = self.exchange_halves(at, a)?;
+            let at2 = if self.pairs.is_some() { self.cur } else { at };
+            let rb = self.exchange_halves(at2, b)?;
+            return Ok((ra, rb));
+        }
+        let pair = self.exchange_pair(slot);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let two = self.s.m.i32(2);
+        let idx_a = self.s.m.bin(at, Bin::Add, pair, half);
+        let idx_b = self.s.m.bin(at, Bin::Add, idx_a, two);
+        let lds = self.s.lds();
+        let pa = self.s.m.element(at, lds, idx_a);
+        let pb = self.s.m.element(at, lds, idx_b);
+        self.s.m.store(at, pa, a);
+        self.s.m.store(at, pb, b);
+        self.group_sync(at);
+        let one = self.s.m.i32(1);
+        let three = self.s.m.i32(3);
+        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+        let k2 = self.s.m.bin(at, Bin::Add, pair, two);
+        let k3 = self.s.m.bin(at, Bin::Add, pair, three);
+        let p0 = self.s.m.element(at, lds, pair);
+        let p1 = self.s.m.element(at, lds, k1);
+        let p2 = self.s.m.element(at, lds, k2);
+        let p3 = self.s.m.element(at, lds, k3);
+        let lo_a = self.s.m.load(at, p0);
+        let hi_a = self.s.m.load(at, p1);
+        let lo_b = self.s.m.load(at, p2);
+        let hi_b = self.s.m.load(at, p3);
+        self.group_sync(at);
+        Ok(((lo_a, hi_a), (lo_b, hi_b)))
+    }
+
+    /// The first of the exchange dwords of this thread's console wave (made in the entry
+    /// block): a group of several console waves has `exchange_stride` dwords (`2` or `4`) for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
             return v;
@@ -4509,10 +4527,10 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let shift = self.s.m.i32(if self.exchange_stride == 4 { 2 } else { 1 });
+        let off = self.s.m.bin(e, Bin::Shl, wave, shift);
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = self.s.m.bin(e, Bin::Add, base, off);
         self.pair = Some(v);
         v
     }

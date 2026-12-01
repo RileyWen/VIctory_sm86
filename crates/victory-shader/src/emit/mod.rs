@@ -731,6 +731,7 @@ pub fn emit(
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
+        let mut deep_form = None;
         for exact in [true, false] {
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
@@ -739,8 +740,8 @@ pub fn emit(
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
+                deep_form = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                if let Some((p, st, io, res)) = &deep_form {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
@@ -752,13 +753,13 @@ pub fn emit(
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on || driver_loop {
                     let bases = [
-                        deep.as_ref().map(|f| &f.0),
+                        deep_form.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop, wide_on);
+                        let again = widen(c, native, base, why, driver_loop, wide_on, false);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -810,6 +811,26 @@ pub fn emit(
                 }
             }
         }
+        // Last-chance exact rescue for Wave64 compute programs that would
+        // otherwise be dropped: run `widen()` under the strict static CFG and
+        // cost verification gate (`lower::wave_verify::verify_wide_safe`).
+        // Placed after every existing path so zero already-working shaders
+        // (such as `ptfx_CS_lightAtlas_*`) change behavior.
+        if wide_option.is_none() && !wide_on && lower::wave_verify::safe_wide_enabled() {
+            let bases = [
+                deep_form.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why, false, true, true);
+                report("wave-wide branches (verified safe)", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -820,7 +841,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -870,16 +891,21 @@ fn widen(
     why: bool,
     active_loop_only: bool,
     groups: bool,
+    safe_only: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
     };
-    match native.io {
+    let group = match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
-        crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
-        crate::native::StageIo::Cs(cs) if groups && cs.threads.iter().product::<u32>() % 64 == 0 => {}
+        crate::native::StageIo::Cs(cs) if !(native.wave64 && lower::host_max_wave() == 32) => {
+            cs.threads.iter().product::<u32>()
+        }
+        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => 64,
+        crate::native::StageIo::Cs(cs) if groups && cs.threads.iter().product::<u32>() % 64 == 0 => {
+            cs.threads.iter().product::<u32>()
+        }
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -887,21 +913,27 @@ fn widen(
             return Err(NOT);
         }
         _ => return Err(NOT),
-    }
+    };
     // (several console waves to a group, each two host waves)
-    let pairs = native.wave64
-        && lower::host_max_wave() == 32
-        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
+    let pairs = native.wave64 && lower::host_max_wave() == 32 && group > 64;
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
+        let emit_one = || {
+            if safe_only {
+                // Never mix per-host-wave `WAVE-LOOPS` exits with wave-wide barriers.
+                emit_program_plain(c, native, p, &st, &io, &res)
+            } else {
+                emit_program(c, native, p, &st, &io, &res)
+            }
+        };
         let r = if pairs {
-            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res))
+            lower::with_pair_meetings(emit_one)
         } else {
-            emit_program(c, native, p, &st, &io, &res)
+            emit_one()
         };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
@@ -910,6 +942,14 @@ fn widen(
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
         if !stuck {
+            if safe_only && matches!(&r, Ok((_, w)) if *w != Some(64)) {
+                if let Err(reason) = lower::wave_verify::verify_wide_safe(p, &st, &wide, group, pairs) {
+                    if why {
+                        eprintln!("WAVE64-SAFE-WIDE rejected ({} branches): {reason}", wide.len());
+                    }
+                    return Err(ShaderError::Unsupported { offset: 0, what: reason });
+                }
+            }
             if why {
                 let order = ir::reverse_postorder(&p.blocks);
                 let mut rpo = vec![0usize; p.blocks.len()];
@@ -930,12 +970,34 @@ fn widen(
             }
             return r;
         }
+        // In safe_only multi-wave mode, bail early once the widening budget is
+        // already exceeded instead of burning CPU iterating 100+ branches.
+        if safe_only && pairs && wide.len() > lower::wave_verify::MAX_PAIR_WIDE_BRANCHES {
+            if why {
+                eprintln!(
+                    "WAVE64-SAFE-WIDE aborted early: {} branches exceed multi-wave budget {}",
+                    wide.len(),
+                    lower::wave_verify::MAX_PAIR_WIDE_BRANCHES
+                );
+            }
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "multi-wave pair-meeting widening exceeds safe performance budget",
+            });
+        }
         let around = || lower::branches_around(&st, &needs);
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
             .collect();
+        if why && !more.is_empty() {
+            let err_s = match &r {
+                Err(e) => format!("{e}"),
+                Ok((_, w)) => format!("wave {w:?}"),
+            };
+            eprintln!("WAVE64-WIDE-STEP err={err_s} needs={needs:?} -> more={more:?}");
+        }
         if more.is_empty() {
             if why {
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());

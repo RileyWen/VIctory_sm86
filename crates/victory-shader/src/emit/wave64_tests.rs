@@ -909,12 +909,12 @@ fn lds_accesses_after_the_last_plain_write_need_no_meeting() {
         0x3402_0082, // v_lshlrev_b32 v1, 2, v0
         0xD834_0000,
         0x0000_0001, // ds_write_b32 v1, v0
-        0xD8D8_0000,
-        0x0400_0001, // ds_read_b32 v4, v1
+        0xD8D8_0004,
+        0x0400_0001, // ds_read_b32 v4, v1 offset:4 (reads neighbor lane's dword)
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0xBF8A_0000, // s_barrier
-        0xD8D8_0000,
-        0x0500_0001, // ds_read_b32 v5, v1
+        0xD8D8_0004,
+        0x0500_0001, // ds_read_b32 v5, v1 offset:4
         0xD800_0000,
         0x0000_0001, // ds_add_u32 v1, v0
     ];
@@ -1023,8 +1023,8 @@ fn lds_accesses_guarded_by_thread_zero_in_1d_group_need_no_meeting() {
         0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
         0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
         0xBF88_0004, // s_cbranch_execz +4 (over the two ds ops)
-        0xD8D8_0000,
-        0x0400_0001, // ds_read_b32 v4, v1
+        0xD8D8_0004,
+        0x0400_0001, // ds_read_b32 v4, v1 offset:4
         0xD834_0000,
         0x0000_0401, // ds_write_b32 v1, v4
         0xBEFE_040C, // s_mov_b64 exec, s[12:13]
@@ -1032,8 +1032,8 @@ fn lds_accesses_guarded_by_thread_zero_in_1d_group_need_no_meeting() {
         0xBF8A_0000, // s_barrier
         0xD834_0000,
         0x0000_0001, // ds_write_b32 v1, v0
-        0xD8D8_0000,
-        0x0500_0001, // ds_read_b32 v5, v1
+        0xD8D8_0004,
+        0x0500_0001, // ds_read_b32 v5, v1 offset:4
     ];
     let mut native_1d = native_of(&words, true, 128);
     if let StageIo::Cs(cs) = &mut native_1d.io {
@@ -1130,5 +1130,165 @@ fn wave_local_accepts_ds_add_rtn_u32_reservation() {
     assert!(
         lower::wave_local(&bp, &bst).is_err(),
         "plain ds_write_b32 of wave total must be rejected by wave_local"
+    );
+}
+
+/// Opt W4a & W4b: in a 1-D group, LDS accesses confined to `v0 < 32` (single
+/// lower host wave) or touching strictly thread-private slices `v0 << 2`
+/// (`offset + width <= 4`) need no inter-wave meeting (`unordered`), whereas
+/// reading a neighbor lane (`offset:4`) stays strictly ordered.
+#[test]
+fn lds_disjoint_per_thread_and_single_half_slices_need_no_meeting() {
+    // 1. Thread-private slice: every lane writes and reads only its own `v0 << 2`.
+    let private_words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xD834_0000,
+        0x0000_0001, // ds_write_b32 v1, v0
+        0xD8D8_0000,
+        0x0400_0001, // ds_read_b32 v4, v1
+    ];
+    let mut native = native_of(&private_words, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let order = lower::lds_order(&p, &st, &native);
+    assert_eq!(
+        order.unordered.len(),
+        2,
+        "thread-private `v0 << 2` write+read should both be unordered"
+    );
+
+    // 2. Single lower host wave (`v0 < 32`, `v_cmp_gt_u32 vcc, 32, v0`): even
+    //    cross-lane reads (`offset:4`) stay within host wave 0 (lockstep).
+    let lo_half_words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7D88_00A0, // v_cmp_gt_u32 vcc, 32, v0 (Const(128 + 32 = 160 = 0xA0))
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz +4
+        0xD834_0000,
+        0x0000_0001, // ds_write_b32 v1, v0
+        0xD8D8_0004,
+        0x0400_0001, // ds_read_b32 v4, v1 offset:4
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    let mut lo_native = native_of(&lo_half_words, true, 128);
+    if let StageIo::Cs(cs) = &mut lo_native.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    let lp = ir::build(&lo_native.code, lo_native.wave64, lo_native.vgprs).expect("ir::build");
+    let lst = structure::structure(&lp).expect("structure");
+    let lo_order = lower::lds_order(&lp, &lst, &lo_native);
+    assert_eq!(
+        lo_order.unordered.len(),
+        2,
+        "single-half `v0 < 32` LDS piece should be unordered"
+    );
+}
+
+/// Opt W1b: `v_writelane_b32` writing a wave-uniform scalar into a constant
+/// VGPR lane followed by `v_readlane_b32` of that same SSA value and lane
+/// records a provable spill-forwarding entry, while overwriting the VGPR with
+/// a non-copy instruction clears it.
+#[test]
+fn writelane_readlane_spill_forwards_scalar_without_barrier() {
+    let words = [
+        0x7E04_0300, // v_mov_b32 v2, v0 (mixed-use VGPR so ir::build keeps v_writelane_b32)
+        0xD761_0002,
+        0x0001_0A00, // v_writelane_b32 v2, s0, 5 (src0=s0, src1=Const(128+5=0x85))
+        0xD760_0006,
+        0x0001_0B02, // v_readlane_b32 s6, v2, 5 (src0=v2=0x102, src1=0x85)
+        0x7E06_0206, // v_mov_b32 v3, s6
+        0x4A06_0702, // v_add_nc_u32 v3, v2, v3 (v2 read as a vector too, so ir::build cannot park it)
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 3 << 8 | 4, // buffer_store_dword v3, v4, s[8:11], 0 offen
+    ];
+    let native = native_of(&words, true, 64);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let all = vec![true; p.blocks.len()];
+    let spills = lower::wave_opt::compute_writelane_spills(&p, &st, &all);
+    let wl = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find(|i| i.name() == "v_writelane_b32")
+        .expect("v_writelane_b32");
+    let v2_val = wl.write(crate::ir::Reg::V(2)).expect("v2 written");
+    let s0_val = wl.read(crate::ir::Reg::S(0)).expect("s0 read");
+    assert_eq!(
+        spills.get(v2_val, 5),
+        Some(lower::wave_opt::SpillSrc::Scalar(s0_val)),
+        "v_writelane_b32 into constant lane 5 should record scalar spill"
+    );
+    assert_eq!(spills.get(v2_val, 6), None, "other lanes must not be forwarded");
+
+    // Lowering to wave32 must succeed and validate cleanly.
+    let shader = lowered_on(&native, &p, &HashSet::new(), 32).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+/// Static CFG safety gate (`wave_verify::verify_wide_safe`): accepts safe
+/// forward widening in a 64-thread group, rejects `host_wide` conflicts,
+/// rejects downgraded `s_barrier`, and enforces the multi-wave budget.
+#[test]
+fn wave_verify_accepts_safe_forward_and_rejects_unsafe_or_overbudget() {
+    let words = [
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    let native = native_of(&words, true, 64);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let branch_b = p
+        .blocks
+        .iter()
+        .position(|b| matches!(b.exit, crate::ir::Exit::Branch { .. }))
+        .expect("branch block");
+    let wide: HashSet<usize> = [branch_b].into_iter().collect();
+    let st = structure::structure_wide(&p, &wide).expect("structure_wide");
+
+    // 1. Safe forward widening in group=64 passes.
+    let stats = lower::wave_verify::verify_wide_safe(&p, &st, &wide, 64, false)
+        .expect("safe forward widening in 64-thread group should pass");
+    assert_eq!(stats.total_wide, 1);
+    assert_eq!(stats.back_edges, 0);
+
+    // 2. Mixing per-host-wave `host_wide` loop exit with barriers is rejected.
+    let mut bad_host = st.clone();
+    bad_host.host_wide.insert(branch_b);
+    assert!(
+        lower::wave_verify::verify_wide_safe(&p, &bad_host, &wide, 64, false).is_err(),
+        "non-empty host_wide must be rejected"
+    );
+
+    // 3. An `s_barrier` inside a widened branch of a multi-wave (`group > 64`)
+    //    group is downgraded to fence_only and must be rejected.
+    let bar_words = [
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0xBF8A_0000, // s_barrier (inside widened branch!)
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    let bar_native = native_of(&bar_words, true, 128);
+    let bp = ir::build(&bar_native.code, bar_native.wave64, bar_native.vgprs).expect("ir::build");
+    let b_branch = bp
+        .blocks
+        .iter()
+        .position(|b| matches!(b.exit, crate::ir::Exit::Branch { .. }))
+        .expect("branch");
+    let b_wide: HashSet<usize> = [b_branch].into_iter().collect();
+    let bst = structure::structure_wide(&bp, &b_wide).expect("structure_wide");
+    assert!(
+        lower::wave_verify::verify_wide_safe(&bp, &bst, &b_wide, 128, true).is_err(),
+        "s_barrier inside widened multi-wave branch must be rejected"
     );
 }

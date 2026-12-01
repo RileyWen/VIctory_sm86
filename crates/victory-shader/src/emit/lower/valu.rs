@@ -1041,6 +1041,35 @@ impl<'a> Lower<'a> {
                         let r = self.read_lane(a, lane);
                         return int(self, r);
                     }
+                    // Opt W1a: if every lane already holds the same value (`lane_uniform`),
+                    // no LDS exchange or barrier is needed.
+                    if let Some(&Operand::Vector { reg, .. }) = v.src.first()
+                        && let Some(vv) = inst.read(Reg::V(reg))
+                    {
+                        if self.uniform.contains(&vv) {
+                            return int(self, a);
+                        }
+                        // Opt W1b: SGPR spill written by `v_writelane_b32` into a constant lane
+                        // can forward the original wave-uniform scalar directly (0 LDS, 0 barriers).
+                        if let Some(k) = v.src.get(1).and_then(super::wave_opt::inline_lane_const)
+                            && let Some(src) = self.spills.get(vv, k)
+                        {
+                            let forwarded = match src {
+                                super::wave_opt::SpillSrc::Scalar(sv) => self.i32_of(sv)?,
+                                super::wave_opt::SpillSrc::Const(bits) => self.s.m.i32(bits),
+                            };
+                            return int(self, forwarded);
+                        }
+                    }
+                    // Opt W1c: block proven reachable only by `v0 < 32` reading constant lane < 32
+                    // stays strictly within host wave 0 (`waveReadLaneAt`, 0 LDS, 0 barriers).
+                    if let Some(k) = v.src.get(1).and_then(super::wave_opt::inline_lane_const)
+                        && k < 32
+                        && self.lane_range.forces_low_half(&self.x.st.bools, self.x.st.reach[self.cur_ir])
+                    {
+                        let r = self.read_lane(a, lane);
+                        return int(self, r);
+                    }
                     // the lane that holds it may be in the other host wave: it gives it through LDS
                     if !self.all_lanes(self.cur_ir) {
                         need(self.cur_ir);
@@ -1143,15 +1172,9 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        // (console waves meeting on their own: both in one meeting)
-                        let ((lo_has, hi_has), (lo, hi)) = if self.pairs.is_some() {
-                            let both = self.exchange_pairs(&[has, mine]);
-                            (both[0], both[1])
-                        } else {
-                            let has = self.exchange_halves(c, has)?;
-                            let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
-                        };
+                        // Opt W2: exchange `(has, mine)` in a single round (2 barriers instead of 4,
+                        // or 1 `exchange_pairs` meeting).
+                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves_pair(c, has, mine)?;
                         let c = self.cur;
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
