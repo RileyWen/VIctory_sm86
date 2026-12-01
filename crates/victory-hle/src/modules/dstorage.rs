@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -705,37 +704,50 @@ fn scheduler() -> Option<&'static Scheduler> {
         // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
         // other programs' threads.
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
-        let workers = match number("VICTORY_DSTORAGE_WORKERS") {
-            Some(n) if n > 0 => n as usize,
-            _ => {
-                let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-                default_dstorage_workers(cpus)
-            }
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let explicit_workers = number("VICTORY_DSTORAGE_WORKERS").filter(|&n| n > 0);
+        let workers = explicit_workers.map_or_else(|| default_dstorage_workers(cpus), |n| n as usize);
+        let burst = match number("VICTORY_DSTORAGE_BURST_WORKERS") {
+            Some(n) if n >= 0 => n as usize,
+            _ => default_dstorage_burst_workers(cpus, explicit_workers.is_some()),
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(move || {
-                        #[cfg(windows)]
-                        {
-                            if priority != 0 {
-                                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                                // SAFETY: this thread's own priority.
-                                unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                            }
-                            victory_gpu::isolate_background_io("dstorage");
+        let spawn_worker = |name: String, is_burst: bool| {
+            std::thread::Builder::new()
+                .name(name)
+                .spawn(move || {
+                    #[cfg(windows)]
+                    {
+                        if priority != 0 {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                         }
-                        work(scheduler, priority)
-                    })
-                    .is_ok()
-            })
+                        victory_gpu::isolate_background_io("dstorage");
+                    }
+                    work(scheduler, priority, is_burst)
+                })
+                .is_ok()
+        };
+        let started = (0..workers)
+            .filter(|i| spawn_worker(format!("dstorage {i}"), false))
             .count();
-        tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
+        let started_burst = (0..burst)
+            .filter(|i| spawn_worker(format!("dstorage burst {i}"), true))
+            .count();
+        tracing::info!(
+            workers = started,
+            burst = started_burst,
+            priority,
+            "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_BURST_WORKERS, VICTORY_DSTORAGE_PRIORITY)"
+        );
     });
     Some(scheduler)
 }
+
+/// Waiting request backlog threshold at which adaptive burst workers wake up
+/// to accelerate scene transitions and loading screens (`0%` CPU below this).
+const BURST_THRESHOLD: usize = 64;
 
 fn default_dstorage_workers(cpus: usize) -> usize {
     // On 6-core (<=12 logical CPU) systems, 3 decompression workers comfortably
@@ -745,6 +757,17 @@ fn default_dstorage_workers(cpus: usize) -> usize {
         (cpus / 4).clamp(2, 3)
     } else {
         cpus
+    }
+}
+
+fn default_dstorage_burst_workers(cpus: usize, explicit_workers: bool) -> usize {
+    // On 6-core (<=12 logical CPU) systems without an explicit worker override,
+    // keep up to 3 extra BELOW_NORMAL burst workers parked for scene-switch
+    // streaming surges (`waiting >= 64`), bringing peak concurrency to 6.
+    if explicit_workers || cpus > 12 {
+        0
+    } else {
+        (cpus / 4).clamp(1, 3)
     }
 }
 
@@ -925,10 +948,15 @@ impl Drop for MediaBoost {
     }
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, base_priority: i32) {
+/// A worker: runs the next read of the most deserving queue. Burst workers
+/// stay parked until the total waiting queue reaches [`BURST_THRESHOLD`].
+fn work(scheduler: &'static Scheduler, base_priority: i32, is_burst: bool) {
     let mut lanes = scheduler.lock();
     loop {
+        if is_burst && lanes.waiting_reads() < BURST_THRESHOLD {
+            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
         let Some(job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
@@ -957,6 +985,11 @@ fn work(scheduler: &'static Scheduler, base_priority: i32) {
 }
 
 impl Lanes {
+    /// Total queued requests across all lanes awaiting a worker.
+    fn waiting_reads(&self) -> usize {
+        self.lanes.values().map(|l| l.reads.len()).sum()
+    }
+
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
@@ -1580,22 +1613,62 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
+    // Reuse thread-local scratch buffers to eliminate per-request heap
+    // allocations/page faults for file reads and zlib->BCPack intermediates.
+    const MAX_RETAIN_BYTES: usize = 16 * 1024 * 1024;
+    thread_local! {
+        static SRC_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        static PACKED_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let finish_with = |src: &[u8]| -> Result<(), HRESULT> {
+        let res = if bc != 0 && options & ZLIB != 0 {
+            PACKED_SCRATCH.with_borrow_mut(|packed| {
+                let inter = request.intermediate_size as usize;
+                packed.resize(inter, 0);
+                let r = (|| {
+                    let n = inflate(src, packed).map_err(|hr| fail(hr, "zlib"))?;
+                    into_destination(request, size, |out| {
+                        bcpack::decode(bc, &packed[..n], out, tables.unwrap())
+                            .map(|()| out.len())
+                            .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+                    })
+                })();
+                if packed.capacity() > MAX_RETAIN_BYTES {
+                    packed.clear();
+                    packed.shrink_to_fit();
+                }
+                r
+            })
+        } else {
+            into_destination(request, size, |out| match tables {
+                Some(tables) => bcpack::decode(bc, src, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => inflate(src, out).map_err(|hr| fail(hr, "zlib")),
+            })
+        };
+        res
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    if options & MEMORY_SOURCE != 0 {
+        let src_len = request.source_size as usize;
+        // SAFETY: the title's source holds `src_len` bytes until completion.
+        let src = unsafe { std::slice::from_raw_parts(request.source.cast(), src_len) };
+        finish_with(src)?;
+    } else {
+        SRC_SCRATCH.with_borrow_mut(|buf| {
+            let src_len = request.source_size as usize;
+            buf.resize(src_len, 0);
+            let r = (|| {
+                read_into(request, buf).map_err(|hr| fail(hr, "reading the source"))?;
+                finish_with(buf)
+            })();
+            if buf.capacity() > MAX_RETAIN_BYTES {
+                buf.clear();
+                buf.shrink_to_fit();
+            }
+            r
+        })?;
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1690,20 +1763,6 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
     Tables::parse(&bytes).map_err(|e| e.to_string())
-}
-
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -2751,5 +2810,11 @@ mod tests {
         assert_eq!(default_dstorage_workers(12), 3);
         assert_eq!(default_dstorage_workers(16), 16);
         assert_eq!(default_dstorage_workers(24), 24);
+
+        assert_eq!(default_dstorage_burst_workers(6, false), 1);
+        assert_eq!(default_dstorage_burst_workers(8, false), 2);
+        assert_eq!(default_dstorage_burst_workers(12, false), 3);
+        assert_eq!(default_dstorage_burst_workers(12, true), 0);
+        assert_eq!(default_dstorage_burst_workers(16, false), 0);
     }
 }
