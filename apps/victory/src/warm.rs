@@ -65,10 +65,11 @@ fn log_active_pipeline_switches() {
         std::env::var(name).unwrap_or_else(|_| default.to_owned())
     };
     println!(
-        "pipeline switches: VICTORY_DYNAMIC_SAMPLERS={} VICTORY_EARLY_DEPTH={} VICTORY_WRITE_TAG={}",
+        "pipeline switches: VICTORY_DYNAMIC_SAMPLERS={} VICTORY_EARLY_DEPTH={} VICTORY_WRITE_TAG={} VICTORY_FAST_FLOAT={}",
         flag("VICTORY_DYNAMIC_SAMPLERS", "1"),
         flag("VICTORY_EARLY_DEPTH", "1"),
         flag("VICTORY_WRITE_TAG", "1"),
+        victory_shader::emit::fast_float(),
     );
 }
 

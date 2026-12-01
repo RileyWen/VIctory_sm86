@@ -159,6 +159,8 @@ BUILT-IN OPTIMAL PIPELINE SWITCHES (applied automatically unless overridden in e
                                Set =0 to disable early-Z optimization.
   VICTORY_WRITE_TAG=1          Enable GPU shader dirty-page write-tagging (matches play profile;
                                affects root signature & DXIL). Set =0 to disable write-tagging.
+  VICTORY_FAST_FLOAT=15        Fast float lowering bitmask (1=MAX_MIN, 2=LEGACY_MUL, 4=MED3, 8=FRACT,
+                               16=TRIG; default 15). Set =0 for strict RDNA2 edge-case emulation.
   VICTORY_LEAVE_OUT=<hashes>   Skip known-unneeded passes (default: decal defrag & heat-haze).
 
 INTERRUPT / RESUME:

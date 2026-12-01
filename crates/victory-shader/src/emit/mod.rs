@@ -365,6 +365,50 @@ pub mod rdna {
     pub const ALL: u32 = 15;
 }
 
+/// Aggressive host-independent floating-point relaxations (`VICTORY_FAST_FLOAT`):
+/// trades rarely-observable RDNA2 corner cases (`-0.0 < +0.0`, `0 * Inf/NaN = 0`,
+/// NaN-in-`med3`, `fract(-1e-8) -> 1.0`, `trig_turns` quarter-turn guards) for
+/// dramatically smaller DXIL, faster NVIDIA compilation, and lower SM86 ALU/VGPR
+/// pressure. Set `VICTORY_FAST_FLOAT=0` for strict RDNA2 bit-exactness, or
+/// `=13` to disable only `LEGACY_MUL` while keeping the rest.
+///
+/// Part of the translation fingerprint (`shader_cache::build` and
+/// [`translation_fingerprint`]).
+pub fn fast_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_FAST_FLOAT").ok();
+        parse_fast_float(value.as_deref())
+    })
+}
+
+/// The bits of [`fast_float`].
+pub mod fast_float {
+    /// `v_max_f32` / `v_min_f32`: native `FMax`/`FMin` without the 9-instruction
+    /// `-0.0 < +0.0` sign-ordering wrapper.
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32` / `v_mad_legacy_f32`: plain `fmul` without the
+    /// `0 * Inf/NaN = 0` compare+select guard (exact for all finite numbers).
+    pub const LEGACY_MUL: u32 = 2;
+    /// `v_med3_f32` / `v_med3_f16`: 4-op `FMin`/`FMax` median without the 3×
+    /// `is_nan_f32` NaN-to-min fallback (exact for all non-NaN inputs).
+    pub const MED3: u32 = 4;
+    /// `v_fract_f32` / `v_fract_f16`: native `Frc` without the `< 1.0` clamp.
+    pub const FRACT: u32 = 8;
+    /// `v_sin_f32` / `v_cos_f32`: `x * 2π -> Sin/Cos` without whole-turn range
+    /// reduction and quarter/half-turn exact-zero guards (opt-in via bit 16).
+    pub const TRIG: u32 = 16;
+    /// Default SM86 fast-float profile: `MAX_MIN | LEGACY_MUL | MED3 | FRACT`.
+    pub const DEFAULT: u32 = MAX_MIN | LEGACY_MUL | MED3 | FRACT;
+    pub const ALL: u32 = MAX_MIN | LEGACY_MUL | MED3 | FRACT | TRIG;
+}
+
+/// `VICTORY_FAST_FLOAT`'s value; [`fast_float::DEFAULT`] when unset or
+/// unreadable. Pure, for testing.
+fn parse_fast_float(value: Option<&str>) -> u32 {
+    parse_set(value, fast_float::DEFAULT, fast_float::ALL)
+}
+
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
@@ -403,6 +447,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.extend_from_slice(&fast_float().to_le_bytes());
     out
 }
 
@@ -1418,6 +1463,19 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("8191")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+    }
+
+    #[test]
+    fn the_fast_float_switch_parses_or_uses_default() {
+        let (all, def) = (super::fast_float::ALL, super::fast_float::DEFAULT);
+        assert_eq!(def, 15);
+        assert_eq!(all, 31);
+        assert_eq!(super::parse_fast_float(None), def);
+        assert_eq!(super::parse_fast_float(Some("0")), 0);
+        assert_eq!(super::parse_fast_float(Some("13")), 13);
+        assert_eq!(super::parse_fast_float(Some("0x1f")), all);
+        assert_eq!(super::parse_fast_float(Some("0xffffffff")), all);
+        assert_eq!(super::parse_fast_float(Some("bad")), def);
     }
 
     #[test]

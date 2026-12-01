@@ -663,4 +663,65 @@ mod tests {
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
     }
+
+    #[test]
+    fn fast_float_shrinks_emulated_float_ops() {
+        use super::{TEST_FAST_FLOAT, TEST_RDNA};
+        use crate::emit::fast_float;
+        // Synthetic compute shader exercising v_mul_legacy_f32, v_max_f32,
+        // v_fract_f32, and v_sin_f32 on dynamic thread-ID-derived floats
+        // written to LDS so none are eliminated by DCE.
+        let words = [
+            (0x07 << 25) | (2 << 17) | (1 << 9) | (256 + 0), // v_mul_legacy_f32 v2, v0, v1
+            (0x10 << 25) | (3 << 17) | (1 << 9) | (256 + 2), // v_max_f32 v3, v2, v1
+            0x7E08_4103u32,                                   // v_fract_f32 v4, v3
+            0x7E0A_6F04,                                      // v_sin_f32 v5, v4
+            0xD834_0000,
+            0x0000_0500, // ds_write_b32 v0, v5
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let compile_size = |ff_bits: u32| -> usize {
+            TEST_RDNA.set(Some(0));
+            TEST_FAST_FLOAT.set(Some(ff_bits));
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 16,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    // Allocate 1 LDS block (bits 23:15) and enable thread ID X/Y (bits 12:11).
+                    rsrc2: (1 << 15) | (1 << 11),
+                    threads: [1, 1, 1],
+                }),
+                code: code.clone(),
+            };
+            let p = ir::build(&native.code, false, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let out = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+            .unwrap();
+            TEST_FAST_FLOAT.set(None);
+            TEST_RDNA.set(None);
+            out.dxil.len()
+        };
+        let strict = compile_size(0);
+        let fast = compile_size(fast_float::ALL);
+        assert!(
+            fast < strict,
+            "fast_float::ALL ({fast} B) must shrink DXIL vs strict ({strict} B)"
+        );
+    }
 }

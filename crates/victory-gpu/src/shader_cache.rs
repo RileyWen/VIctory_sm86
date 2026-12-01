@@ -111,8 +111,17 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_WRITE_TAG=1");
             bytes.push(0);
         }
-        // And which clean-up passes ran over the translated code.
+        // And which clean-up passes and fast-float relaxations ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        let ff = victory_shader::emit::fast_float();
+        if ff != 0 {
+            tracing::info!(
+                bits = ff,
+                "VICTORY_FAST_FLOAT={ff}: fast float lowering active (1=MAX_MIN, 2=LEGACY_MUL, 4=MED3, 8=FRACT, 16=TRIG; set =0 for strict RDNA2)"
+            );
+            bytes.extend_from_slice(b"VICTORY_FAST_FLOAT=");
+            bytes.extend_from_slice(&ff.to_le_bytes());
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

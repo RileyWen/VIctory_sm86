@@ -1469,6 +1469,9 @@ pub fn set_host_rdna(on: bool) {
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`host_fast_float`], for its thread only.
+    /// Defaults to `0` (strict RDNA2 semantics) in unit tests unless set.
+    pub(super) static TEST_FAST_FLOAT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// The bits of [`super::rdna`] that count on this host.
@@ -1478,6 +1481,22 @@ pub(super) fn host_rdna() -> u32 {
         return bits;
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+}
+
+/// The bits of [`super::fast_float`] active for lowering.
+///
+/// Under `#[cfg(test)]`, defaults to `0` so strict RDNA2 compliance tests
+/// (`diff_tests`, `valu_tests`) keep exercising exact hardware semantics unless
+/// a test explicitly sets [`TEST_FAST_FLOAT`].
+pub(super) fn host_fast_float() -> u32 {
+    #[cfg(test)]
+    {
+        TEST_FAST_FLOAT.get().unwrap_or(0)
+    }
+    #[cfg(not(test))]
+    {
+        super::fast_float()
+    }
 }
 
 /// Whether hardware-independent float lowering simplifications (Phase K5:
@@ -3650,6 +3669,7 @@ impl<'a> Lower<'a> {
                 .is_some_and(|k| (k.to_bits() & 0x7FFF_FFFF) != 0)
         };
         if host_rdna() & super::rdna::MAX_MIN != 0
+            || host_fast_float() & super::fast_float::MAX_MIN != 0
             || (float_simplify() && (non_zero_const(a) || non_zero_const(b)))
         {
             return r;
@@ -3810,6 +3830,9 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        if host_fast_float() & super::fast_float::MED3 != 0 {
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -3828,7 +3851,9 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
-        if host_rdna() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
+        if (host_rdna() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF))
+            || host_fast_float() & super::fast_float::FRACT != 0
+        {
             return r;
         }
         let limit = self.s.m.f32(threshold.to_bits());
@@ -3848,6 +3873,11 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        if host_fast_float() & super::fast_float::TRIG != 0 {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, x, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -3880,6 +3910,9 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if host_fast_float() & super::fast_float::LEGACY_MUL != 0 {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         let rdna_legacy = host_rdna() & super::rdna::LEGACY != 0;
         if rdna_legacy || float_simplify() {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
