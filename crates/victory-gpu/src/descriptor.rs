@@ -976,25 +976,28 @@ pub(crate) fn constant_slots_batch(
             resolved.iter().find(|&&(h, _)| h == heap).map(|&(_, host)| host)
         }
     };
-    if slots.len() < 256 {
+    // SAFETY: a live buffer covering every slot range in this batch.
+    let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if slots.len() < 64 {
         let mut retired = Vec::new();
         for &(heap, index, gpu, size) in slots {
             if let Some(host) = lookup(heap) {
-                host.constant_at_retiring(index, buffer, gpu, size, &mut retired);
+                host.constant_at_retiring_with_base(index, buffer, buffer_gpu, gpu, size, &mut retired);
             }
         }
         crate::host::retire_resources_from(&mut retired);
         return;
     }
-    let mut buckets: [Vec<(usize, u32, u64, u32)>; 8] = std::array::from_fn(|_| Vec::new());
+    let workers = (slots.len() / 32).clamp(2, 8);
+    let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> = (0..workers).map(|_| Vec::new()).collect();
     for &item in slots {
-        buckets[item.1 as usize / 4 % 8].push(item);
+        buckets[item.1 as usize / 4 % workers].push(item);
     }
-    crate::land::each_under(8, &|part| {
+    crate::land::each_under(workers, &|part| {
         let mut retired = Vec::new();
         for &(heap, index, gpu, size) in &buckets[part] {
             if let Some(host) = lookup(heap) {
-                host.constant_at_retiring(index, buffer, gpu, size, &mut retired);
+                host.constant_at_retiring_with_base(index, buffer, buffer_gpu, gpu, size, &mut retired);
             }
         }
         crate::host::retire_resources_from(&mut retired);

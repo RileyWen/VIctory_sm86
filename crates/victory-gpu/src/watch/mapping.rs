@@ -26,7 +26,18 @@ impl Drop for Remapping {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        MAPPING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Monotonic generation bumped on every title-memory remap, unmap, or free
+/// so per-submission page-readability caches (`card_steps::mapped`) stay
+/// 100% sound without probing unchanged pages on every submission.
+pub(super) static MAPPING_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn mapping_gen() -> u64 {
+    MAPPING_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// How often the runtime began or ended a change of what title memory
@@ -213,6 +224,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    MAPPING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -223,6 +235,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    MAPPING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -247,6 +260,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    MAPPING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;

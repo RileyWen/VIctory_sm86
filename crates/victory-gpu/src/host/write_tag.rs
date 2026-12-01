@@ -61,8 +61,9 @@ pub(crate) fn next_stamp() -> u32 {
     }
 }
 
-/// `[tagged_pieces_checked, tagged_pieces_dirty, check_mismatches, compare_passes_saved]`
-pub(crate) static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `[tagged_pieces_checked, tagged_pieces_dirty, check_mismatches, compare_passes_saved,
+///   fallback_untagged_list, fallback_no_tag_base, fallback_other]`
+pub(crate) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Contiguous piece-index range allocator over `1 .. DIRTY_TAGS_COUNT`
 /// (index 0 is the unused sink).
@@ -233,9 +234,9 @@ pub(crate) fn log_stats(frames: f64) {
     if !active() {
         return;
     }
-    let [checked, dirty, mismatches, saved] =
-        [0, 1, 2, 3].map(|i| STATS[i].swap(0, Ordering::Relaxed));
-    if checked == 0 && saved == 0 && mismatches == 0 {
+    let [checked, dirty, mismatches, saved, fb_untagged, fb_no_base, fb_other] =
+        [0, 1, 2, 3, 4, 5, 6].map(|i| STATS[i].swap(0, Ordering::Relaxed));
+    if checked == 0 && saved == 0 && mismatches == 0 && fb_untagged + fb_no_base + fb_other == 0 {
         return;
     }
     let label = match mode() {
@@ -244,10 +245,13 @@ pub(crate) fn log_stats(frames: f64) {
         Mode::Off => "0",
     };
     tracing::info!(
-        "shader write-tags per frame (VICTORY_WRITE_TAG={label}): {:.0} pieces checked, {:.0} tagged dirty, {:.0} compare passes skipped, {} check mismatches",
+        "shader write-tags per frame (VICTORY_WRITE_TAG={label}): {:.0} pieces checked, {:.0} tagged dirty, {:.0} compare passes skipped (fallbacks: {:.0} untagged_list, {:.0} no_tag_base, {:.0} other), {} check mismatches",
         checked as f64 / frames,
         dirty as f64 / frames,
         saved as f64 / frames,
+        fb_untagged as f64 / frames,
+        fb_no_base as f64 / frames,
+        fb_other as f64 / frames,
         mismatches,
     );
 }

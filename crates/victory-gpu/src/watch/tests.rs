@@ -10,6 +10,7 @@ mod flat_written_tests {
             written: BTreeMap::new(),
             written_flat: Vec::new(),
             written_flat_valid: true,
+            bucket_max: [0; Journal::BUCKETS],
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,
@@ -22,9 +23,12 @@ mod flat_written_tests {
         j.rebuild_flat();
         assert!(j.written_flat_valid);
 
-        // Existing-page update keeps flat mirror valid in place.
+        // Existing-page update keeps flat mirror valid in place and updates bucket watermark.
         j.note(15, WHOLE, 999);
         assert!(j.written_flat_valid);
+        assert_eq!(j.bucket_max[(15 >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1)], 999);
+        assert_eq!(j.bucket_max[(100 >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1)], 202);
+        assert_eq!(j.bucket_max[(500 >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1)], 0);
 
         for (a, b) in [(0, 5), (0, 10), (10, 11), (10, 21), (12, 100), (15, 16), (99, 200), (200, 300)] {
             let expected: Vec<(usize, u64)> = j.written.range(a..b).map(|(&p, &w)| (p, w)).collect();
@@ -114,6 +118,7 @@ mod parts_tests {
             written: BTreeMap::new(),
             written_flat: Vec::new(),
             written_flat_valid: true,
+            bucket_max: [0; Journal::BUCKETS],
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,

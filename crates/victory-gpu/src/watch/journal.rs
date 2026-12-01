@@ -16,6 +16,10 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     pub(super) fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        let bucket = (page >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1);
+        if now > self.bucket_max[bucket] {
+            self.bucket_max[bucket] = now;
+        }
         let before = self.written.insert(page, now).unwrap_or(0);
         if self.written_flat_valid {
             if before != 0
@@ -136,6 +140,12 @@ pub(super) struct Journal {
     /// pointer-chasing through `BTreeMap`.
     pub(super) written_flat: Vec<(usize, u64)>,
     pub(super) written_flat_valid: bool,
+    /// L1d-resident coarse watermark per 1 MiB address bucket (16 × 64 KiB
+    /// pages): `bucket_max[(page >> 4) & 1023]` holds an upper bound on the
+    /// latest write asking of any page in that bucket. Lets static/cold copies
+    /// prove `nothing_new` in O(1) without locking `Shadow::copied` or
+    /// binary-searching `written_flat`.
+    pub(super) bucket_max: [u64; Self::BUCKETS],
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -151,6 +161,11 @@ pub(super) struct Journal {
     pub(super) kept: bool,
 }
 
+impl Journal {
+    pub(super) const BUCKET_SHIFT: usize = 4; // 16 * 64 KiB = 1 MiB per bucket
+    pub(super) const BUCKETS: usize = 1024;
+}
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -161,6 +176,7 @@ pub(super) static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
     written_flat: Vec::new(),
     written_flat_valid: true,
+    bucket_max: [0; Journal::BUCKETS],
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -919,6 +935,29 @@ impl JournalView {
     pub(crate) fn covers(&self, start: usize, end: usize) -> bool {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         published(start, end) || ahead_holds(&self.0.ahead, first, last)
+    }
+
+    /// Conservative O(1) bucket watermark check: returns `true` only when every
+    /// 1 MiB bucket touched by `[start, end)` has `bucket_max <= since` (i.e.
+    /// no page in `[start, end)` was written after asking `since`).
+    /// Returns `false` conservatively on bucket collision or huge spans (> 64 MiB).
+    #[inline]
+    pub(crate) fn bucket_clean_since(&self, start: usize, end: usize, since: u64) -> bool {
+        if start >= end || since == 0 {
+            return start >= end;
+        }
+        let first_b = (start / PAGE) >> Journal::BUCKET_SHIFT;
+        let last_b = ((end - 1) / PAGE) >> Journal::BUCKET_SHIFT;
+        if last_b - first_b >= 64 {
+            return false;
+        }
+        let maxes = &self.0.bucket_max;
+        for b in first_b..=last_b {
+            if maxes[b & (Journal::BUCKETS - 1)] > since {
+                return false;
+            }
+        }
+        true
     }
 
     /// As [`nothing_new`], reusing this already-held `JOURNAL` read lock.

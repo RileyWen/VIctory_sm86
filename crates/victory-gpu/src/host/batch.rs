@@ -61,6 +61,10 @@ pub(super) static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync
 /// those known to copy nothing, and those done on several threads.
 pub(super) static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Sub-breakdown of `lists' steps` outside refreshes & copies/fills (nanoseconds):
+/// `[textures_refresh, prelude_uploads_and_record]`.
+pub(super) static STEPS_SPLIT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -119,6 +123,7 @@ impl Split {
 pub(super) fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let ss: [f64; 2] = std::array::from_fn(|i| STEPS_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
@@ -128,7 +133,7 @@ pub(super) fn submit_split_line(frames: f64) {
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
          in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads, {:.1} one at a time in {:.0} \
-         before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
+         before shader writes; copies and fills {:.1}, the refreshes before copies among them; textures {:.1}, preludes {:.1}), {:.1} snapshots, {:.1} for copies \
          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
          swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} (the flight noted, landed lists \
@@ -145,6 +150,8 @@ pub(super) fn submit_split_line(frames: f64) {
         ms[9],
         ms[10] * 1e6,
         ms[7],
+        ss[0],
+        ss[1],
         ms[3],
         ms[4],
         ms[5],
@@ -611,7 +618,8 @@ impl Batch {
             if parts.contains(&n) {
                 self.touches.push(Touch::Part);
             }
-            for step in &list.deferred().copies {
+            let d = list.deferred();
+            for step in &d.copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
@@ -623,6 +631,17 @@ impl Batch {
                         }
                     }
                     _ => {}
+                }
+            }
+            // Overlap `prelude_uploads` staging texture refreshes into this same
+            // parallel wave alongside buffer refreshes instead of stalling inside
+            // the per-list `prelude_uploads` loop.
+            if wide_textures() {
+                for upload in &d.prelude_uploads {
+                    let staging = upload.staging();
+                    if self.texture_due(&staging) {
+                        due.push(staging);
+                    }
                 }
             }
         }
@@ -821,19 +840,25 @@ impl Batch {
 
     /// The textures due are brought up to date.
     pub(super) fn refresh_textures(&mut self) {
+        if self.due.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
+            STEPS_SPLIT[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
         }
         let _textures = crate::timeline::span("textures brought up to date");
         // The time counted is the time it took, not the threads' sum.
-        let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
         let mut due = std::mem::take(&mut self.due);
         due.sort_unstable_by(|a, b| b.read_bytes().cmp(&a.read_bytes()));
         crate::shadow::wide_each_one(due.len(), move |i| due[i].refresh());
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
-        PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+        let elapsed = started.elapsed();
+        PREPARING[2].fetch_sub(summed.saturating_sub(elapsed.as_micros() as u64), Ordering::Relaxed);
+        STEPS_SPLIT[0].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     }
 
     pub(super) fn flush(&mut self) {

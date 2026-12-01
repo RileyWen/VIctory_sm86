@@ -30,6 +30,41 @@ pub(super) fn own() -> bool {
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
+/// Max byte gap to coalesce between consecutive dirty runs of a CPU-only
+/// (never shader-written) buffer copy (`VICTORY_SEND_MERGE_GAP`, default `32`;
+/// `0` disables coalescing). Collapses fragmented 4–16B scatter writes into
+/// denser runs/copies without touching any buffer that shaders may write.
+fn merge_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_SEND_MERGE_GAP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(32)
+    })
+}
+
+/// Coalesces consecutive sorted dirty ranges `(a, b)` separated by at most
+/// `gap` bytes into `out`. Only safe on copies where `!shadow.ever_written()`.
+pub(super) fn coalesce_dirty_runs(
+    ranges: &[(usize, usize)],
+    gap: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    for &(a, b) in ranges {
+        if a >= b {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if a >= last.0 && a <= last.1.saturating_add(gap) => {
+                last.1 = last.1.max(b);
+            }
+            _ => out.push((a, b)),
+        }
+    }
+}
+
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
     len <= SHORT && at % 4 == 0 && len % 4 == 0
@@ -238,16 +273,20 @@ unsafe fn pack_pairs_wc(from: usize, short_runs: &[(usize, usize)], mut dst: *mu
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     thread_local! {
-        static SCRATCH: std::cell::Cell<(Vec<(usize, usize)>, Vec<(usize, usize, usize, u64)>)> =
-            const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+        static SCRATCH: std::cell::Cell<(
+            Vec<(usize, usize)>,
+            Vec<(usize, usize, usize, u64)>,
+            Vec<(usize, usize)>,
+        )> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
     }
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let (mut short_runs_pool, mut pending_work) = SCRATCH.take();
+    let (mut short_runs_pool, mut pending_work, mut merged_ranges) = SCRATCH.take();
     short_runs_pool.clear();
     pending_work.clear();
+    let gap = merge_gap();
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     let mut total_move_bytes = 0u64;
@@ -257,7 +296,13 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         let mut runs = Vec::new();
         let short_start = short_runs_pool.len();
         let mut words = 0usize;
-        for &(a, b) in ranges {
+        let effective: &[(usize, usize)] = if gap > 0 && ranges.len() > 1 && !shadow.ever_written() {
+            coalesce_dirty_runs(ranges, gap, &mut merged_ranges);
+            &merged_ranges
+        } else {
+            ranges
+        };
+        for &(a, b) in effective {
             let len = b - a;
             if short(a, len) {
                 short_runs_pool.push((a, b));
@@ -290,11 +335,11 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     }
     if at == 0 {
-        SCRATCH.set((short_runs_pool, pending_work));
+        SCRATCH.set((short_runs_pool, pending_work, merged_ranges));
         return None;
     }
     let Some(memory) = memory(host, at) else {
-        SCRATCH.set((short_runs_pool, pending_work));
+        SCRATCH.set((short_runs_pool, pending_work, merged_ranges));
         return None;
     };
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_move_runs as usize);
@@ -315,7 +360,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             let to = (base_dst + off as usize) as *mut [u32; 2];
             // SAFETY: inside the copy's mapping and `memory.data` (disjoint).
             unsafe { pack_pairs_wc(from, &short_runs_pool[pos..end], to) };
-            SCRATCH.set((short_runs_pool, pending_work));
+            SCRATCH.set((short_runs_pool, pending_work, merged_ranges));
         } else {
             let shared_runs = std::sync::Arc::new(short_runs_pool);
             for &(from, pos, end, off) in &pending_work {
@@ -329,10 +374,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                     unsafe { pack_pairs_wc(from, &runs[pos..end], to) };
                 }));
             }
-            SCRATCH.set((Vec::new(), pending_work));
+            SCRATCH.set((Vec::new(), pending_work, merged_ranges));
         }
     } else {
-        SCRATCH.set((short_runs_pool, pending_work));
+        SCRATCH.set((short_runs_pool, pending_work, merged_ranges));
     }
     STATS[0].fetch_add(total_move_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(total_move_runs, Ordering::Relaxed);
@@ -357,6 +402,7 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
+        skip_hash: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -374,7 +420,7 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_before_gpu().is_some();
+            let hashed = shadow.card_before_gpu().is_some() && !skip_hash(shadow);
             if let Some(was) = state
                 && hashed
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
@@ -452,5 +498,18 @@ mod wc_stage_tests {
             unsafe { pack_pairs_wc(from, &runs, out.as_mut_ptr()) };
             assert_eq!(out, expected, "mismatch for total_words={total_words}");
         }
+    }
+
+    #[test]
+    fn coalesce_dirty_runs_merges_small_gaps_only() {
+        let mut out = Vec::new();
+        let input = [(0, 4), (8, 12), (44, 48), (120, 136), (140, 144)];
+        super::coalesce_dirty_runs(&input, 32, &mut out);
+        // 0..4 + 8..12 (gap 4 <= 32) + 44..48 (gap 32 <= 32) -> 0..48;
+        // 120..136 + 140..144 (gap 4 <= 32) -> 120..144.
+        assert_eq!(out, vec![(0, 48), (120, 144)]);
+
+        super::coalesce_dirty_runs(&input, 0, &mut out);
+        assert_eq!(out, input);
     }
 }

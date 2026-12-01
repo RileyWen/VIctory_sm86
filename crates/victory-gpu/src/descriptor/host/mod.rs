@@ -2408,7 +2408,7 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
-        if let Some(old) = self.constant_at_inner(index, buffer, gpu, size) {
+        if let Some(old) = self.constant_at_inner(index, buffer, None, gpu, size) {
             crate::host::retire_resource(old);
         }
     }
@@ -2416,26 +2416,35 @@ impl HostHeap {
     /// As [`HostHeap::constant_at`], deferring replaced COM resource retirement
     /// into `batch` (or `retired` vec).
     pub(crate) fn constant_at_into(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, batch: &mut TableBatch) {
-        if let Some(old) = self.constant_at_inner(index, buffer, gpu, size) {
+        if let Some(old) = self.constant_at_inner(index, buffer, None, gpu, size) {
             batch.retired.push(old);
         }
     }
 
-    /// As [`HostHeap::constant_at`], pushing any replaced resource into `retired`.
-    pub(crate) fn constant_at_retiring(
+    /// As [`HostHeap::constant_at`], pushing any replaced resource into `retired`,
+    /// reusing a caller-hoisted `buffer_gpu = buffer.GetGPUVirtualAddress()`.
+    pub(crate) fn constant_at_retiring_with_base(
         &self,
         index: u32,
         buffer: &ID3D12Resource,
+        buffer_gpu: u64,
         gpu: u64,
         size: u32,
         retired: &mut Vec<ID3D12Resource>,
     ) {
-        if let Some(old) = self.constant_at_inner(index, buffer, gpu, size) {
+        if let Some(old) = self.constant_at_inner(index, buffer, Some(buffer_gpu), gpu, size) {
             retired.push(old);
         }
     }
 
-    fn constant_at_inner(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> Option<ID3D12Resource> {
+    fn constant_at_inner(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: Option<u64>,
+        gpu: u64,
+        size: u32,
+    ) -> Option<ID3D12Resource> {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let host = host()?;
@@ -2453,7 +2462,8 @@ impl HostHeap {
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
             // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let base = buffer_gpu.unwrap_or_else(|| unsafe { buffer.GetGPUVirtualAddress() });
+            let first = (gpu - base) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,

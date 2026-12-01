@@ -362,10 +362,11 @@ impl Host {
         if !crate::shadow::cards() {
             return None;
         }
+        let has_untagged = runs.iter().any(|l| l.has_untagged_write());
         let can_tag = write_tag::active()
             && !upcheck::on()
             && !torn::on()
-            && !runs.iter().any(|l| l.has_untagged_write());
+            && !has_untagged;
         let tag_min_stamp = if can_tag {
             runs.iter().map(|l| l.write_tag_stamp()).filter(|&s| s != 0).min().unwrap_or(0)
         } else {
@@ -448,7 +449,13 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
                     if let Some(own) = &own {
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
+                        own.record(
+                            self,
+                            list,
+                            &dirty,
+                            |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
+                            |shadow| skip_compare && shadow.tag_base() != 0,
+                        );
                     }
                     for (shadow, ranges) in &dirty {
                         if own.is_none() {
@@ -584,6 +591,15 @@ impl Host {
                 let use_tag_only = skip_compare && tag_base != 0;
                 if use_tag_only {
                     write_tag::STATS[3].fetch_add(1, Ordering::Relaxed);
+                } else if write_tag::replaces_compare() && twin {
+                    let bucket = if has_untagged {
+                        4
+                    } else if shadow.tag_base() == 0 {
+                        5
+                    } else {
+                        6
+                    };
+                    write_tag::STATS[bucket].fetch_add(1, Ordering::Relaxed);
                 }
                 let compared = !use_tag_only && twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
                 plan.ranges.push(CardRange {
@@ -617,6 +633,16 @@ impl Host {
                         picked: true,
                     });
                 } else if twin && u64::from(at + span.pieces) * 4 <= work.differs.2 {
+                    if write_tag::replaces_compare() {
+                        let bucket = if has_untagged {
+                            4
+                        } else if shadow.tag_base() == 0 {
+                            5
+                        } else {
+                            6
+                        };
+                        write_tag::STATS[bucket].fetch_add(1, Ordering::Relaxed);
+                    }
                     plan.ranges.push(CardRange {
                         shadow: shadow.clone(),
                         declared: (*from, from + len),

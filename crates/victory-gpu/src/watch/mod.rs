@@ -75,7 +75,8 @@ pub use mapping::{
     title_memory_unmapping, use_lazy_views, use_soft_views,
 };
 pub(crate) use mapping::{
-    again_after_change, change_over, changes, install, lost, materialize, soft, soft_runs,
+    again_after_change, change_over, changes, install, lost, mapping_gen, materialize, soft,
+    soft_runs,
 };
 use mapping::*;
 

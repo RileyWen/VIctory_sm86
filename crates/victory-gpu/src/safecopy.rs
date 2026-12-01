@@ -171,6 +171,45 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_diff_copy",
+    ".globl victory_safe_diff_copy_at",
+    ".globl victory_safe_diff_copy_after",
+    ".globl victory_safe_diff_copy_failed",
+    // rcx title memory, rdx held copy, r8 blocks of 32 bytes (8 dwords each),
+    // r9 output byte per block (bit k set iff dword k differed): reads each
+    // 32-byte block of title memory once, compares against held, copies only
+    // differing blocks straight into held, and records the 8-bit dword mask.
+    // rax: number of 32-byte blocks completed before returning (equals r8 on
+    // full success; < r8 if title memory faulted).
+    "victory_safe_diff_copy:",
+    "xor r10d, r10d",
+    "test r8, r8",
+    "jz 3f",
+    "2:",
+    "victory_safe_diff_copy_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_safe_diff_copy_after:",
+    "vpcmpeqd ymm1, ymm0, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm1",
+    "xor eax, 255",
+    "mov byte ptr [r9 + r10], al",
+    "test eax, eax",
+    "jz 4f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "4:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "cmp r10, r8",
+    "jb 2b",
+    "3:",
+    "vzeroupper",
+    "mov rax, r10",
+    "ret",
+    "victory_safe_diff_copy_failed:",
+    "vzeroupper",
+    "mov rax, r10",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -190,6 +229,33 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_diff_copy(title: *const u8, held: *mut u8, blocks: usize, masks: *mut u8) -> usize;
+    fn victory_safe_diff_copy_at();
+    fn victory_safe_diff_copy_after();
+    fn victory_safe_diff_copy_failed();
+}
+
+/// Single-pass SEH-guarded AVX2 compare-and-copy of `blocks` 32-byte blocks
+/// (8 dwords each) from `title` directly into `held`, writing an 8-bit differing
+/// dword mask per block into `masks[..blocks]`.
+///
+/// Returns the number of 32-byte blocks completed (`blocks` on full success;
+/// `< blocks` if a page of `title` could not be read, leaving earlier blocks
+/// updated in `held` with accurate masks in `masks[..done]`).
+///
+/// # Safety
+/// `held` holds `blocks * 32` writable bytes owned exclusively by the caller,
+/// `masks.len() >= blocks`, and [`on`] must have been asked.
+pub(crate) unsafe fn diff_copy_dwords(
+    title: *const u8,
+    held: *mut u8,
+    blocks: usize,
+    masks: &mut [u8],
+) -> usize {
+    assert!(masks.len() >= blocks);
+    // SAFETY: a fault reading `title` exits cleanly via `victory_safe_diff_copy_failed`
+    // returning the count of blocks already completed in `r10`.
+    unsafe { victory_safe_diff_copy(title, held, blocks, masks.as_mut_ptr()) }
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -415,6 +481,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_diff_copy_at as *const () as usize, victory_safe_diff_copy_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_diff_copy_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -820,5 +890,55 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn diff_copy_dwords_copies_only_changes_and_handles_mid_fault() {
+        assert!(on());
+        let src = Pages::new(2 << 12); // 8 KiB = 256 blocks of 32 bytes
+        src.fill();
+        let mut held = vec![0u8; src.1];
+        // SAFETY: both buffers are 8 KiB readable/writable.
+        unsafe { std::ptr::copy_nonoverlapping(src.0, held.as_mut_ptr(), src.1) };
+
+        // Mutate specific dwords across both pages.
+        let mutated_dwords = [0usize, 3, 7, 8, 9, 127, 128, 255, 1024, 2047];
+        for &dw in &mutated_dwords {
+            // SAFETY: inside `src` (2048 dwords).
+            unsafe {
+                let p = src.0.add(dw * 4).cast::<u32>();
+                p.write(p.read() ^ 0x5A5A_A5A5);
+            }
+        }
+        let blocks = src.1 / 32;
+        let mut masks = vec![0u8; blocks];
+        let done = unsafe { diff_copy_dwords(src.0, held.as_mut_ptr(), blocks, &mut masks) };
+        assert_eq!(done, blocks);
+        let src_slice = unsafe { std::slice::from_raw_parts(src.0, src.1) };
+        assert_eq!(held.as_slice(), src_slice);
+        for dw in 0..(src.1 / 4) {
+            let expected = mutated_dwords.contains(&dw);
+            let got = (masks[dw / 8] >> (dw % 8)) & 1 != 0;
+            assert_eq!(got, expected, "dword {dw} mask mismatch");
+        }
+
+        // Now mark page 1 (4096..8192) inaccessible and mutate dword 10 in page 0.
+        let mut old = 0;
+        unsafe {
+            let p = src.0.add(10 * 4).cast::<u32>();
+            p.write(p.read() ^ 0xFFFF_0000);
+            VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+        }
+        masks.fill(0xFF);
+        let done = unsafe { diff_copy_dwords(src.0, held.as_mut_ptr(), blocks, &mut masks) };
+        assert_eq!(done, 4096 / 32, "must stop cleanly at page 1 boundary");
+        assert_eq!(masks[1], 1 << 2, "dword 10 (block 1 bit 2) must be recorded before fault");
+        unsafe {
+            assert_eq!(
+                (held.as_ptr().add(10 * 4) as *const u32).read(),
+                (src.0.add(10 * 4) as *const u32).read()
+            );
+            VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+        }
     }
 }

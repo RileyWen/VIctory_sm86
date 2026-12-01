@@ -737,10 +737,39 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     (steps[reader].0 >= cut).then_some(cut)
 }
 
+/// Reusable thread-local cache of verified readable 4 KiB pages keyed by
+/// `crate::watch::mapping_gen()`, cleared automatically whenever title memory
+/// is remapped, unmapped, or freed. Avoids probing the same constant-ring
+/// pages thousands of times per frame across submissions.
+struct MappedCache {
+    generation: u64,
+    pages: HashMap<usize, ()>,
+}
+
+impl MappedCache {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            pages: HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        }
+    }
+
+    fn sync(&mut self) {
+        let cur = crate::watch::mapping_gen();
+        if self.generation != cur || self.pages.len() > 16384 {
+            self.pages.clear();
+            self.generation = cur;
+        }
+    }
+}
+
+thread_local! {
+    static MAPPED_CACHE: std::cell::Cell<MappedCache> = const { std::cell::Cell::new(MappedCache::new()) };
+}
+
 /// Whether every page of `[from, to)` can be read (through the kernel:
 /// asking Windows walks the page tables, milliseconds in the title's heap).
-/// `known`: pages that could be, of the same submission: its fills' places
-/// lie eight to a page, and each was read whole to find out.
+/// `known`: pages verified readable at the current `watch::mapping_gen()`.
 fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
     const PAGE: usize = 4096;
     (from / PAGE..to.div_ceil(PAGE)).all(|page| {
@@ -970,7 +999,10 @@ impl Host {
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
-        let mut room = HashMap::default();
+        let mut mapped_cache = MAPPED_CACHE.replace(MappedCache::new());
+        mapped_cache.sync();
+        let result = (|| -> Result<Option<Taken>, &'static str> {
+        let room = &mut mapped_cache.pages;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -993,7 +1025,7 @@ impl Host {
             let number = match places.get(&place) {
                 Some(&number) => number,
                 None => {
-                    if !mapped(src, src + len, &mut room) {
+                    if !mapped(src, src + len, room) {
                         return Err("not all of what it reads is mapped");
                     }
                     read_at.push(Place { from: place.0, src, len, level, slot: false, at: 0 });
@@ -1009,7 +1041,7 @@ impl Host {
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
-                    if !mapped(dst, dst + len, &mut room) {
+                    if !mapped(dst, dst + len, room) {
                         return Err("not all of what it writes is mapped");
                     }
                     // What the steps behind it read of it is in that host
@@ -1133,6 +1165,9 @@ impl Host {
             steps: chosen.iter().map(|&(i, _)| (steps[i].1, steps[i].2)).collect(),
             copied,
         }))
+        })();
+        MAPPED_CACHE.set(mapped_cache);
+        result
     }
 
     /// A list of ours open for recording, and its buffer.
