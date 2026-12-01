@@ -104,6 +104,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        if victory_shader::emit::write_tag_emit() {
+            tracing::info!(
+                "VICTORY_WRITE_TAG: shaders instrument buffer UAV stores with GPU dirty-page write-tags"
+            );
+            bytes.extend_from_slice(b"VICTORY_WRITE_TAG=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

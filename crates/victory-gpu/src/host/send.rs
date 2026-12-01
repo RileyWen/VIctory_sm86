@@ -191,7 +191,7 @@ pub(super) struct Own {
 }
 
 /// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 1024;
+const RUNS_AT_A_TIME: usize = 4096;
 
 /// Number of `[offset, word]` pairs staged in L1 cache before flushing to
 /// Write-Combined upload memory (`256 * 8 = 2 KiB`, 32 cache lines).

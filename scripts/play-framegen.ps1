@@ -124,6 +124,7 @@ elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_T
 if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
 if ($env:TITLE_NO_TUNE -eq '1') { $more = @{}; Write-Host 'TITLE_NO_TUNE=1: VIctory_sm86 defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
+if ($env:VICTORY_WRITE_TAG) { $more.VICTORY_WRITE_TAG = $env:VICTORY_WRITE_TAG; Write-Host "VICTORY_WRITE_TAG=$($env:VICTORY_WRITE_TAG)" }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
 # TITLE_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x.

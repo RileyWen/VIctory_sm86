@@ -1078,6 +1078,7 @@ impl Host {
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
                 to.gpu_writes(&own.list, *dst as u64, op.len as u64);
+                own.list.mark_card_copy_dirty(to, *dst, *dst + op.len);
                 copied.push((to.clone(), *dst, *dst + op.len));
             }
         }

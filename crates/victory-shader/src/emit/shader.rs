@@ -100,6 +100,31 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
+/// Shader write-tagging (`VICTORY_WRITE_TAG`): instead of running hundreds of
+/// per-submission GPU compute hash/compare passes over carded buffers, every
+/// translated buffer UAV store records the monotonic flight stamp into a tiny
+/// global L2-resident UAV (`SLOT_DIRTY_TAGS`), indexed by 64 KiB piece number.
+///
+/// - `u<SLOT_DIRTY_TAGS>` in [`ROOT_CBV_SPACE`]: global `RWByteAddressBuffer`
+///   of [`DIRTY_TAGS_COUNT`] dwords; dword `p` holds the latest flight stamp
+///   that wrote 64 KiB piece `p` (dword 0 is an unused sink).
+/// - `t<SLOT_TAG_BASES>` in [`ROOT_CBV_SPACE`]: per-view-heap-slot table of
+///   [`SLOT_STRIDES_COUNT`] pairs of dwords `[word0, view_offset_bytes]` where
+///   `word0 & TAG_BASE_MASK` is the buffer's base piece index (`0` = not
+///   tracked / skip) and `word0 >> TAG_ELEM_SHIFT` is the element byte size
+///   for typed buffer views.
+/// - [`USER_FLIGHT_STAMP`]: monotonic `u32` stamp for the recording/submission.
+/// - [`USER_ROOT_TAG_BASE`] / [`USER_ROOT_TAG_OFF`]: `word0` and
+///   `view_offset_bytes` for a direct root UAV at root parameter `slot`.
+pub const SLOT_DIRTY_TAGS: u8 = 251;
+pub const SLOT_TAG_BASES: u8 = 250;
+pub const DIRTY_TAGS_COUNT: u32 = 1 << 16;
+pub const TAG_BASE_MASK: u32 = 0x00FF_FFFF;
+pub const TAG_ELEM_SHIFT: u32 = 24;
+pub const USER_FLIGHT_STAMP: u32 = 0x107;
+pub const USER_ROOT_TAG_BASE: u32 = 0x108;
+pub const USER_ROOT_TAG_OFF: u32 = 0x109;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).

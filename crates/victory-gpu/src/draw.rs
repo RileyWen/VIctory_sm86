@@ -1656,10 +1656,43 @@ impl State {
         slot: u8,
         dword: u32,
         memory: Option<&crate::memory::Ready>,
+        list: Option<&HostList>,
     ) -> u32 {
-        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{
+            TAG_BASE_MASK, TAG_ELEM_SHIFT, USER_FLIGHT_STAMP, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
+            USER_ROOT_TAG_BASE, USER_ROOT_TAG_OFF, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+        };
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == USER_FLIGHT_STAMP {
+            return list.map_or(0, HostList::write_tag_stamp);
+        }
+        if kind == USER_ROOT_TAG_BASE {
+            if !crate::host::write_tag::active() {
+                return 0;
+            }
+            return match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
+                    let base = s.tag_base();
+                    if base == 0 || s.is_wc_no_back() {
+                        0
+                    } else {
+                        (4u32 << TAG_ELEM_SHIFT) | (base & TAG_BASE_MASK)
+                    }
+                }),
+                _ => 0,
+            };
+        }
+        if kind == USER_ROOT_TAG_OFF {
+            if !crate::host::write_tag::active() {
+                return 0;
+            }
+            return match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) => crate::shadow::find(address, 1)
+                    .map_or(0, |s| s.tag_view_offset(address & !15)),
+                _ => 0,
+            };
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
@@ -2027,7 +2060,7 @@ impl State {
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref(), Some(list));
                         continue;
                     }
                     let fresh = made
@@ -2104,6 +2137,21 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_TAG_BASES {
+                        match self.heap_tag_bases(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => list.mark_untagged_write(),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2136,6 +2184,7 @@ impl State {
                             slot,
                             0,
                             None,
+                            Some(list),
                         ));
                     }
                     // SAFETY: an open list; the address is in live memory.
@@ -2149,7 +2198,26 @@ impl State {
                     }
                 }
             }
+            if crate::host::write_tag::active() && !t.host.write_tagged() {
+                list.mark_untagged_write();
+            }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_DIRTY_TAGS {
+                    let gpu = crate::host::write_tag::uav_gpu();
+                    if gpu != 0 {
+                        // SAFETY: an open list; global DIRTY_TAGS lives for the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    } else {
+                        list.mark_untagged_write();
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2473,6 +2541,25 @@ impl State {
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// Binds and pins the view heap's per-slot write-tag base table
+    /// (`SLOT_TAG_BASES`) without sweeping the heap.
+    fn heap_tag_bases(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.tag_bases_gpu()?;
+        if list.first_use(gpu as usize | 3)
+            && let Some(buffer) = host.tag_bases_buffer()
         {
             list.keep(buffer);
         }
@@ -4176,7 +4263,7 @@ impl State {
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &t.host.user_data {
                 let v = match u.root {
-                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
+                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None, None),
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
                 };
                 let _ = write!(text, " u{}={v:#x}", u.index);

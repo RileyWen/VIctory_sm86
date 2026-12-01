@@ -412,6 +412,11 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps with `VICTORY_WRITE_TAG`: per-slot `[word0, view_offset_bytes]`
+    /// pair (`victory_shader::emit::SLOT_TAG_BASES`) mapping each buffer view
+    /// slot to its `Shadow`'s `DIRTY_TAGS` base piece index and 64 KiB-skewed
+    /// view start offset (`None` when write-tagging is off).
+    tag_bases: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1871,6 +1876,29 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     (Some(bytes), kind)
 }
 
+/// Packed `[word0, view_offset_bytes]` for [`victory_shader::emit::SLOT_TAG_BASES`]:
+/// `word0 = (elem_bytes << 24) | tag_base`, `view_offset_bytes` skewed to the
+/// 64 KiB-aligned start of the underlying `Shadow`. Resolves via [`buffer_copy`]
+/// so `buffer_extent` and `view_home` own-byte copies match the exact `Shadow`
+/// bound by `make_twinned` and tracked by `card_pass`. Returns `[0, 0]` when
+/// write-tagging is inactive or the view does not target a tracked carded copy.
+fn view_tag_info(view: &View) -> [u32; 2] {
+    if !crate::host::write_tag::active() {
+        return [0, 0];
+    }
+    let Some((shadow, start, _len)) = buffer_copy(view) else {
+        return [0, 0];
+    };
+    let base = shadow.tag_base();
+    if base == 0 || shadow.is_wc_no_back() {
+        return [0, 0];
+    }
+    let elem = view_stride_and_kind(view).0.unwrap_or(4).min(255);
+    let word0 = (elem << victory_shader::emit::TAG_ELEM_SHIFT)
+        | (base & victory_shader::emit::TAG_BASE_MASK);
+    [word0, shadow.tag_view_offset(start)]
+}
+
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
 fn view_stride_word(view: &View) -> u32 {
     let (stride, kind) = view_stride_and_kind(view);
@@ -2282,6 +2310,19 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let tag_bases = (!sampler && crate::host::write_tag::active())
+            .then(|| {
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 8;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // SAFETY: the buffer's whole mapping; a live buffer.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || "write-tag bases by view heap slot".to_owned());
+                Some((buffer, gpu, data as usize))
+            })
+            .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2311,6 +2352,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            tag_bases,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
@@ -2524,6 +2566,16 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// GPU virtual address of the per-slot write-tag base table (`SLOT_TAG_BASES`).
+    pub(crate) fn tag_bases_gpu(&self) -> Option<u64> {
+        self.tag_bases.as_ref().map(|s| s.1)
+    }
+
+    /// The per-slot write-tag base buffer, for a list to hold.
+    pub(crate) fn tag_bases_buffer(&self) -> Option<&ID3D12Resource> {
+        self.tag_bases.as_ref().map(|s| &s.0)
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -3402,6 +3454,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
+        self.write_tag_base(index, [0, 0]);
         self.keep(index, None);
     }
 
@@ -3662,6 +3715,9 @@ impl HostHeap {
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
+        if view.is_none() {
+            self.write_tag_base(index, [0, 0]);
+        }
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -3685,6 +3741,23 @@ impl HostHeap {
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
+    }
+
+    /// Writes `[word0, view_offset_bytes]` for view-heap slot `index` into
+    /// the host's [`victory_shader::emit::SLOT_TAG_BASES`] table (no-op when
+    /// `VICTORY_WRITE_TAG` is off).
+    #[inline]
+    fn write_tag_base(&self, index: u32, info: [u32; 2]) {
+        if let Some((_, _, data)) = &self.tag_bases
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the `SLOT_STRIDES_COUNT * 8` byte mapping.
+            unsafe {
+                let dst = (*data as *mut u32).add(index as usize * 2);
+                dst.write_volatile(info[0]);
+                dst.add(1).write_volatile(info[1]);
+            }
         }
     }
 
@@ -3754,6 +3827,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        self.write_tag_base(index, if kept.is_some() { view_tag_info(view) } else { [0, 0] });
         self.replace_kept(index, kept.flatten())
     }
 
@@ -3870,6 +3944,7 @@ impl HostHeap {
                 };
                 let kept = make_twinned(&view, slot_main, twin.then_some(slot_twin))?;
                 let stride_word = view_stride_word(&view);
+                let tag_info = view_tag_info(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_tex,
@@ -3882,6 +3957,7 @@ impl HostHeap {
                     at: next_at,
                     twin,
                     stride_word,
+                    tag_info,
                     kept,
                     listed,
                 })
@@ -3908,6 +3984,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
+            self.write_tag_base(index, made.tag_info);
             if let Some(old) = self.replace_kept_ref(index, made.kept.as_ref()) {
                 batch.retired.push(old);
             }
@@ -3991,6 +4068,7 @@ impl HostHeap {
             null_view(self.at(index));
             self.put(index);
             self.write_stride(index, 0);
+            self.write_tag_base(index, [0, 0]);
         }
         self.clear_twin(index);
         self.replace_kept(index, None)
@@ -4114,6 +4192,7 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
+        self.write_tag_base(index, [0, 0]);
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -4124,6 +4203,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
+        self.write_tag_base(index, [0, 0]);
         self.keep(index, None);
     }
 
@@ -4162,6 +4242,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
+        self.write_tag_base(index, [0, 0]);
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -4192,6 +4273,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
+        self.write_tag_base(index, [0, 0]);
         self.keep(index, None);
     }
 
@@ -4278,6 +4360,7 @@ impl HostHeap {
         }
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
+        self.write_tag_base(index, [0, 0]);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.replace_kept_ref(index, holds.then_some(buffer))
@@ -4550,6 +4633,7 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
+            self.write_tag_base(index, if kept.is_some() { view_tag_info(&view) } else { [0, 0] });
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -7409,6 +7493,7 @@ struct ListView {
     at: u32,
     twin: bool,
     stride_word: u32,
+    tag_info: [u32; 2],
     kept: Kept,
     listed: Listed,
 }

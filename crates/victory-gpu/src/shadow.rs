@@ -140,6 +140,35 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Base index in `host::write_tag` (`SLOT_DIRTY_TAGS`) for this copy's
+    /// 64 KiB pieces (`0` when write-tagging is off or pool was full).
+    tag_base: u32,
+    /// Number of 64 KiB piece slots allocated in `host::write_tag`.
+    tag_pieces: u32,
+}
+
+impl Card {
+    fn new(staging: ID3D12Resource, start: u64, len: u64, size: u64) -> Self {
+        let pieces = if len > 0 {
+            let p = pieces_of(start as usize, 0, len as usize);
+            p.len() as u32
+        } else {
+            0
+        };
+        let tag_base = crate::host::write_tag::alloc_pieces(pieces);
+        let tag_pieces = if tag_base != 0 { pieces } else { 0 };
+        Self {
+            staging,
+            before: std::sync::OnceLock::new(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size,
+            tag_base,
+            tag_pieces,
+        }
+    }
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -776,10 +805,10 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// `send::take`) avoid two sequential thread-pool barriers.
 pub(crate) fn copy_all_with(copies: Vec<(usize, usize, usize)>, extra: Vec<Box<dyn FnOnce() + Send>>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes >= 128 << 10 || !extra.is_empty() {
+    if bytes >= 512 << 10 || extra.len() >= 2 {
         let threads = (wide_threads() + 1).max(2);
         let mut jobs = if bytes > 0 {
-            let chunk = bytes.div_ceil(threads).clamp(64 << 10, WIDE_JOB);
+            let chunk = bytes.div_ceil(threads).clamp(128 << 10, WIDE_JOB);
             copy_jobs_sized(copies, chunk)
         } else {
             Vec::new()
@@ -791,6 +820,9 @@ pub(crate) fn copy_all_with(copies: Vec<(usize, usize, usize)>, extra: Vec<Box<d
     for (src, dst, len) in copies {
         // SAFETY: the caller's ranges.
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+    }
+    for job in extra {
+        job();
     }
 }
 
@@ -3101,6 +3133,9 @@ impl Drop for Shadow {
             if card.before.get().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
+            if card.tag_base != 0 {
+                crate::host::write_tag::free_pieces(card.tag_base, card.tag_pieces);
+            }
         }
     }
 }
@@ -4667,8 +4702,8 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 256 << 10;
-        const PART: usize = 128 << 10;
+        const LONG: usize = 512 << 10;
+        const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
@@ -5039,6 +5074,33 @@ impl Shadow {
         card_piece_of(self.start as usize, self.len as usize, span, i)
     }
 
+    /// Base index in `SLOT_DIRTY_TAGS` for this carded copy's 64 KiB pieces
+    /// (`0` if not carded or not tagged).
+    #[inline]
+    pub(crate) fn tag_base(&self) -> u32 {
+        self.card.as_ref().map_or(0, |c| c.tag_base)
+    }
+
+    /// Byte offset of `view_addr` relative to the 64 KiB-aligned base of
+    /// `self.start` (`start & !0xFFFF`), so `(tag_view_offset + byte_in_view) >> 16`
+    /// matches `pieces_of(self.start, ...)` identically even when `self.start`
+    /// is not 64 KiB aligned.
+    #[inline]
+    pub(crate) fn tag_view_offset(&self, view_addr: u64) -> u32 {
+        let aligned_start = self.start & !(PIECE as u64 - 1);
+        view_addr.saturating_sub(aligned_start) as u32
+    }
+
+    /// Whether this copy's shader writes are intentionally left on the card
+    /// without readback (`VICTORY_WC_NO_BACK`).
+    #[inline]
+    pub(crate) fn is_wc_no_back(&self) -> bool {
+        self.card.is_some()
+            && wc_no_back()
+            && self.len >= wc_no_back_min()
+            && is_write_combined(self.start, self.len)
+    }
+
     /// The piece that holds offset `at`.
     pub(crate) fn card_piece_of(&self, at: usize) -> u32 {
         self.pieces(at, at + 1).start as u32
@@ -5228,15 +5290,7 @@ impl Shadow {
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
-            shadow.card = Some(Card {
-                staging: none(),
-                before: std::sync::OnceLock::new(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                size: len.next_multiple_of(PIECE as u64),
-            });
+            shadow.card = Some(Card::new(none(), start, len, len.next_multiple_of(PIECE as u64)));
         }
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
@@ -5385,15 +5439,7 @@ mod land_tests {
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
-        shadow.card = Some(Card {
-            staging: buffer,
-            before: std::sync::OnceLock::new(),
-            dirty: Mutex::default(),
-            sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-            size: len as u64,
-        });
+        shadow.card = Some(Card::new(buffer, title as u64, len as u64, len as u64));
         Some(shadow)
     }
 
@@ -5964,15 +6010,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     len,
                     "a buffer's host copy is in the card's memory"
                 );
-                let card = Card {
-                    staging: buffer,
-                    before: std::sync::OnceLock::new(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                    size,
-                };
+                let card = Card::new(buffer, key.0, len, size);
                 (on_card, Some(card))
             }
             None => (buffer, None),
@@ -6193,15 +6231,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
-    shadow.card = Some(Card {
-        staging,
-        before: std::sync::OnceLock::new(),
-        dirty: Mutex::default(),
-        sent: Mutex::default(),
-        touched: Default::default(),
-        me: std::sync::OnceLock::new(),
-        size: len,
-    });
+    shadow.card = Some(Card::new(staging, start, len, len));
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some(shadow)
@@ -6283,15 +6313,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let (buffer, card) = match window_card_for(len) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            let card = Card {
-                staging: buffer,
-                before: std::sync::OnceLock::new(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                size: len,
-            };
+            let card = Card::new(buffer, start, len, len);
             (on_card, Some(card))
         }
         None => (buffer, None),

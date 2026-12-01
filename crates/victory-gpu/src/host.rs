@@ -1455,6 +1455,12 @@ pub(crate) struct HostList {
     holding: std::sync::atomic::AtomicBool,
     /// Whether this recording has any `Step::Placed` copy (`place::HostList::place_constant`).
     has_placed: std::sync::atomic::AtomicBool,
+    /// Monotonic stamp passed as `USER_FLIGHT_STAMP` for shader write-tagging
+    /// (`VICTORY_WRITE_TAG`), refreshed on each list reset.
+    write_tag_stamp: std::sync::atomic::AtomicU32,
+    /// Set if any draw/dispatch recorded on this list used a shader without
+    /// full GPU write-tag instrumentation (forces fallback to `card_pass`).
+    untagged_write: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
     /// the present after its submission; 0 for none.
     upscale: std::sync::atomic::AtomicU64,
@@ -2722,19 +2728,39 @@ struct CardRange {
     span: crate::shadow::CardSpan,
     /// Its first piece's dword in the compare's results.
     at: u32,
-    /// Whether the card compares it; else every piece is fetched.
+    /// Whether the card compares it; else every piece is fetched (unless `tagged`).
     compared: bool,
+    /// Base piece index in `write_tag` (`0` = not tagged; non-zero when
+    /// shader write-tagging covers this range).
+    tag_base: u32,
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
 }
 
 impl CardPlan {
+    /// Whether `tag_slot` was written by either a write-tagged shader in this
+    /// submission (`DIRTY_TAGS[tag_slot] >= tag_min_stamp`) or a non-shader
+    /// GPU buffer copy (`card_steps` / `place_copy`) recorded in this submission.
+    #[inline]
+    fn is_tag_dirty(&self, tags: &[u32], tag_slot: u32) -> bool {
+        tags.get(tag_slot as usize).is_some_and(|&s| s >= self.tag_min_stamp)
+            || (!self.card_copied.is_empty() && self.card_copied.binary_search(&tag_slot).is_ok())
+    }
+
     /// `crate::picked` is told where what it looked at changed, by the
-    /// compare's results.
-    fn picked_found(&self, differs: &[u32]) {
+    /// compare's results (or `DIRTY_TAGS` when write-tagging replaces compare).
+    fn picked_found(&self, differs: &[u32], tags: &[u32]) {
         for r in self.ranges.iter().filter(|r| r.picked) {
-            let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+            let changed = (0..r.span.pieces).find(|p| {
+                if r.compared {
+                    differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d))
+                } else if r.tag_base != 0 && self.tag_min_stamp != 0 {
+                    self.is_tag_dirty(tags, r.tag_base + r.span.first + p)
+                } else {
+                    false
+                }
+            });
             if let Some(p) = changed {
                 crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
             }
@@ -2756,6 +2782,13 @@ struct CardPlan {
     /// With [`relay`]: the number of the send to copies in the card's memory
     /// that the submission ran behind ([`QUEUE_ORDER`]).
     sent_as: u64,
+    /// With [`write_tag`]: minimum `HostList::write_tag_stamp` across all
+    /// lists in this submission (`0` when write-tagging is inactive or any
+    /// list recorded an untagged shader).
+    tag_min_stamp: u32,
+    /// Sorted, deduplicated `DIRTY_TAGS` slot indices dirtied by non-shader
+    /// GPU buffer copies (`card_steps` / `place_copy`) in this submission.
+    card_copied: Vec<u32>,
     /// With [`upcheck`]: the look at what it sent up.
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
@@ -2851,6 +2884,9 @@ struct Deferred {
     /// Current per-recording GPU buffer `(buffer, capacity, used)` for
     /// inline placed constant snapshots ([`place`]).
     placed_cbv: Option<(ID3D12Resource, u64, u64)>,
+    /// With [`write_tag`]: `(first_tag_slot, count)` runs dirtied by non-shader
+    /// GPU buffer copies (`card_steps` / `place_copy`) in this recording.
+    card_copied_pieces: Vec<(u32, u32)>,
 }
 
 impl Deferred {
@@ -2916,6 +2952,7 @@ impl Deferred {
         self.indirect_readable = 0;
         self.placed_written.clear();
         self.placed_cbv = None;
+        self.card_copied_pieces.clear();
     }
 }
 
@@ -4335,6 +4372,7 @@ mod menu;
 mod panel;
 mod place;
 mod send;
+pub(crate) mod write_tag;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -4766,6 +4804,8 @@ impl Host {
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
+                write_tag_stamp: std::sync::atomic::AtomicU32::new(write_tag::next_stamp()),
+                untagged_write: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -4908,11 +4948,21 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, runs: &[&HostList], declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
         }
+        let can_tag = write_tag::active()
+            && !upcheck::on()
+            && !torn::on()
+            && !runs.iter().any(|l| l.has_untagged_write());
+        let tag_min_stamp = if can_tag {
+            runs.iter().map(|l| l.write_tag_stamp()).filter(|&s| s != 0).min().unwrap_or(0)
+        } else {
+            0
+        };
+        let skip_compare = write_tag::replaces_compare() && tag_min_stamp != 0;
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
@@ -4943,6 +4993,9 @@ impl Host {
         let mut whole: Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>> = None;
         let mut dirty_ptrs: Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>> = None;
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
+            if skip_compare && shadow.tag_base() != 0 {
+                continue;
+            }
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
@@ -5015,15 +5068,22 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs_gpu);
+                    let mut hash_bound = false;
                     let joins = rehash_runs() || own.is_some();
                     let mut raw_runs: Vec<crate::shadow::CardSpan> = Vec::new();
                     for (shadow, ranges) in &dirty {
+                        if skip_compare && shadow.tag_base() != 0 {
+                            continue;
+                        }
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                             continue;
                         };
+                        if !hash_bound {
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                            list.SetComputeRootUnorderedAccessView(3, work.differs_gpu);
+                            hash_bound = true;
+                        }
                         // No twin (it cost the card the copy's size again,
                         // 399 MB in run 75): `before` holds a 128-bit hash
                         // of each 64 KiB piece. The pieces just sent up are
@@ -5069,12 +5129,27 @@ impl Host {
             used.push((false, sync));
         }
         drop(order);
+        let mut card_copied = Vec::new();
+        if tag_min_stamp != 0 {
+            for list in runs {
+                let d = list.deferred();
+                for &(first_slot, count) in &d.card_copied_pieces {
+                    card_copied.extend(first_slot..first_slot + count);
+                }
+            }
+            if card_copied.len() > 1 {
+                card_copied.sort_unstable();
+                card_copied.dedup();
+            }
+        }
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
             sent_as,
+            tag_min_stamp,
+            card_copied,
             looks,
             sends: own.map(send::Own::memory),
         };
@@ -5091,18 +5166,24 @@ impl Host {
                     _ => spans.push((from, to)),
                 }
             }
+            let tag_base = if tag_min_stamp != 0 { shadow.tag_base() } else { 0 };
             let twin = shadow.card_before_gpu().is_some();
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let use_tag_only = skip_compare && tag_base != 0;
+                if use_tag_only {
+                    write_tag::STATS[3].fetch_add(1, Ordering::Relaxed);
+                }
+                let compared = !use_tag_only && twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
                     at,
                     compared,
+                    tag_base,
                     picked: false,
                 });
                 if compared {
@@ -5111,20 +5192,33 @@ impl Host {
             }
         }
         for (shadow, from, len) in looked {
+            let tag_base = if tag_min_stamp != 0 { shadow.tag_base() } else { 0 };
             let twin = shadow.card_before_gpu().is_some();
-            if let Some(span) = shadow.card_span(*from, from + len)
-                && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
-            {
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (*from, from + len),
-                    span,
-                    at,
-                    compared: true,
-                    picked: true,
-                });
-                at += span.pieces;
+            if let Some(span) = shadow.card_span(*from, from + len) {
+                let use_tag_only = skip_compare && tag_base != 0;
+                if use_tag_only {
+                    write_tag::STATS[3].fetch_add(1, Ordering::Relaxed);
+                    plan.ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (*from, from + len),
+                        span,
+                        at,
+                        compared: false,
+                        tag_base,
+                        picked: true,
+                    });
+                } else if twin && u64::from(at + span.pieces) * 4 <= work.differs.2 {
+                    plan.ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (*from, from + len),
+                        span,
+                        at,
+                        compared: true,
+                        tag_base,
+                        picked: true,
+                    });
+                    at += span.pieces;
+                }
             }
         }
         work.taken = at;
@@ -5304,23 +5398,65 @@ impl Host {
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
             fetch.had.landing(first);
         }
-        // SAFETY: the mapping of the results. The compares of these plans
-        // have run, and their dwords are given to no other plan before these
-        // are done with (`card_done`).
+        // SAFETY: the mapping of the results. The compares (and shader write-tags)
+        // of these plans have run, and their dwords are given to no other plan
+        // before these are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+        let tags: &[u32] = if write_tag::active() {
+            // SAFETY: flights have completed on the GPU.
+            unsafe { write_tag::tags_slice(self) }
+        } else {
+            &[]
+        };
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
+            let check_mode = write_tag::mode() == write_tag::Mode::Check;
             for &(plan, behind) in plans {
-                plan.picked_found(differs);
+                plan.picked_found(differs, tags);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
                     .filter(|r| !r.picked)
                     .flat_map(|r| {
+                        let min_stamp = plan.tag_min_stamp;
+                        let tag_base = r.tag_base;
                         (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+                            let tag_hit = if tag_base != 0 && min_stamp != 0 {
+                                write_tag::STATS[0].fetch_add(1, Ordering::Relaxed);
+                                let hit = plan.is_tag_dirty(tags, tag_base + r.span.first + p);
+                                if hit {
+                                    write_tag::STATS[1].fetch_add(1, Ordering::Relaxed);
+                                }
+                                Some(hit)
+                            } else {
+                                None
+                            };
+                            let flagged = if r.compared {
+                                let cmp = differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+                                if check_mode && cmp && tag_hit == Some(false) {
+                                    let n = write_tag::STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+                                    if n <= 32 || n.is_power_of_two() {
+                                        let got = tags.get((tag_base + r.span.first + p) as usize).copied().unwrap_or(0);
+                                        tracing::warn!(
+                                            mismatches = n,
+                                            copy = r.shadow.id(),
+                                            span = ?r.shadow.span(),
+                                            piece = r.span.first + p,
+                                            tag_slot = tag_base + r.span.first + p,
+                                            got_stamp = got,
+                                            min_stamp,
+                                            "VICTORY_WRITE_TAG=check mismatch: card_pass flagged piece not tagged by shader"
+                                        );
+                                    }
+                                }
+                                cmp
+                            } else if let Some(hit) = tag_hit {
+                                hit
+                            } else {
+                                true
+                            };
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
@@ -5703,14 +5839,39 @@ impl Host {
         // SAFETY: the mapping of the results, which the compare (it has
         // run) wrote.
         let differs = unsafe { std::slice::from_raw_parts(work.differs.1 as *const u32, (work.differs.2 / 4) as usize) };
+        let tags: &[u32] = if write_tag::active() {
+            // SAFETY: the submission has completed on the GPU.
+            unsafe { write_tag::tags_slice(self) }
+        } else {
+            &[]
+        };
         // The pieces to fetch: the range, the offsets in its copy, and
         // where the bytes come down.
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
-        plan.picked_found(differs);
+        plan.picked_found(differs, tags);
+        let check_mode = write_tag::mode() == write_tag::Mode::Check;
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
-                if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
+                let tag_hit = if r.tag_base != 0 && plan.tag_min_stamp != 0 {
+                    write_tag::STATS[0].fetch_add(1, Ordering::Relaxed);
+                    let hit = plan.is_tag_dirty(tags, r.tag_base + r.span.first + p);
+                    if hit {
+                        write_tag::STATS[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(hit)
+                } else {
+                    None
+                };
+                if r.compared {
+                    let cmp = torn::flagged(differs[(r.at + p) as usize]);
+                    if check_mode && cmp && tag_hit == Some(false) {
+                        write_tag::STATS[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !cmp {
+                        continue;
+                    }
+                } else if tag_hit == Some(false) {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
@@ -6395,7 +6556,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown);
+        let card = self.card_before(runs, &declared, &picked, flown);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -7121,12 +7282,32 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
+    /// Monotonic stamp bound as `USER_FLIGHT_STAMP` for shader write-tagging.
+    #[inline]
+    pub(crate) fn write_tag_stamp(&self) -> u32 {
+        self.write_tag_stamp.load(Ordering::Relaxed)
+    }
+
+    /// Marks this list as having recorded a draw/dispatch with an untagged
+    /// shader so its submission falls back to legacy `card_pass` comparison.
+    #[inline]
+    pub(crate) fn mark_untagged_write(&self) {
+        self.untagged_write.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn has_untagged_write(&self) -> bool {
+        self.untagged_write.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
+        self.write_tag_stamp.store(write_tag::next_stamp(), Ordering::Relaxed);
+        self.untagged_write.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -7848,6 +8029,29 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        }
+    }
+
+    /// Notes that a non-shader GPU buffer copy (`card_steps` / `place_copy`)
+    /// wrote `[from, to)` of `shadow` in this recording so write-tag tracking
+    /// treats those 64 KiB pieces as dirty without a shader atomic.
+    pub(crate) fn mark_card_copy_dirty(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        from: usize,
+        to: usize,
+    ) {
+        if !write_tag::active() {
+            return;
+        }
+        let base = shadow.tag_base();
+        if base == 0 {
+            return;
+        }
+        if let Some(span) = shadow.card_span(from, to) {
+            self.deferred()
+                .card_copied_pieces
+                .push((base + span.first, span.pieces));
         }
     }
 
@@ -10030,6 +10234,7 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::descriptor::host::list_views_stats_line(frames);
+        write_tag::log_stats(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);

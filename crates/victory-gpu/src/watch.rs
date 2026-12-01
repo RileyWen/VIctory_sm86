@@ -703,9 +703,12 @@ pub(crate) fn once() -> bool {
 }
 
 /// Whether [`ask_once`] issues disjoint `GetWriteWatch` groups in parallel on
-/// the `WIDE` worker pool (`VICTORY_WIDE_WATCH=0`: serial on submitting thread).
+/// the `WIDE` worker pool (`VICTORY_WIDE_WATCH=1`: parallel; off by default
+/// because concurrent `GetWriteWatch` calls contend on Windows kernel VAD/PFN
+/// locks on 6-core CPUs).
 fn wide_watch() -> bool {
-    crate::toggled!("VICTORY_WIDE_WATCH")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_WATCH").is_some_and(|v| v == "1"))
 }
 
 /// Groups sorted page ranges into strictly disjoint `(start_idx, end_idx)` runs
