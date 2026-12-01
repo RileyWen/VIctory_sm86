@@ -4696,10 +4696,13 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
+            thread_local! {
+                static SELECTED_SCRATCH: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
+            }
+            let mut selected = SELECTED_SCRATCH.take();
+            selected.clear();
+            if !group.indexed.is_empty() {
+                selected.extend(group.indexed.iter().map(|index| {
                     let constant = self.user_value(
                         compute,
                         index.constant_slot,
@@ -4708,15 +4711,16 @@ impl State {
                     );
                     // The shader adds i32 byte offsets and shifts by 5.
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
-            selected.sort_unstable();
-            selected.dedup();
+                }));
+                selected.sort_unstable();
+                selected.dedup();
+            }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
+                SELECTED_SCRATCH.set(selected);
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
@@ -4744,6 +4748,7 @@ impl State {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
+                    SELECTED_SCRATCH.set(selected);
                     made.push((slot, first * 32));
                     continue;
                 }
@@ -4755,7 +4760,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in &selected {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -4780,6 +4785,7 @@ impl State {
                         known.ready.push((reader, depth));
                     }
                 }
+                SELECTED_SCRATCH.set(selected);
                 made.push((slot, first * 32));
                 continue;
             }
@@ -4789,6 +4795,7 @@ impl State {
             }) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
+                SELECTED_SCRATCH.set(selected);
                 made.push((slot, u32::MAX));
                 continue;
             };
@@ -4802,8 +4809,12 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                if n <= 64 {
+                    host.slots_tabled_batch(title, n);
+                } else {
+                    for k in (0..n).filter(|&k| group.entry(k).is_some()) {
+                        host.slot_tabled(title + k);
+                    }
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -4926,6 +4937,7 @@ impl State {
             }
             host.flush_table_batch(&mut batch);
             batch.give_back();
+            SELECTED_SCRATCH.set(selected);
             made.push((slot, first * 32));
         }
         made
@@ -5491,53 +5503,63 @@ impl State {
             }
         };
         // Joined to the run before it, or weighed for the frame line
-        // (`crate::indirect::merge`).
+        // (`crate::indirect::merge`). When merge is off in non-diagnostics
+        // builds, skip the two per-draw `list.indirect_run()` Mutex locks
+        // (~8,500 locks/frame).
         use crate::indirect::merge;
-        let call = merge::Call {
-            calls: list.title_calls(),
-            rebinds: self.rebinds(),
-            kind,
-            pipeline: p.pso.as_raw() as usize,
-            single: max == 1 && count.is_none(),
-            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
-            clamped,
-            epoch: list.epoch(),
-            buffer: bounded.as_raw() as usize,
-            at,
-            step,
-        };
         let joining = merge::on();
-        let verdict;
-        let joined = {
-            let mut run = list.indirect_run();
-            verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
-            // One record more for the execution held back, recorded with a
-            // signature of the run's step; this one's binding would be the
-            // same as the run's.
-            let joined = verdict == merge::Verdict::Joins
-                && joining
-                && match run.as_mut() {
-                    Some((r, Some(held))) => match host_signature(kind, r.step) {
-                        Some(signature) => {
-                            held.signature = signature;
-                            r.join(&call, call.epoch);
-                            true
-                        }
-                        None => false,
-                    },
-                    _ => false,
-                };
-            if !joined {
-                // What is held back runs before this binding; a binding
-                // that fails halfway leaves the list as no run's.
-                list.record_held(&mut run);
-                if let Some((r, _)) = run.as_mut() {
-                    r.settled = false;
+        let track_merge = joining || cfg!(feature = "diagnostics");
+        let mut call = None;
+        let mut verdict = merge::Verdict::First;
+        let joined = if track_merge {
+            let c = merge::Call {
+                calls: list.title_calls(),
+                rebinds: self.rebinds(),
+                kind,
+                pipeline: p.pso.as_raw() as usize,
+                single: max == 1 && count.is_none(),
+                alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
+                clamped,
+                epoch: list.epoch(),
+                buffer: bounded.as_raw() as usize,
+                at,
+                step,
+            };
+            let joined = {
+                let mut run = list.indirect_run();
+                verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &c);
+                // One record more for the execution held back, recorded with a
+                // signature of the run's step; this one's binding would be the
+                // same as the run's.
+                let joined = verdict == merge::Verdict::Joins
+                    && joining
+                    && match run.as_mut() {
+                        Some((r, Some(held))) => match host_signature(kind, r.step) {
+                            Some(signature) => {
+                                held.signature = signature;
+                                r.join(&c, c.epoch);
+                                true
+                            }
+                            None => false,
+                        },
+                        _ => false,
+                    };
+                if !joined {
+                    // What is held back runs before this binding; a binding
+                    // that fails halfway leaves the list as no run's.
+                    list.record_held(&mut run);
+                    if let Some((r, _)) = run.as_mut() {
+                        r.settled = false;
+                    }
                 }
-            }
+                joined
+            };
+            merge::count(verdict, joined);
+            call = Some(c);
             joined
+        } else {
+            false
         };
-        merge::count(verdict, joined);
         if !joined {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare_with(list, p, kind == INDEXED, false),
@@ -5553,11 +5575,15 @@ impl State {
             list.note_op(|| {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
             });
-            let epoch = list.epoch();
-            if joining && call.single && !call.alone {
+            if let Some(c) = call
+                && joining
+                && c.single
+                && !c.alone
+            {
+                let epoch = list.epoch();
                 // Held back for the next ones to join.
                 *list.indirect_run() = Some((
-                    merge::Run::of(&call, epoch),
+                    merge::Run::of(&c, epoch),
                     Some(merge::Held { signature: signature.clone(), buffer: bounded.clone() }),
                 ));
                 list.hold_indirect();
@@ -5581,10 +5607,13 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
-                let mut run = list.indirect_run();
-                match run.as_mut() {
-                    Some((r, _)) if verdict == merge::Verdict::Joins => r.join(&call, epoch),
-                    _ => *run = Some((merge::Run::of(&call, epoch), None)),
+                if let Some(c) = call {
+                    let epoch = list.epoch();
+                    let mut run = list.indirect_run();
+                    match run.as_mut() {
+                        Some((r, _)) if verdict == merge::Verdict::Joins => r.join(&c, epoch),
+                        _ => *run = Some((merge::Run::of(&c, epoch), None)),
+                    }
                 }
             }
         }

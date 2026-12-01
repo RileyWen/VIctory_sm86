@@ -239,13 +239,15 @@ impl<H, E> SharedPartition<H, E> {
     }
 
     /// Publishes an entry built into `(expected_heap, pair)` if neither the
-    /// generation nor active heap changed while unlocked.
-    pub(super) fn publish(
+    /// generation nor active heap changed while unlocked. Overwrites any
+    /// existing entry if `replace_existing` returns `true` (e.g. a stale texture).
+    pub(super) fn publish_or_replace(
         &mut self,
         expected_gen: u64,
         expected_heap: &Arc<H>,
         key: ListViewKey,
         entry: E,
+        replace_existing: impl FnOnce(&E) -> bool,
     ) -> bool {
         if self.generation != expected_gen
             || !self
@@ -255,8 +257,28 @@ impl<H, E> SharedPartition<H, E> {
         {
             return false;
         }
-        self.map.entry(key).or_insert(entry);
+        match self.map.entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(entry);
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if replace_existing(o.get()) {
+                    o.insert(entry);
+                }
+            }
+        }
         true
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish(
+        &mut self,
+        expected_gen: u64,
+        expected_heap: &Arc<H>,
+        key: ListViewKey,
+        entry: E,
+    ) -> bool {
+        self.publish_or_replace(expected_gen, expected_heap, key, entry, |_| false)
     }
 }
 
@@ -267,8 +289,20 @@ pub(super) struct SharedEntry {
     pub(super) stride_word: u32,
     pub(super) tag_info: [u32; 2],
     pub(super) kept: Kept,
+    pub(super) kept_raw: usize,
+    pub(super) stale: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) last_frame: AtomicU64,
     pub(super) kind: Option<victory_shader::native::ResourceType>,
     pub(super) texture: bool,
+}
+
+impl SharedEntry {
+    #[inline]
+    pub(super) fn is_stale(&self) -> bool {
+        self.stale
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+    }
 }
 
 pub(super) struct SharedHit {
@@ -277,7 +311,13 @@ pub(super) struct SharedHit {
     pub(super) twin: bool,
     pub(super) stride_word: u32,
     pub(super) tag_info: [u32; 2],
-    pub(super) kept: Kept,
+    /// `Some(kept)` only when the caller's destination slot did not already
+    /// hold `kept_raw`; `None` skips COM `AddRef`/`Release` completely.
+    pub(super) kept: Option<Kept>,
+    pub(super) kept_raw: usize,
+    pub(super) stale: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) generation: u64,
+    pub(super) is_tex: bool,
     pub(super) listed: Listed,
     pub(super) view: Option<View>,
 }
@@ -290,22 +330,35 @@ struct ShardInner {
 #[repr(align(64))]
 struct SharedShard(RwLock<ShardInner>);
 
+/// Monotonic epoch bumped whenever any shard flushes (`gen`/`cap`) or prunes
+/// stale/cold entries in `sweep_if_stale`, causing per-thread L1 caches to
+/// drop retired `Arc<SharedHeap>` references on their next lookup.
+pub(super) static L1_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn bump_l1_epoch() {
+    L1_EPOCH.fetch_add(1, Ordering::Release);
+}
+
 /// Global 16-shard cross-thread descriptor cache shared across all THIN
 /// recording threads (`VICTORY_SHARED_LIST_VIEWS=1`, default on when
 /// `VICTORY_LIST_VIEWS_PERSIST=1`).
 ///
-/// 16 shards × (4,096 buffer pairs + 4,096 texture pairs) = 65,536 buffer pairs
-/// + 65,536 texture pairs (262,144 CPU-only descriptors = ~8 MiB RAM total,
-/// matching the previous 8-thread per-thread footprint while giving 8× higher
-/// effective capacity and eliminating cross-thread duplicate `Create*View` calls).
+/// 16 shards × (8,192 buffer pairs + 4,096 texture pairs) = 131,072 buffer
+/// pairs + 65,536 texture pairs (CPU-only descriptors = ~12 MiB RAM total),
+/// eliminating per-frame buffer capacity flushes and cross-thread duplicate
+/// `Create*View` calls.
 pub(super) struct SharedViewPool {
     shards: [SharedShard; Self::SHARDS],
 }
 
 impl SharedViewPool {
     pub(super) const SHARDS: usize = 16;
-    pub(super) const SHARD_BUFFER_PAIRS: u32 = 4096;
+    pub(super) const SHARD_BUFFER_PAIRS: u32 = 8192;
     pub(super) const SHARD_TEXTURE_PAIRS: u32 = 4096;
+    /// Frames a cached texture entry may sit untouched before `sweep_if_stale`
+    /// prunes it to release its COM reference for `resource::let_go_idle`.
+    const IDLE_TEXTURE_FRAMES: u64 = 120;
 
     #[inline]
     pub(super) fn shard_index(key: ListViewKey) -> usize {
@@ -332,25 +385,39 @@ impl SharedViewPool {
 
     /// Looks up `key` across the shared pool or builds its descriptor outside
     /// the shard lock and publishes it for all recording threads to reuse.
+    /// When `kept_matches(kept_raw)` is `true`, skips cloning `ID3D12Resource`.
     pub(super) fn get_or_make(
         &self,
         key: ListViewKey,
         cached_listed: Option<Listed>,
         need_view: impl FnOnce(Listed) -> bool,
+        kept_matches: impl FnOnce(usize) -> bool,
     ) -> Option<SharedHit> {
+        use windows::core::Interface;
         let shard = &self.shards[Self::shard_index(key)].0;
         let bgen = crate::shadow::buffer_views_gen();
         let tgen = crate::resource::host_views_gen();
+        let cur_frame = crate::frame::current();
 
         // Fast path: read-locked lookup (zero contention on hits).
         {
             let guard = shard.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((heap, entry)) = guard
+            let found = guard
                 .buffers
                 .get(bgen, &key)
-                .or_else(|| guard.textures.get(tgen, &key))
-            {
+                .map(|(h, e)| (h, e, false, bgen))
+                .or_else(|| {
+                    guard
+                        .textures
+                        .get(tgen, &key)
+                        .filter(|(_, e)| !e.is_stale())
+                        .map(|(h, e)| (h, e, true, tgen))
+                });
+            if let Some((heap, entry, is_tex, entry_gen)) = found {
                 LIST_VIEW_STATS[0].fetch_add(1, Ordering::Relaxed);
+                if is_tex && entry.last_frame.load(Ordering::Relaxed) != cur_frame {
+                    entry.last_frame.store(cur_frame, Ordering::Relaxed);
+                }
                 let listed = cached_listed.unwrap_or(Listed {
                     kind: entry.kind,
                     texture: entry.texture,
@@ -358,13 +425,18 @@ impl SharedViewPool {
                     tabled: None,
                 });
                 let view = need_view(listed).then(|| entry.view.clone());
+                let kept = (!kept_matches(entry.kept_raw)).then(|| entry.kept.clone());
                 return Some(SharedHit {
                     heap: Arc::clone(heap),
                     at: entry.at,
                     twin: entry.twin,
                     stride_word: entry.stride_word,
                     tag_info: entry.tag_info,
-                    kept: entry.kept.clone(),
+                    kept,
+                    kept_raw: entry.kept_raw,
+                    stale: entry.stale.clone(),
+                    generation: entry_gen,
+                    is_tex,
                     listed,
                     view,
                 });
@@ -389,8 +461,11 @@ impl SharedViewPool {
             } else {
                 &mut guard.buffers
             };
-            if let Some((heap, entry)) = part.get(cur_gen, &key) {
+            if let Some((heap, entry)) = part.get(cur_gen, &key).filter(|(_, e)| !e.is_stale()) {
                 LIST_VIEW_STATS[0].fetch_add(1, Ordering::Relaxed);
+                if is_tex && entry.last_frame.load(Ordering::Relaxed) != cur_frame {
+                    entry.last_frame.store(cur_frame, Ordering::Relaxed);
+                }
                 let listed = cached_listed.unwrap_or(Listed {
                     kind: entry.kind,
                     texture: entry.texture,
@@ -398,13 +473,18 @@ impl SharedViewPool {
                     tabled: None,
                 });
                 let view = need_view(listed).then(|| entry.view.clone());
+                let kept = (!kept_matches(entry.kept_raw)).then(|| entry.kept.clone());
                 return Some(SharedHit {
                     heap: Arc::clone(heap),
                     at: entry.at,
                     twin: entry.twin,
                     stride_word: entry.stride_word,
                     tag_info: entry.tag_info,
-                    kept: entry.kept.clone(),
+                    kept,
+                    kept_raw: entry.kept_raw,
+                    stale: entry.stale.clone(),
+                    generation: cur_gen,
+                    is_tex,
                     listed,
                     view,
                 });
@@ -413,9 +493,11 @@ impl SharedViewPool {
                 part.reserve(cur_gen, SharedHeap::new)?;
             if gen_flushed {
                 LIST_VIEW_STATS[if is_tex { 3 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+                bump_l1_epoch();
             }
             if cap_flushed {
                 LIST_VIEW_STATS[if is_tex { 5 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+                bump_l1_epoch();
             }
             (heap, pair)
         };
@@ -427,7 +509,9 @@ impl SharedViewPool {
         let twin = twinned(&view);
         let slot_main = heap.slot(at);
         let slot_twin = heap.slot(at + 1);
-        let kept = make_twinned_cpu(&view, slot_main, twin.then_some(slot_twin))?;
+        let (kept, stale) =
+            make_twinned_cpu_with_stale(&view, slot_main, twin.then_some(slot_twin))?;
+        let kept_raw = kept.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
         let stride_word = view_stride_word(&view);
         let tag_info = view_tag_info(&view);
         let kind = crate::draw::view_kind(&view);
@@ -438,10 +522,11 @@ impl SharedViewPool {
             tabled: None,
         });
         let ret_view = need_view(listed).then(|| view.clone());
-        let ret_kept = kept.clone();
+        let ret_kept = (!kept_matches(kept_raw)).then(|| kept.clone());
+        let ret_stale = stale.clone();
 
         // Step 3 (short write lock): publish into the shard map so all other
-        // recording threads hit immediately.
+        // recording threads hit immediately (replacing any stale texture entry).
         {
             let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
             let part = if is_tex {
@@ -449,7 +534,7 @@ impl SharedViewPool {
             } else {
                 &mut guard.buffers
             };
-            part.publish(
+            part.publish_or_replace(
                 cur_gen,
                 &heap,
                 key,
@@ -460,9 +545,13 @@ impl SharedViewPool {
                     stride_word,
                     tag_info,
                     kept,
+                    kept_raw,
+                    stale,
+                    last_frame: AtomicU64::new(cur_frame),
                     kind,
                     texture: is_tex,
                 },
+                SharedEntry::is_stale,
             );
         }
 
@@ -473,33 +562,82 @@ impl SharedViewPool {
             stride_word,
             tag_info,
             kept: ret_kept,
+            kept_raw,
+            stale: ret_stale,
+            generation: cur_gen,
+            is_tex,
             listed,
             view: ret_view,
         })
     }
 
     /// Sweeps idle shards when `buffer_views_gen()` or `host_views_gen()` has
-    /// advanced so evicted `ID3D12Resource` COM references are released promptly.
+    /// advanced, prunes individual stale textures without flushing live ones,
+    /// and periodically releases COM refs of textures untouched for >120 frames
+    /// so `resource::let_go_idle` can evict idle textures seamlessly.
     pub(super) fn sweep_if_stale(&self) {
         static LAST_BGEN: AtomicU64 = AtomicU64::new(0);
         static LAST_TGEN: AtomicU64 = AtomicU64::new(0);
+        static LAST_STALE: AtomicU64 = AtomicU64::new(0);
+        static LAST_IDLE_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
+
         let bgen = crate::shadow::buffer_views_gen();
         let tgen = crate::resource::host_views_gen();
+        let stale_ev = crate::resource::stale_texture_events();
+        let cur_frame = crate::frame::current();
+
         let b_changed = LAST_BGEN.load(Ordering::Relaxed) != bgen;
         let t_changed = LAST_TGEN.load(Ordering::Relaxed) != tgen;
-        if !b_changed && !t_changed {
+        let stale_changed = LAST_STALE.load(Ordering::Relaxed) != stale_ev;
+        let idle_due = cur_frame.saturating_sub(LAST_IDLE_SWEEP_FRAME.load(Ordering::Relaxed)) >= 30;
+
+        if !b_changed && !t_changed && !stale_changed && !idle_due {
             return;
         }
-        LAST_BGEN.store(bgen, Ordering::Relaxed);
-        LAST_TGEN.store(tgen, Ordering::Relaxed);
+        if b_changed {
+            LAST_BGEN.store(bgen, Ordering::Relaxed);
+        }
+        if t_changed {
+            LAST_TGEN.store(tgen, Ordering::Relaxed);
+        }
+        if stale_changed {
+            LAST_STALE.store(stale_ev, Ordering::Relaxed);
+        }
+        if idle_due {
+            LAST_IDLE_SWEEP_FRAME.store(cur_frame, Ordering::Relaxed);
+        }
+
+        let mut pruned_any = false;
         for shard in &self.shards {
             let mut guard = shard.0.write().unwrap_or_else(|e| e.into_inner());
             if b_changed && guard.buffers.sync_gen(bgen) {
                 LIST_VIEW_STATS[2].fetch_add(1, Ordering::Relaxed);
+                pruned_any = true;
             }
             if t_changed && guard.textures.sync_gen(tgen) {
                 LIST_VIEW_STATS[3].fetch_add(1, Ordering::Relaxed);
+                pruned_any = true;
+            } else if (stale_changed || idle_due) && !guard.textures.map.is_empty() {
+                let before = guard.textures.map.len();
+                guard.textures.map.retain(|_, e| {
+                    if e.is_stale() {
+                        return false;
+                    }
+                    if idle_due {
+                        let used = e.last_frame.load(Ordering::Relaxed);
+                        if cur_frame.saturating_sub(used) > Self::IDLE_TEXTURE_FRAMES {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if guard.textures.map.len() < before {
+                    pruned_any = true;
+                }
             }
+        }
+        if pruned_any {
+            bump_l1_epoch();
         }
     }
 }
@@ -510,6 +648,166 @@ pub(crate) fn sweep_shared_views() {
     if list_views() && list_views_persist() && shared_list_views() {
         SharedViewPool::global().sweep_if_stale();
     }
+}
+
+// ============================================================================
+// Thread-local direct-mapped lock-free L1 view cache (Phase G3)
+// ============================================================================
+
+/// Whether `make_listed_into` checks a lock-free thread-local 1024-entry L1
+/// cache before taking a `SharedViewPool` shard read lock
+/// (`VICTORY_LIST_VIEWS_L1=0` disables).
+pub(super) fn list_views_l1() -> bool {
+    crate::toggled!("VICTORY_LIST_VIEWS_L1")
+}
+
+pub(super) struct L1Entry {
+    pub(super) key: ListViewKey,
+    pub(super) generation: u64,
+    pub(super) is_tex: bool,
+    pub(super) stale: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) heap: Option<Arc<SharedHeap>>,
+    pub(super) slot_main: D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub(super) slot_twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub(super) twin: bool,
+    pub(super) stride_word: u32,
+    pub(super) tag_info: [u32; 2],
+    pub(super) kept_raw: usize,
+    pub(super) recording: u64,
+    pub(super) listed: Listed,
+}
+
+impl L1Entry {
+    fn empty() -> Self {
+        Self {
+            key: ListViewKey([0; 3]),
+            generation: 0,
+            is_tex: false,
+            stale: None,
+            heap: None,
+            slot_main: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 },
+            slot_twin: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 },
+            twin: false,
+            stride_word: 0,
+            tag_info: [0; 2],
+            kept_raw: 0,
+            recording: 0,
+            listed: Listed {
+                kind: None,
+                texture: false,
+                ready: (0, 0, false),
+                tabled: None,
+            },
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_stale(&self) -> bool {
+        self.stale
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+    }
+}
+
+pub(super) struct ThreadViewL1 {
+    epoch: u64,
+    slots: Box<[L1Entry]>,
+}
+
+impl ThreadViewL1 {
+    const SIZE: usize = 1024;
+
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(Self::SIZE);
+        for _ in 0..Self::SIZE {
+            slots.push(L1Entry::empty());
+        }
+        Self {
+            epoch: 0,
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn slot_index(key: ListViewKey) -> usize {
+        let mixed = key.0[1].wrapping_mul(0x9E37_79B1) ^ key.0[2].rotate_left(13);
+        (mixed as usize) & (Self::SIZE - 1)
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self) {
+        let cur = L1_EPOCH.load(Ordering::Acquire);
+        if self.epoch != cur {
+            for s in self.slots.iter_mut() {
+                s.heap = None;
+                s.stale = None;
+                s.key = ListViewKey([0; 3]);
+            }
+            self.epoch = cur;
+        }
+    }
+
+    /// Lock-free L1 lookup. Returns `Some(&mut L1Entry)` only if valid for the
+    /// current buffer/texture generation and not individually marked stale.
+    #[inline]
+    pub(super) fn lookup(
+        &mut self,
+        key: ListViewKey,
+        recording: u64,
+        bgen: u64,
+        tgen: u64,
+    ) -> Option<&mut L1Entry> {
+        self.sync_epoch();
+        let slot = &mut self.slots[Self::slot_index(key)];
+        if slot.key != key || slot.heap.is_none() {
+            return None;
+        }
+        let expected_gen = if slot.is_tex { tgen } else { bgen };
+        if slot.generation != expected_gen || slot.is_stale() {
+            slot.heap = None;
+            slot.stale = None;
+            slot.key = ListViewKey([0; 3]);
+            return None;
+        }
+        if slot.recording != recording {
+            slot.recording = recording;
+            slot.listed.ready = (0, 0, false);
+            slot.listed.tabled = None;
+        }
+        Some(slot)
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: ListViewKey, recording: u64, hit: &SharedHit) {
+        self.sync_epoch();
+        let slot = &mut self.slots[Self::slot_index(key)];
+        slot.key = key;
+        slot.generation = hit.generation;
+        slot.is_tex = hit.is_tex;
+        slot.stale = hit.stale.clone();
+        slot.heap = Some(Arc::clone(&hit.heap));
+        slot.slot_main = hit.heap.slot(hit.at);
+        slot.slot_twin = hit.heap.slot(hit.at + 1);
+        slot.twin = hit.twin;
+        slot.stride_word = hit.stride_word;
+        slot.tag_info = hit.tag_info;
+        slot.kept_raw = hit.kept_raw;
+        slot.recording = recording;
+        slot.listed = hit.listed;
+    }
+
+    #[inline]
+    pub(super) fn note_listed(&mut self, recording: u64, key: ListViewKey, listed: Listed) {
+        let slot = &mut self.slots[Self::slot_index(key)];
+        if slot.key == key && slot.recording == recording {
+            slot.listed = listed;
+        }
+    }
+}
+
+thread_local! {
+    pub(super) static THREAD_VIEW_L1: std::cell::RefCell<ThreadViewL1> =
+        std::cell::RefCell::new(ThreadViewL1::new());
 }
 
 /// Thread-local per-recording `Listed` metadata cache paired with
@@ -639,8 +937,14 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     if list_views_persist() && shared_list_views() {
+        let key = ListViewKey(words);
+        if list_views_l1() {
+            THREAD_VIEW_L1.with(|l1| {
+                l1.borrow_mut().note_listed(recording, key, listed);
+            });
+        }
         THREAD_LISTED.with(|tl| {
-            tl.borrow_mut().note(recording, ListViewKey(words), listed);
+            tl.borrow_mut().note(recording, key, listed);
         });
         return;
     }

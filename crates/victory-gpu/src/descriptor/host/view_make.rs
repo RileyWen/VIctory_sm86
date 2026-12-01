@@ -588,7 +588,7 @@ pub(super) fn make_twinned(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
     let cpu_src = staged(false, 0).is_some_and(|s| s.ptr == at.ptr);
-    make_twinned_with_src(view, at, twin, cpu_src)
+    make_twinned_with_src(view, at, twin, cpu_src, None)
 }
 
 /// As [`make_twinned`], when `at` is known to live in a non-shader-visible CPU
@@ -599,7 +599,20 @@ pub(super) fn make_twinned_cpu(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    make_twinned_with_src(view, at, twin, true)
+    make_twinned_with_src(view, at, twin, true, None)
+}
+
+/// As [`make_twinned_cpu`], also returning the exact `HostTexture::stale` flag
+/// for texture views so [`SharedViewPool`] can invalidate stale textures
+/// individually without flushing all 16 shards.
+pub(super) fn make_twinned_cpu_with_stale(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)> {
+    let mut stale = None;
+    let kept = make_twinned_with_src(view, at, twin, true, Some(&mut stale))?;
+    Some((kept, stale))
 }
 
 fn make_twinned_with_src(
@@ -607,6 +620,7 @@ fn make_twinned_with_src(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     cpu_src: bool,
+    stale_out: Option<&mut Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -715,6 +729,9 @@ fn make_twinned_with_src(
                         at,
                     )
                 };
+                if let Some(out) = stale_out {
+                    *out = Some(std::sync::Arc::clone(&copy.stale));
+                }
                 Some(Some(texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -726,7 +743,7 @@ fn make_twinned_with_src(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(copy) = crate::resource::host_copy(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
                         buffer_uav(data as u64, len, uav_desc(desc), at, twin, cpu_src)
@@ -734,6 +751,7 @@ fn make_twinned_with_src(
                     _ => None,
                 };
             };
+            let texture = &copy.texture;
             // The first such views of depth textures are logged as the
             // title describes them (format, dimension, then mip, slices and
             // plane): they say which planes shaders write, and as what.
@@ -777,6 +795,9 @@ fn make_twinned_with_src(
                     at,
                 )
             };
+            if let Some(out) = stale_out {
+                *out = Some(std::sync::Arc::clone(&copy.stale));
+            }
             Some(Some(texture.clone()))
         }
         View::Sampler(words) => {
@@ -798,7 +819,7 @@ fn make_twinned_with_src(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make_twinned_with_src(&view, at, None, cpu_src, stale_out);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {

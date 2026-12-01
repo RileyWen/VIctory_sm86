@@ -12,10 +12,19 @@ pub(super) fn raw_view_clamp() -> bool {
 /// Reusable per-table batch of queued descriptor copies (`ListViews` /
 /// `SharedViewPool` -> dynamic heap slots) and replaced COM resources to
 /// retire under a single `RETIRED` lock.
+///
+/// Main descriptors and raw-twin descriptors are collected separately so
+/// consecutive destination slots (`first..first+n` and `raw+first..raw+first+n`)
+/// collapse into 1–2 contiguous destination ranges in `CopyDescriptors` instead
+/// of `2*n` scattered single-descriptor ranges.
 #[derive(Default)]
 pub(crate) struct TableBatch {
     pub(super) dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     pub(super) srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub(super) twin_dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub(super) twin_srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub(super) dst_ranges: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub(super) dst_sizes: Vec<u32>,
     pub(super) pinned: Vec<std::sync::Arc<SharedHeap>>,
     pub(super) retired: Vec<ID3D12Resource>,
 }
@@ -25,10 +34,45 @@ thread_local! {
         std::cell::RefCell::new(TableBatch {
             dsts: Vec::new(),
             srcs: Vec::new(),
+            twin_dsts: Vec::new(),
+            twin_srcs: Vec::new(),
+            dst_ranges: Vec::new(),
+            dst_sizes: Vec::new(),
             pinned: Vec::new(),
             retired: Vec::new(),
         })
     };
+}
+
+/// Appends contiguous destination runs from `dsts` (stepped by `step` bytes)
+/// into `(ranges, sizes)` so `ID3D12Device::CopyDescriptors` processes one
+/// contiguous destination span per run instead of one range per descriptor.
+pub(super) fn pack_contiguous_dsts(
+    dsts: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+    step: usize,
+    ranges: &mut Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    sizes: &mut Vec<u32>,
+) {
+    if dsts.is_empty() {
+        return;
+    }
+    let mut start = dsts[0];
+    let mut prev_ptr = start.ptr;
+    let mut len = 1u32;
+    for &h in &dsts[1..] {
+        if step > 0 && h.ptr == prev_ptr.wrapping_add(step) {
+            prev_ptr = h.ptr;
+            len += 1;
+        } else {
+            ranges.push(start);
+            sizes.push(len);
+            start = h;
+            prev_ptr = h.ptr;
+            len = 1;
+        }
+    }
+    ranges.push(start);
+    sizes.push(len);
 }
 
 impl TableBatch {
@@ -55,11 +99,16 @@ impl TableBatch {
     pub(crate) fn give_back(mut self) {
         self.dsts.clear();
         self.srcs.clear();
+        self.twin_dsts.clear();
+        self.twin_srcs.clear();
+        self.dst_ranges.clear();
+        self.dst_sizes.clear();
         self.pinned.clear();
         self.retired.clear();
         let _ = SPARE_TABLE_BATCH.try_with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut() {
                 if self.dsts.capacity() <= 2048
+                    && self.twin_dsts.capacity() <= 2048
                     && self.retired.capacity() <= 2048
                     && self.pinned.capacity() <= 64
                 {

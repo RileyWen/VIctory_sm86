@@ -1277,6 +1277,10 @@ pub(crate) struct HostTexture {
     pub(crate) base: u32,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
+    /// Set to `true` when this host texture copy is replaced, evicted, or its
+    /// owning title resource is dropped so `SharedViewPool` invalidates only
+    /// views referencing this specific copy instead of flushing all 16 shards.
+    pub(crate) stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
@@ -1472,16 +1476,35 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
-        bump_host_views_gen();
+        mark_host_texture_stale(&old.0);
+        if !fine_texture_invalidation() {
+            bump_host_views_gen();
+        }
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
 
-/// Monotonic generation counter bumped whenever any host texture copy is
-/// replaced, evicted, released, or swept, so persistent descriptor caches
-/// (`ListViews`) drop stale texture descriptors and release pinned COM refs.
+/// Whether texture descriptor caches (`SharedViewPool`) use per-`HostTexture`
+/// `stale` invalidation instead of globally bumping `HOST_VIEWS_GEN` on every
+/// single texture drop/eviction/replacement (`VICTORY_VIEW_CACHE_FINE_INVAL=0`
+/// restores global 16-shard invalidation).
+#[cfg(windows)]
+pub(crate) fn fine_texture_invalidation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_CACHE_FINE_INVAL").is_none_or(|v| v != "0"))
+}
+
+/// Monotonic generation counter bumped whenever a global texture-descriptor
+/// invalidation is requested (or on every replacement when
+/// `VICTORY_VIEW_CACHE_FINE_INVAL=0`).
 #[cfg(windows)]
 static HOST_VIEWS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic counter bumped whenever any individual `HostTexture` is marked
+/// stale so end-of-frame `sweep_shared_views` prunes dead entries without
+/// flushing live texture descriptors.
+#[cfg(windows)]
+static STALE_TEXTURE_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(windows)]
 #[inline]
@@ -1493,6 +1516,19 @@ pub(crate) fn host_views_gen() -> u64 {
 #[inline]
 pub(crate) fn bump_host_views_gen() {
     HOST_VIEWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn stale_texture_events() -> u64 {
+    STALE_TEXTURE_EVENTS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+#[inline]
+fn mark_host_texture_stale(host: &HostTexture) {
+    host.stale.store(true, std::sync::atomic::Ordering::Release);
+    STALE_TEXTURE_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -2492,6 +2528,7 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            mark_host_texture_stale(&host);
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2503,7 +2540,7 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
-    if went > 0 {
+    if went > 0 && !fine_texture_invalidation() {
         bump_host_views_gen();
     }
     // The table of textures is let go first: `slot_evict` takes it itself,
@@ -2741,6 +2778,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         };
         match gone {
             Some((host, _)) => {
+                mark_host_texture_stale(&host);
                 r.host.gone.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2758,7 +2796,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             }
         }
     }
-    if n > 0 {
+    if n > 0 && !fine_texture_invalidation() {
         bump_host_views_gen();
     }
     drop(all);
@@ -2925,6 +2963,7 @@ impl HostTexture {
             tiled: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
+            stale: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
@@ -2950,6 +2989,7 @@ impl HostTexture {
             tiled: Some(tiled),
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            stale: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
@@ -3382,8 +3422,11 @@ impl Drop for Resource {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if made.is_some() {
-            bump_host_views_gen();
+        if let Some((host, _)) = &made {
+            mark_host_texture_stale(host);
+            if !fine_texture_invalidation() {
+                bump_host_views_gen();
+            }
         }
         #[cfg(feature = "diagnostics")]
         if made

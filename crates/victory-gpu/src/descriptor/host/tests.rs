@@ -1619,4 +1619,101 @@ mod bake_flip_tests {
         // Switching recording lazily resets per-recording state.
         assert!(tl.get(11, k).is_none());
     }
+
+    #[test]
+    fn phase_g_pack_contiguous_dsts_merges_runs() {
+        let step = 32usize;
+        let h = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1000 + i * step };
+        let mut ranges = Vec::new();
+        let mut sizes = Vec::new();
+        // Empty input produces nothing.
+        pack_contiguous_dsts(&[], step, &mut ranges, &mut sizes);
+        assert!(ranges.is_empty() && sizes.is_empty());
+
+        // Main contiguous run [0, 1, 2, 3], gap to [10, 11], then singleton [20].
+        let main_dsts = [h(0), h(1), h(2), h(3), h(10), h(11), h(20)];
+        pack_contiguous_dsts(&main_dsts, step, &mut ranges, &mut sizes);
+        // Append twin contiguous run [100, 101, 102] into the same batch.
+        let twin_dsts = [h(100), h(101), h(102)];
+        pack_contiguous_dsts(&twin_dsts, step, &mut ranges, &mut sizes);
+
+        let got: Vec<(usize, u32)> = ranges.iter().map(|r| r.ptr).zip(sizes.iter().copied()).collect();
+        assert_eq!(
+            got,
+            vec![
+                (h(0).ptr, 4),
+                (h(10).ptr, 2),
+                (h(20).ptr, 1),
+                (h(100).ptr, 3),
+            ]
+        );
+        assert_eq!(sizes.iter().sum::<u32>() as usize, main_dsts.len() + twin_dsts.len());
+    }
+
+    #[test]
+    fn phase_g_fine_stale_replaces_dead_entry_without_flushing_live() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MockEntry {
+            slot: u32,
+            stale: Arc<AtomicBool>,
+        }
+        impl MockEntry {
+            fn is_stale(&self) -> bool {
+                self.stale.load(Ordering::Acquire)
+            }
+        }
+
+        let mut part = SharedPartition::<u32, MockEntry>::new(1, 16);
+        let k_live = ListViewKey([1, 10, 1]);
+        let k_dead = ListViewKey([1, 20, 1]);
+        let s_live = Arc::new(AtomicBool::new(false));
+        let s_dead = Arc::new(AtomicBool::new(false));
+
+        let (heap, p0, _, _) = part.reserve(1, |_| Some(77)).unwrap();
+        assert!(part.publish_or_replace(
+            1,
+            &heap,
+            k_live,
+            MockEntry { slot: p0, stale: Arc::clone(&s_live) },
+            MockEntry::is_stale,
+        ));
+        let (heap2, p1, _, _) = part.reserve(1, |_| Some(77)).unwrap();
+        assert!(Arc::ptr_eq(&heap, &heap2));
+        assert!(part.publish_or_replace(
+            1,
+            &heap2,
+            k_dead,
+            MockEntry { slot: p1, stale: Arc::clone(&s_dead) },
+            MockEntry::is_stale,
+        ));
+
+        // Mark ONLY `k_dead` stale (no global generation bump!).
+        s_dead.store(true, Ordering::Release);
+        assert!(!part.get(1, &k_live).unwrap().1.is_stale());
+        assert!(part.get(1, &k_dead).unwrap().1.is_stale());
+
+        // Rebuilding `k_dead` overwrites its map entry in place while `k_live` stays intact.
+        let s_rebuilt = Arc::new(AtomicBool::new(false));
+        let (heap3, p2, gen_f, cap_f) = part.reserve(1, |_| Some(77)).unwrap();
+        assert!(!gen_f && !cap_f);
+        assert!(Arc::ptr_eq(&heap, &heap3));
+        assert!(part.publish_or_replace(
+            1,
+            &heap3,
+            k_dead,
+            MockEntry { slot: p2, stale: Arc::clone(&s_rebuilt) },
+            MockEntry::is_stale,
+        ));
+        assert_eq!(part.get(1, &k_dead).unwrap().1.slot, p2);
+        assert!(!part.get(1, &k_dead).unwrap().1.is_stale());
+        assert_eq!(part.get(1, &k_live).unwrap().1.slot, p0);
+
+        // Pruning stale entries drops only dead ones without touching live ones.
+        s_rebuilt.store(true, Ordering::Release);
+        part.map.retain(|_, e| !e.is_stale());
+        assert!(part.get(1, &k_dead).is_none());
+        assert!(part.get(1, &k_live).is_some());
+    }
 }
