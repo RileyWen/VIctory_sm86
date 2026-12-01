@@ -1253,7 +1253,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    mapped_buffer(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -1342,7 +1342,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    mapped_buffer(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -1394,7 +1394,9 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made
+            .and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b)))
+            .and_then(|()| mapped_buffer(&self.device));
         match made {
             Ok(()) => buffer,
             Err(e) => {

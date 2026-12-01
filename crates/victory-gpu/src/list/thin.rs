@@ -300,15 +300,33 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let default_threads = std::thread::available_parallelism()
-        .map_or(6usize, |n| (n.get() / 2).clamp(2, 8));
+    let cpus = std::thread::available_parallelism().map_or(12usize, |n| n.get());
+    // On <=12 logical CPUs (6-core), cap THIN to 4 workers at BELOW_NORMAL priority
+    // so background command-list translation never starves real-time audio or
+    // `victory-submit` (`VICTORY_THIN_THREADS` / `VICTORY_THIN_PRIORITY` override).
+    let default_threads = if cpus <= 12 {
+        (cpus / 3).clamp(2, 4)
+    } else {
+        (cpus / 2).clamp(2, 8)
+    };
     let threads = std::env::var("VICTORY_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default_threads)
         .clamp(1, 32);
+    let default_prio = if cpus <= 12 { -1 } else { 0 };
+    let priority = std::env::var("VICTORY_THIN_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(default_prio, |p| p.clamp(-2, 2));
     for i in 0..threads {
         let worker = move || {
+            #[cfg(windows)]
+            if priority != 0 {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+            }
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
@@ -330,7 +348,11 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(
+        threads,
+        priority,
+        "list calls are written down and translated by threads of ours (VICTORY_THIN=1)"
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left

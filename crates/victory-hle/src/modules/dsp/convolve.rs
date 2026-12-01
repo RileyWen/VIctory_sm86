@@ -156,10 +156,7 @@ impl Convolver {
             let h = k * B;
             let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
             let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
-            for bin in 0..B {
-                yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
-            }
+            accumulate_complex(&mut yr[..B], &mut yi[..B], xr, xi, hr, hi);
         }
         // the spectrum of a real signal: the upper half mirrors the lower (Nyquist bin stays 0)
         for bin in 1..B {
@@ -172,6 +169,78 @@ impl Convolver {
         for (o, &v) in output.iter_mut().zip(&yr[B..]) {
             *o = v * scale;
         }
+    }
+}
+
+/// Accumulates `yr[i] += xr[i]*hr[i] - xi[i]*hi[i]` and
+/// `yi[i] += xr[i]*hi[i] + xi[i]*hr[i]` across `B = 1024` frequency bins,
+/// using AVX2+FMA (8 bins/iteration) when available.
+#[inline]
+fn accumulate_complex(
+    yr: &mut [f32],
+    yi: &mut [f32],
+    xr: &[f32],
+    xi: &[f32],
+    hr: &[f32],
+    hi: &[f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA support verified above; all slices have length `B` (multiple of 8).
+        unsafe { accumulate_complex_avx2(yr, yi, xr, xi, hr, hi) };
+        return;
+    }
+    accumulate_complex_scalar(yr, yi, xr, xi, hr, hi);
+}
+
+#[inline]
+fn accumulate_complex_scalar(
+    yr: &mut [f32],
+    yi: &mut [f32],
+    xr: &[f32],
+    xi: &[f32],
+    hr: &[f32],
+    hi: &[f32],
+) {
+    for bin in 0..yr.len() {
+        yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+        yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_complex_avx2(
+    yr: &mut [f32],
+    yi: &mut [f32],
+    xr: &[f32],
+    xi: &[f32],
+    hr: &[f32],
+    hi: &[f32],
+) {
+    use std::arch::x86_64::*;
+    let len = yr.len();
+    debug_assert_eq!(len % 8, 0);
+    let mut i = 0usize;
+    while i < len {
+        // SAFETY: `i + 8 <= len` for all 6 slices of length `B`.
+        unsafe {
+            let v_xr = _mm256_loadu_ps(xr.as_ptr().add(i));
+            let v_xi = _mm256_loadu_ps(xi.as_ptr().add(i));
+            let v_hr = _mm256_loadu_ps(hr.as_ptr().add(i));
+            let v_hi = _mm256_loadu_ps(hi.as_ptr().add(i));
+            let v_yr = _mm256_loadu_ps(yr.as_ptr().add(i));
+            let v_yi = _mm256_loadu_ps(yi.as_ptr().add(i));
+
+            // yr += xr * hr - xi * hi
+            let nr = _mm256_fnmadd_ps(v_xi, v_hi, _mm256_fmadd_ps(v_xr, v_hr, v_yr));
+            // yi += xr * hi + xi * hr
+            let ni = _mm256_fmadd_ps(v_xi, v_hr, _mm256_fmadd_ps(v_xr, v_hi, v_yi));
+
+            _mm256_storeu_ps(yr.as_mut_ptr().add(i), nr);
+            _mm256_storeu_ps(yi.as_mut_ptr().add(i), ni);
+        }
+        i += 8;
     }
 }
 
@@ -228,5 +297,23 @@ mod tests {
             c.process(&[0.0; B], &mut out, 1.0);
         }
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn complex_accumulate_matches_scalar() {
+        let xr: Vec<f32> = (0..B).map(|i| ((i * 17 % 97) as f32 - 48.0) * 0.03).collect();
+        let xi: Vec<f32> = (0..B).map(|i| ((i * 23 % 89) as f32 - 44.0) * 0.03).collect();
+        let hr: Vec<f32> = (0..B).map(|i| ((i * 31 % 83) as f32 - 41.0) * 0.02).collect();
+        let hi: Vec<f32> = (0..B).map(|i| ((i * 41 % 79) as f32 - 39.0) * 0.02).collect();
+        let mut yr_fast = vec![0.125f32; B];
+        let mut yi_fast = vec![-0.25f32; B];
+        let mut yr_ref = yr_fast.clone();
+        let mut yi_ref = yi_fast.clone();
+        accumulate_complex(&mut yr_fast, &mut yi_fast, &xr, &xi, &hr, &hi);
+        accumulate_complex_scalar(&mut yr_ref, &mut yi_ref, &xr, &xi, &hr, &hi);
+        for bin in 0..B {
+            assert!((yr_fast[bin] - yr_ref[bin]).abs() < 1e-5, "re bin {bin}: {} vs {}", yr_fast[bin], yr_ref[bin]);
+            assert!((yi_fast[bin] - yi_ref[bin]).abs() < 1e-5, "im bin {bin}: {} vs {}", yi_fast[bin], yi_ref[bin]);
+        }
     }
 }

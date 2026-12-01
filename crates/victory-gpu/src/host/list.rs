@@ -1949,20 +1949,47 @@ impl HostList {
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
     pub(super) fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+        #[derive(Default)]
+        struct PreludeScratch {
+            syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+            to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+            barriers: Vec<D3D12_RESOURCE_BARRIER>,
+            aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+            copying: ByCopy<u32>,
+        }
+        thread_local! {
+            static SCRATCH: std::cell::Cell<PreludeScratch> = const {
+                std::cell::Cell::new(PreludeScratch {
+                    syncs: Vec::new(),
+                    to_copy: Vec::new(),
+                    barriers: Vec::new(),
+                    aliasing: Vec::new(),
+                    copying: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+                })
+            };
+        }
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if states.is_empty() && twins.is_empty() && uploads.is_empty() {
+            return None;
+        }
+        let mut s = SCRATCH.take();
+        s.syncs.clear();
+        s.to_copy.clear();
+        s.barriers.clear();
+        s.aliasing.clear();
+        s.copying.clear();
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
-        let mut syncs = Vec::new();
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
             let mut behind = [real & 1 != 0, real & 2 != 0];
             for side in [0, 1] {
                 if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                    s.syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
                     behind = [false; 2];
                 }
             }
@@ -1974,10 +2001,7 @@ impl HostList {
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
-        let mut to_copy = Vec::new();
-        let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
+        for (depth, twin, colour) in &s.syncs {
             let (from, to) = if *colour {
                 (depth, &twin.colour)
             } else {
@@ -1986,15 +2010,15 @@ impl HostList {
             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
                 let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
+                s.copying.insert(key, state);
                 if real != state {
-                    to_copy.push(transition(
+                    s.to_copy.push(transition(
                         &texture.texture,
                         host_state(real),
                         host_state(state),
                     ));
                     if !states.contains_key(&key) {
-                        barriers.push(transition(
+                        s.barriers.push(transition(
                             &texture.texture,
                             host_state(state),
                             host_state(real),
@@ -2006,7 +2030,6 @@ impl HostList {
         // The uploads decided at submission: each host copy to the copy
         // destination state, and from there to the state the list starts
         // with (back to its real state if the list does not use it).
-        let mut aliasing = Vec::new();
         for (upload, first_upload) in uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
@@ -2014,7 +2037,7 @@ impl HostList {
             // card holds of that one is done with before the first upload
             // into this one.
             if crate::pool::on() && *first_upload {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
+                s.aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -2026,22 +2049,26 @@ impl HostList {
                     },
                 });
             }
-            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            let real = s.copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
             if real != COPY_DEST {
-                to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                s.to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
                 if !states.contains_key(&key) {
-                    barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                    s.barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
                 }
             }
-            copying.insert(key, COPY_DEST);
+            s.copying.insert(key, COPY_DEST);
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+        let has_copying = !s.copying.is_empty();
+        for (key, (first, last, copy)) in states.iter() {
             let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+            let real = if has_copying { s.copying.get(key).copied().unwrap_or(real) } else { real };
+            if real != *first {
+                s.barriers.push(transition(&copy.texture, host_state(real), host_state(*first)));
+            }
+        }
+        if s.barriers.is_empty() && s.syncs.is_empty() && uploads.is_empty() {
+            s.syncs.clear();
+            SCRATCH.set(s);
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -2050,6 +2077,8 @@ impl HostList {
             *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms(), false)));
         }
         let Some(((allocator, list), made, already_open)) = held.as_mut() else {
+            s.syncs.clear();
+            SCRATCH.set(s);
             fail(format_args!("no host list for a state prelude"));
         };
         let was_open = std::mem::replace(already_open, false);
@@ -2071,24 +2100,27 @@ impl HostList {
                 (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| list.Reset(allocator, None))
             })
             .and_then(|()| {
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
+                if !s.aliasing.is_empty() {
+                    list.ResourceBarrier(&s.aliasing);
                 }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
+                if !s.to_copy.is_empty() {
+                    list.ResourceBarrier(&s.to_copy);
                 }
-                for (depth, twin, colour) in &syncs {
+                for (depth, twin, colour) in &s.syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 for (upload, _) in uploads {
                     upload.record(list);
                 }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                if !s.barriers.is_empty() {
+                    list.ResourceBarrier(&s.barriers);
                 }
                 list.Close()
             })
         };
+        // Release `Arc` references held in `syncs` before returning scratch to TLS.
+        s.syncs.clear();
+        SCRATCH.set(s);
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -2712,15 +2744,18 @@ impl HostList {
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
     pub(super) fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
-        let waiting = self.deferred().prelude_uploads.clone();
-        if waiting.is_empty() {
+        if self.deferred().prelude_uploads.is_empty() {
             return Vec::new();
         }
         batch.refresh_textures();
-        waiting
-            .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
-            .collect()
+        let d = self.deferred();
+        let mut out = Vec::new();
+        for upload in &d.prelude_uploads {
+            if let Some(first) = upload.finish_refresh() {
+                out.push((upload.clone(), first));
+            }
+        }
+        out
     }
 
     /// A copy source owned exclusively by this list until reset after its

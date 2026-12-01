@@ -241,6 +241,65 @@ impl CardPlan {
     }
 }
 
+/// Whether untagged shaders in a joined submission are isolated to only the
+/// `Shadow` buffers declared as `Step::GpuWrite` on untagged lists (plus any
+/// conservatively tracked `picked` ranges), instead of forcing legacy
+/// `card_pass` comparison for every buffer in the entire submission.
+/// Set `VICTORY_WRITE_TAG_ISOLATE=0` to restore submission-wide fallback.
+pub(super) fn isolate_untagged_writes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WRITE_TAG_ISOLATE").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Collects the set of `Shadow` pointer identities that may be written by an
+/// untagged shader in `runs`. When `isolate` is false, only reports whether
+/// any list in `runs` had an untagged write without scanning deferred steps.
+fn collect_untagged_shadows(
+    runs: &[&HostList],
+    picked_written: &[crate::picked::Range],
+    looked: &[&crate::picked::Range],
+    isolate: bool,
+) -> (bool, Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>>) {
+    use std::sync::Arc;
+    let mut any_untagged = false;
+    let mut set: Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>> = None;
+    for &list in runs {
+        if !list.has_untagged_write() {
+            continue;
+        }
+        any_untagged = true;
+        if !isolate {
+            return (true, None);
+        }
+        let deferred = list.deferred();
+        let untagged = set.get_or_insert_with(Default::default);
+        for step in &deferred.copies {
+            if let Step::GpuWrite(shadow, _, _) = step {
+                untagged.insert(Arc::as_ptr(shadow) as usize);
+            }
+        }
+    }
+    if any_untagged && isolate {
+        if !picked_written.is_empty() || !looked.is_empty() {
+            let untagged = set.get_or_insert_with(Default::default);
+            for (shadow, _, _) in picked_written {
+                untagged.insert(Arc::as_ptr(shadow) as usize);
+            }
+            for (shadow, _, _) in looked {
+                untagged.insert(Arc::as_ptr(shadow) as usize);
+            }
+        }
+    }
+    (any_untagged, set)
+}
+
+#[inline]
+fn range_tag_decision(skip_compare: bool, tag_min_stamp: u32, raw_tag_base: u32, is_untagged: bool) -> (u32, bool) {
+    let tag_base = if tag_min_stamp != 0 && !is_untagged { raw_tag_base } else { 0 };
+    let use_tag_only = skip_compare && tag_base != 0;
+    (tag_base, use_tag_only)
+}
+
 /// What a submission does for copies in the card's memory.
 pub(super) struct CardPlan {
     pub(super) ranges: Vec<CardRange>,
@@ -362,17 +421,6 @@ impl Host {
         if !crate::shadow::cards() {
             return None;
         }
-        let has_untagged = runs.iter().any(|l| l.has_untagged_write());
-        let can_tag = write_tag::active()
-            && !upcheck::on()
-            && !torn::on()
-            && !has_untagged;
-        let tag_min_stamp = if can_tag {
-            runs.iter().map(|l| l.write_tag_stamp()).filter(|&s| s != 0).min().unwrap_or(0)
-        } else {
-            0
-        };
-        let skip_compare = write_tag::replaces_compare() && tag_min_stamp != 0;
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
@@ -395,6 +443,34 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
+        let isolate = isolate_untagged_writes();
+        let (any_untagged, untagged_shadows) = collect_untagged_shadows(
+            runs,
+            if crate::picked::lands() { &picked.written } else { &[] },
+            &looked,
+            isolate,
+        );
+        let shadow_is_untagged = |shadow: &crate::shadow::Shadow| -> bool {
+            if !any_untagged {
+                return false;
+            }
+            if !isolate {
+                return true;
+            }
+            untagged_shadows
+                .as_ref()
+                .is_some_and(|set| set.contains(&(std::ptr::from_ref(shadow) as usize)))
+        };
+        let can_tag = write_tag::active()
+            && !upcheck::on()
+            && !torn::on()
+            && (isolate || !any_untagged);
+        let tag_min_stamp = if can_tag {
+            runs.iter().map(|l| l.write_tag_stamp()).filter(|&s| s != 0).min().unwrap_or(0)
+        } else {
+            0
+        };
+        let skip_compare = write_tag::replaces_compare() && tag_min_stamp != 0;
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
@@ -403,7 +479,7 @@ impl Host {
         let mut whole: Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>> = None;
         let mut dirty_ptrs: Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>> = None;
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
-            if skip_compare && shadow.tag_base() != 0 {
+            if skip_compare && shadow.tag_base() != 0 && !shadow_is_untagged(shadow) {
                 continue;
             }
             if shadow.card_make_before(|size| {
@@ -454,7 +530,7 @@ impl Host {
                             list,
                             &dirty,
                             |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
-                            |shadow| skip_compare && shadow.tag_base() != 0,
+                            |shadow| skip_compare && shadow.tag_base() != 0 && !shadow_is_untagged(shadow),
                         );
                     }
                     for (shadow, ranges) in &dirty {
@@ -488,7 +564,7 @@ impl Host {
                     let joins = rehash_runs() || own.is_some();
                     let mut raw_runs: Vec<crate::shadow::CardSpan> = Vec::new();
                     for (shadow, ranges) in &dirty {
-                        if skip_compare && shadow.tag_base() != 0 {
+                        if skip_compare && shadow.tag_base() != 0 && !shadow_is_untagged(shadow) {
                             continue;
                         }
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
@@ -535,6 +611,7 @@ impl Host {
                         raw_runs = runs;
                     }
                     list.Close()?;
+                    ensure_mapped_on(&self.device, &self.queue);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -582,17 +659,17 @@ impl Host {
                     _ => spans.push((from, to)),
                 }
             }
-            let tag_base = if tag_min_stamp != 0 { shadow.tag_base() } else { 0 };
+            let is_untagged = shadow_is_untagged(shadow);
+            let (tag_base, use_tag_only) = range_tag_decision(skip_compare, tag_min_stamp, shadow.tag_base(), is_untagged);
             let twin = shadow.card_before_gpu().is_some();
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let use_tag_only = skip_compare && tag_base != 0;
                 if use_tag_only {
                     write_tag::STATS[3].fetch_add(1, Ordering::Relaxed);
                 } else if write_tag::replaces_compare() && twin {
-                    let bucket = if has_untagged {
+                    let bucket = if is_untagged {
                         4
                     } else if shadow.tag_base() == 0 {
                         5
@@ -617,10 +694,10 @@ impl Host {
             }
         }
         for (shadow, from, len) in looked {
-            let tag_base = if tag_min_stamp != 0 { shadow.tag_base() } else { 0 };
+            let is_untagged = shadow_is_untagged(shadow);
+            let (tag_base, use_tag_only) = range_tag_decision(skip_compare, tag_min_stamp, shadow.tag_base(), is_untagged);
             let twin = shadow.card_before_gpu().is_some();
             if let Some(span) = shadow.card_span(*from, from + len) {
-                let use_tag_only = skip_compare && tag_base != 0;
                 if use_tag_only {
                     write_tag::STATS[3].fetch_add(1, Ordering::Relaxed);
                     plan.ranges.push(CardRange {
@@ -634,7 +711,7 @@ impl Host {
                     });
                 } else if twin && u64::from(at + span.pieces) * 4 <= work.differs.2 {
                     if write_tag::replaces_compare() {
-                        let bucket = if has_untagged {
+                        let bucket = if is_untagged {
                             4
                         } else if shadow.tag_base() == 0 {
                             5
@@ -1007,6 +1084,7 @@ impl Host {
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
+                    ensure_mapped_on(&self.device, queue);
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
@@ -1019,6 +1097,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                ensure_mapped_on(&self.device, &self.queue);
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -1338,6 +1417,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    ensure_mapped_on(&self.device, &self.queue);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -1410,5 +1490,26 @@ impl Host {
             crate::copystat::compared(from, to - from, written);
             let _ = (from, to);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::range_tag_decision;
+
+    #[test]
+    fn per_buffer_untagged_isolation_preserves_tagged_buffers() {
+        // Tagged buffer in a submission that also contains an untagged list:
+        // `is_untagged = false` keeps `tag_base` and skips legacy `card_pass`.
+        assert_eq!(range_tag_decision(true, 42, 128, false), (128, true));
+        // Buffer written by an untagged list falls back to legacy `card_pass`.
+        assert_eq!(range_tag_decision(true, 42, 128, true), (0, false));
+        // Buffer without an allocated tag slot cannot use tag-only path.
+        assert_eq!(range_tag_decision(true, 42, 0, false), (0, false));
+        // Check mode (`skip_compare = false`) still keeps `tag_base` for cross-checking.
+        assert_eq!(range_tag_decision(false, 42, 128, false), (128, false));
+        assert_eq!(range_tag_decision(false, 42, 128, true), (0, false));
+        // Disabled write-tagging (`tag_min_stamp = 0`) zeroes `tag_base`.
+        assert_eq!(range_tag_decision(false, 0, 128, false), (0, false));
     }
 }

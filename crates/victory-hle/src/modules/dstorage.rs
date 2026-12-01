@@ -668,7 +668,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
         let workers = match number("VICTORY_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
-            _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
+            _ => {
+                let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+                // On 6-core (<=12 logical CPU) systems, spawning 12 simultaneous
+                // decompression workers thrashes L3 cache and starves real-time audio.
+                if cpus <= 12 { (cpus / 2).clamp(2, 6) } else { cpus }
+            }
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)

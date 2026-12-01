@@ -273,6 +273,9 @@ impl Worker {
                 job.record(&self.list);
             }
             self.list.Close()?;
+            if let Some(host) = crate::host::host() {
+                crate::host::ensure_mapped_on(&host.device, &self.queue);
+            }
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
