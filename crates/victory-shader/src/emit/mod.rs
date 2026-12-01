@@ -697,12 +697,12 @@ pub fn emit(
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
-        // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
-        // and `_Tiled_LocalLights`, the title 1.0.2.1) are of that shape too: groups of 64,
-        // an LDS read and write in one lane-branch region, so no other form translates
-        // them on 32-lane hosts and their dispatches were dropped (no volumetric light
-        // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
-        // The underwater one (`CS_TransmissionVolumetricsSubmerged`) likewise (29 branches).
+        // The volumetric light's tiled programs (`CS_TransmissionVolumetrics_Tiled`,
+        // `_Tiled_LocalLights`, `_Submerged`, and `_VolumePortalsOnly`, title 1.0.2.1)
+        // are of that shape too: groups of 64, an LDS read and write in one lane-branch
+        // region, so no other form translates them on 32-lane hosts and their dispatches
+        // were dropped (no volumetric light or fog on NVIDIA). Widened, they translate
+        // (4, 7, 29, and 17 branches taken wave-wide respectively).
         // The triangle clip's heap defragmentation (`vfx_triangleClip:CS_DefragHeap_
         // ComputeRelocations`, groups of 128) holds two console waves, which walk the heap
         // each its own way: their host waves meet per console wave ([`widen`]). (Its
@@ -716,6 +716,7 @@ pub fn emit(
                     | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
+                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
@@ -1025,7 +1026,11 @@ fn emit_program(
     });
     let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
     match again {
-        Ok((shader, Some(w))) if w <= *wave => {
+        // Only accept `again` when it actually solves the wave requirement
+        // (never accept a still-unrunnable `Some(64)` on a 32-lane host, which
+        // would discard `first`'s `needs` list and prevent `widen()` from
+        // widening the enclosing branches).
+        Ok((shader, Some(w))) if w <= *wave && !(w == 64 && lower::host_max_wave() == 32) => {
             if why {
                 eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
             }
