@@ -460,9 +460,6 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
-    // Periodically flush persistent texture entries in `ListViews` so evicted
-    // textures are never kept pinned across sweep intervals.
-    crate::resource::bump_host_views_gen();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2531,10 +2528,12 @@ struct CardWork {
     /// goes to their card side. Those not in use: a plan takes one and
     /// gives it back when its submission has run (`Host::card_done`), so
     /// that submissions sent ahead ([`late`]) each have their own.
-    sync: Vec<Prelude>,
+    /// `(prelude, already_open)`: `card_done` pre-resets idle lists off the
+    /// submitting thread so `card_before` skips `allocator.Reset()` + `list.Reset()`.
+    sync: Vec<(Prelude, bool)>,
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
-    check: Vec<Prelude>,
+    check: Vec<(Prelude, bool)>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -4883,8 +4882,8 @@ impl Host {
             name(&pso, || crate::replay::play::COMPARE.into());
             let differs_gpu = differs.GetGPUVirtualAddress();
             Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
+                sync: vec![(list()?, false)],
+                check: vec![(list()?, false)],
                 fetch: list()?,
                 root,
                 pso,
@@ -4964,7 +4963,7 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+            let Some((sync, sync_open)) = work.sync.pop().or_else(|| self.make_prelude().map(|p| (p, false))) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
@@ -4974,8 +4973,10 @@ impl Host {
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                    if !sync_open {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -5128,7 +5129,7 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+            let Some((check, check_open)) = work.check.pop().or_else(|| self.make_prelude().map(|p| (p, false))) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -5137,8 +5138,10 @@ impl Host {
             // compare's own root signature.
             let recorded = unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                    if !check_open {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                    }
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -5204,12 +5207,28 @@ impl Host {
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
+        // Pre-reset idle sync/check command lists here (typically on the relay
+        // landing thread, outside `CARD_WORK` lock) so `card_before` on the
+        // submitting thread receives already-open lists without paying
+        // `allocator.Reset()` + `list.Reset()`.
+        let mut reset_lists: Vec<(bool, Prelude, bool)> = Vec::with_capacity(plan.lists.len());
+        for (check, prelude) in plan.lists {
+            // SAFETY: the flight referencing this prelude has already landed.
+            let opened = unsafe {
+                prelude.0.Reset().and_then(|()| prelude.1.Reset(&prelude.0, None)).is_ok()
+            };
+            reset_lists.push((check, prelude, opened));
+        }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
         };
-        for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+        for (check, list, opened) in reset_lists {
+            if check {
+                work.check.push((list, opened));
+            } else {
+                work.sync.push((list, opened));
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -9156,6 +9175,11 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        if due.len() >= 2 {
+            // LPT scheduling: start the largest textures first on separate
+            // worker threads so a multi-MB texture does not straggle at the end.
+            due.sort_unstable_by(|a, b| b.read_bytes().cmp(&a.read_bytes()));
+        }
         crate::shadow::wide_each_and_chunks(
             due.len(),
             spans.len(),
@@ -9314,7 +9338,8 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
+        let mut due = std::mem::take(&mut self.due);
+        due.sort_unstable_by(|a, b| b.read_bytes().cmp(&a.read_bytes()));
         crate::shadow::wide_each_one(due.len(), move |i| due[i].refresh());
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);

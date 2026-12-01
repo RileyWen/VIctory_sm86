@@ -1622,6 +1622,12 @@ impl Staging {
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
     }
 
+    /// Bytes of title memory this staging copy covers (for LPT scheduling).
+    #[inline]
+    pub(crate) fn read_bytes(&self) -> usize {
+        self.read
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {

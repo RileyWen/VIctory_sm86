@@ -3857,7 +3857,7 @@ impl HostHeap {
                     // this partition before recycling the partition from slot 0.
                     self.flush_table_batch(batch);
                     map.clear();
-                    LIST_VIEW_STATS[if is_tex { 3 } else { 2 }]
+                    LIST_VIEW_STATS[if is_tex { 5 } else { 4 }]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let next_at = slot_base + 2 * map.len() as u32;
@@ -7435,28 +7435,33 @@ impl std::hash::Hash for ListViewKey {
     }
 }
 
-/// `[hits, misses, buffer_flushes, texture_flushes]` since the last stats line.
-static LIST_VIEW_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// `[hits, misses, buf_gen_flushes, tex_gen_flushes, buf_cap_flushes, tex_cap_flushes]`
+/// since the last stats line.
+static LIST_VIEW_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Logs and resets `ListViews` cache hit/miss/flush stats per frame.
 pub(crate) fn list_views_stats_line(frames: f64) {
     if !list_views() {
         return;
     }
-    let [hits, misses, bflush, tflush] =
-        [0, 1, 2, 3].map(|i| LIST_VIEW_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [hits, misses, bgen, tgen, bcap, tcap] =
+        [0, 1, 2, 3, 4, 5].map(|i| LIST_VIEW_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let total = hits + misses;
     if total == 0 {
         return;
     }
     let pct = 100.0 * hits as f64 / total as f64;
     tracing::info!(
-        "ListViews cache per frame (VICTORY_LIST_VIEWS_PERSIST={}): {:.0} hits, {:.0} misses ({pct:.1}% hit rate), {:.1} buffer flushes, {:.1} texture flushes",
+        "ListViews cache per frame (VICTORY_LIST_VIEWS_PERSIST={}): {:.0} hits, {:.0} misses ({pct:.1}% hit rate), {:.1} buffer flushes ({:.1} gen, {:.1} cap), {:.1} texture flushes ({:.1} gen, {:.1} cap)",
         u8::from(list_views_persist()),
         hits as f64 / frames,
         misses as f64 / frames,
-        bflush as f64 / frames,
-        tflush as f64 / frames,
+        (bgen + bcap) as f64 / frames,
+        bgen as f64 / frames,
+        bcap as f64 / frames,
+        (tgen + tcap) as f64 / frames,
+        tgen as f64 / frames,
+        tcap as f64 / frames,
     );
 }
 
@@ -7472,8 +7477,8 @@ struct ListViews {
 }
 
 impl ListViews {
-    /// 8,192 slots per partition (4,096 `(main, twin)` pairs for buffers + 4,096 for textures).
-    const HALF_SLOTS: u32 = 8192;
+    /// 16,384 slots per partition (8,192 `(main, twin)` pairs for buffers + 8,192 for textures).
+    const HALF_SLOTS: u32 = 16384;
     const SLOTS: u32 = Self::HALF_SLOTS * 2;
 
     fn new() -> Option<ListViews> {
@@ -7663,14 +7668,24 @@ mod bake_flip_tests {
             b0,
             "bumping texture view gen must not invalidate buffer view gen"
         );
-        // Register and unregister a synthetic buffer range and verify buffer gen moves.
+        // Register and unregister a disjoint synthetic buffer (no host shadow):
+        // must NOT spuriously invalidate cached buffer descriptors.
         let res_id = 0x55AA_1234usize;
         crate::shadow::register(res_id, 0x7000_0000_0000, 0x10000);
-        let b1 = crate::shadow::buffer_views_gen();
+        assert_eq!(
+            crate::shadow::buffer_views_gen(),
+            b0,
+            "disjoint register must not invalidate buffer view gen"
+        );
         crate::shadow::unregister(res_id, 0x7000_0000_0000);
-        let b2 = crate::shadow::buffer_views_gen();
-        assert_ne!(b0, b1);
-        assert_ne!(b1, b2);
+        assert_eq!(
+            crate::shadow::buffer_views_gen(),
+            b0,
+            "unregistering a buffer without a host shadow must not invalidate buffer view gen"
+        );
+        crate::shadow::bump_buffer_views_gen();
+        let b1 = crate::shadow::buffer_views_gen();
+        assert_ne!(b0, b1, "buffer view gen must advance on eviction/replacement bump");
         assert_eq!(
             crate::resource::host_views_gen(),
             t1,

@@ -191,7 +191,7 @@ pub(super) struct Own {
 }
 
 /// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 4096;
+const RUNS_AT_A_TIME: usize = 1024;
 
 /// Number of `[offset, word]` pairs staged in L1 cache before flushing to
 /// Write-Combined upload memory (`256 * 8 = 2 KiB`, 32 cache lines).
@@ -304,27 +304,41 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
     }
+    // Run scatter-pair packing and bulk upload copies in a single `wide`
+    // dispatch wave (they write strictly disjoint ranges of `memory.data`) so
+    // the submitting thread pays one barrier instead of two.
+    let mut pack_jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(pending_work.len());
     if !pending_work.is_empty() {
         let base_dst = memory.data;
-        let short_runs = short_runs_pool.as_slice();
-        let work = pending_work.as_slice();
-        let one = |i: usize| {
-            let (from, pos, end, off) = work[i];
+        if pending_work.len() == 1 && moves.is_empty() {
+            let (from, pos, end, off) = pending_work[0];
             let to = (base_dst + off as usize) as *mut [u32; 2];
-            // SAFETY: inside the copy's mapping (its CPU side, which the
-            // thread that asked, and waits, alone writes in these ranges)
-            // and inside the memory, which has room for every pair, a
-            // piece of work's behind the last one's.
-            unsafe { pack_pairs_wc(from, &short_runs[pos..end], to) };
-        };
-        crate::land::each_under(work.len(), &one);
+            // SAFETY: inside the copy's mapping and `memory.data` (disjoint).
+            unsafe { pack_pairs_wc(from, &short_runs_pool[pos..end], to) };
+            SCRATCH.set((short_runs_pool, pending_work));
+        } else {
+            let shared_runs = std::sync::Arc::new(short_runs_pool);
+            for &(from, pos, end, off) in &pending_work {
+                let runs = shared_runs.clone();
+                pack_jobs.push(Box::new(move || {
+                    let to = (base_dst + off as usize) as *mut [u32; 2];
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the submitting thread alone updates before `send::take`)
+                    // and inside `memory.data`, each chunk writes a disjoint
+                    // slice of pairs.
+                    unsafe { pack_pairs_wc(from, &runs[pos..end], to) };
+                }));
+            }
+            SCRATCH.set((Vec::new(), pending_work));
+        }
+    } else {
+        SCRATCH.set((short_runs_pool, pending_work));
     }
-    SCRATCH.set((short_runs_pool, pending_work));
     STATS[0].fetch_add(total_move_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(total_move_runs, Ordering::Relaxed);
     STATS[2].fetch_add(total_words, Ordering::Relaxed);
-    if !moves.is_empty() {
-        crate::shadow::copy_all(moves);
+    if !moves.is_empty() || !pack_jobs.is_empty() {
+        crate::shadow::copy_all_with(moves, pack_jobs);
     }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })

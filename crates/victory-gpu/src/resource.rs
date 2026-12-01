@@ -2501,8 +2501,10 @@ pub(crate) fn let_go_idle() {
                 first = Some(at);
             }
             crate::host::retire(host);
-            bump_host_views_gen();
         }
+    }
+    if went > 0 {
+        bump_host_views_gen();
     }
     // The table of textures is let go first: `slot_evict` takes it itself,
     // and a lock taken twice by one thread waits for ever (upstream's patch
@@ -2747,7 +2749,6 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
                 n += 1;
                 bytes += host.bytes;
                 crate::host::retire(host);
-                bump_host_views_gen();
             }
             None => {
                 // Used meanwhile: its slots are made again before the next
@@ -2756,6 +2757,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
                 crate::descriptor::texture_made(at);
             }
         }
+    }
+    if n > 0 {
+        bump_host_views_gen();
     }
     drop(all);
     if n > 0 {

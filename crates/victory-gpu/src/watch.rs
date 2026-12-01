@@ -168,6 +168,26 @@ mod flat_written_tests {
         let expected: Vec<(usize, u64)> = j.written.range(10..60).map(|(&p, &w)| (p, w)).collect();
         assert_eq!(j.range_vec(10, 60), expected);
     }
+
+    #[test]
+    fn group_disjoint_pieces_separates_distant_spans_and_keeps_singletons() {
+        let gap = AHEAD_GAP;
+        let pieces = vec![
+            (10, 12),
+            (12 + gap, 20 + gap),       // adjacent within AHEAD_GAP -> same group 0
+            (20 + gap * 2 + 5, 25 + gap * 2 + 5), // beyond AHEAD_GAP -> singleton group 1
+            (10_000, 10_002),
+            (10_003, 10_010),           // group 2
+        ];
+        let groups = group_disjoint_pieces(&pieces);
+        assert_eq!(groups, vec![(0, 2), (2, 3), (3, 5)]);
+        // Verify strict disjointness between consecutive groups.
+        for w in groups.windows(2) {
+            let max_prev = pieces[w[0].0..w[0].1].iter().map(|p| p.1).max().unwrap();
+            let min_next = pieces[w[1].0].0;
+            assert!(max_prev < min_next, "groups must not overlap: {max_prev} vs {min_next}");
+        }
+    }
 }
 
 /// Of the pages of a copy that were written after it took them (page number,
@@ -361,8 +381,8 @@ impl Drop for Asking {
 }
 
 thread_local! {
-    /// Room for the kernel's answer.
-    static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Room for the kernel's answer (Cell-based so it is re-entrancy safe).
+    static FOUND: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// The pages of `[first, last)` the kernel says were written since it was
@@ -371,54 +391,54 @@ thread_local! {
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    FOUND.with(|found| {
-        let mut found = found.borrow_mut();
-        let mut count = (last - first) * PAGE / KERNEL_PAGE;
-        if found.len() < count {
-            found.resize(count, 0);
+    let mut found = FOUND.take();
+    let mut count = (last - first) * PAGE / KERNEL_PAGE;
+    if found.len() < count {
+        found.resize(count, 0);
+    }
+    let mut granularity = 0;
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    // SAFETY: the answer buffer holds `count` entries.
+    let failed = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            (first * PAGE) as *const _,
+            (last - first) * PAGE,
+            found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
+    #[cfg(feature = "diagnostics")]
+    {
+        tally(10, u64::from(failed));
+        tally(11, started.elapsed().as_nanos() as u64);
+    }
+    if failed {
+        FOUND.set(found);
+        return None;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        tally(12, count as u64);
+        use crate::copystat::{C, add};
+        add(C::Watches, 1);
+        add(C::WatchUs, started.elapsed().as_micros() as u64);
+        slow(started.elapsed().as_micros() as u64);
+        tally(0, 1);
+        tally(1, ((last - first) * (PAGE >> 10)) as u64);
+    }
+    let mut pages: Vec<(usize, u16)> = Vec::new();
+    for &at in &found[..count] {
+        let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
+        match pages.last_mut() {
+            Some((last, parts)) if *last == page => *parts |= part,
+            _ => pages.push((page, part)),
         }
-        let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        // SAFETY: the answer buffer holds `count` entries.
-        let failed = unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        } != 0;
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(10, u64::from(failed));
-            tally(11, started.elapsed().as_nanos() as u64);
-        }
-        if failed {
-            return None;
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(12, count as u64);
-            use crate::copystat::{C, add};
-            add(C::Watches, 1);
-            add(C::WatchUs, started.elapsed().as_micros() as u64);
-            slow(started.elapsed().as_micros() as u64);
-            tally(0, 1);
-            tally(1, ((last - first) * (PAGE >> 10)) as u64);
-        }
-        let mut pages: Vec<(usize, u16)> = Vec::new();
-        for &at in &found[..count] {
-            let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
-            match pages.last_mut() {
-                Some((last, parts)) if *last == page => *parts |= part,
-                _ => pages.push((page, part)),
-            }
-        }
-        Some(pages)
-    })
+    }
+    FOUND.set(found);
+    Some(pages)
 }
 
 /// Ranges of one submission closer than this are asked about together:
@@ -682,65 +702,89 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether [`ask_once`] issues disjoint `GetWriteWatch` groups in parallel on
+/// the `WIDE` worker pool (`VICTORY_WIDE_WATCH=0`: serial on submitting thread).
+fn wide_watch() -> bool {
+    crate::toggled!("VICTORY_WIDE_WATCH")
+}
+
+/// Groups sorted page ranges into strictly disjoint `(start_idx, end_idx)` runs
+/// bounded by [`AHEAD_GAP`] and [`AHEAD_MAX`].
+fn group_disjoint_pieces(pieces: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        groups.push((i, k));
+        i = k;
+    }
+    groups
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
-/// refresh) as [`ask_ahead`] does, and lets that asking stand until
+/// refresh) in a single pass—coalescing nearby ranges, querying disjoint
+/// reservations in parallel when `VICTORY_WIDE_WATCH` is enabled, and updating
+/// the journal and flat snapshot once—then lets that asking stand until
 /// [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
-    ask_rest(ranges);
-}
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if pieces.is_empty() {
+        return;
+    }
+    pieces.sort_unstable();
+    pieces.dedup();
+    let groups = group_disjoint_pieces(&pieces);
 
-/// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
-fn ask_rest(ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
-    let mut ahead = {
-        let mut j = journal_mut();
-        std::mem::take(&mut j.ahead)
+    let (mut ahead, written) = if wide_watch() && groups.len() >= 2 {
+        let shared = std::sync::Arc::new((pieces, groups));
+        let group_count = shared.1.len();
+        let slots: std::sync::Arc<Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>>> =
+            std::sync::Arc::new((0..group_count).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect());
+        let shared_w = shared.clone();
+        let slots_w = slots.clone();
+        crate::shadow::wide_each_one(group_count, move |g| {
+            let (s, e) = shared_w.1[g];
+            let (mut a, mut w) = (Vec::new(), Vec::new());
+            ask_run_all(&shared_w.0[s..e], &mut a, &mut w);
+            let mut slot = slots_w[g].lock().unwrap_or_else(|e| e.into_inner());
+            *slot = (a, w);
+        });
+        let (mut ahead, mut written) = (Vec::new(), Vec::new());
+        for slot in slots.iter() {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            ahead.append(&mut guard.0);
+            written.append(&mut guard.1);
+        }
+        (ahead, written)
+    } else {
+        let (mut ahead, mut written) = (Vec::new(), Vec::new());
+        for &(s, e) in &groups {
+            ask_run_all(&pieces[s..e], &mut ahead, &mut written);
+        }
+        (ahead, written)
     };
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (run 76: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    let mut missing: Vec<(usize, usize)> = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) {
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead_holds(&ahead, first, last) {
-            missing.push((first, last));
-        }
-    }
-    // Deduplicate identical ranges (and ranges subsumed by a wider range that
-    // succeeds) without merging disjoint reservations that GetWriteWatch would
-    // reject together.
-    missing.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    missing.dedup();
-    let mut written = Vec::new();
-    let mut last_ok: Option<(usize, usize)> = None;
-    for (first, last) in missing {
-        if last_ok.is_some_and(|(a, b)| a <= first && last <= b) {
-            continue;
-        }
-        if let Some(pages) = kernel_written(first, last) {
-            written.extend(pages);
-            ahead.push((first, last));
-            last_ok = Some((first, last));
-        }
-    }
+
     sort_ahead(&mut ahead);
     note_hot(&written);
     let mut j = journal_mut();
-    // A number of its own, and the one this asking stands under: between
-    // the two parts another thread may have asked about a range of the
-    // second, copied it, and the title written it since. Under the first
-    // part's number that write was older than the copy, and never copied.
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
@@ -799,6 +843,28 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
         return Vec::new();
     }
     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
+}
+
+/// Like [`ask_run`], but also queries singleton pieces (`pieces.len() == 1`) so
+/// [`ask_once`] completes every write-watched range in a single pass without a
+/// second `ask_rest` sweep.
+fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+    if pieces.is_empty() {
+        return;
+    }
+    let first = pieces[0].0;
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if let Some(pages) = kernel_written(first, last) {
+        written.extend(pages);
+        asked.push((first, last));
+        return;
+    }
+    if pieces.len() == 1 {
+        return;
+    }
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    ask_run_all(a, asked, written);
+    ask_run_all(b, asked, written);
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
@@ -3948,13 +4014,13 @@ mod tests {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
         } as usize;
         assert_ne!(p, 0);
-        // One range: `ask_ahead` leaves it.
+        // One range: `ask_ahead` leaves it; `ask_once` asks it directly under a fresh number.
         let ranges = [(p, p + 4 * PAGE)];
         ask_ahead(&ranges);
         let (copied, _) = writes(p, p + 4 * PAGE, false).expect("watched");
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
-        ask_rest(&ranges);
+        ask_once(&ranges);
         let last = journal().written.get(&(p / PAGE + 1)).copied();
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
