@@ -924,7 +924,7 @@ fn lds_accesses_after_the_last_plain_write_need_no_meeting() {
     }
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
-    let order = lower::lds_order(&p, &st);
+    let order = lower::lds_order(&p, &st, &native);
     let name = |&(b, i): &(usize, usize)| (p.blocks[b].insts[i].name(), p.blocks[b].insts[i].machine.offset);
     let mut unordered: Vec<_> = order.unordered.iter().map(name).collect();
     unordered.sort_unstable_by_key(|x| x.1);
@@ -1009,4 +1009,126 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
         eprintln!("the old rounding on this device: {written} of 64 dwords written");
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
+}
+
+/// LDS reads and writes inside a barrier piece where every LDS access is
+/// provably guarded by `v0 == 0` in a 1-D `[N, 1, 1]` compute group run in at
+/// most one thread of the whole group, so they need no inter-wave meeting
+/// (`unordered`). In a 2-D group `[64, 2, 1]`, `v0 == 0` holds in two threads
+/// (`(0, 0)` and `(0, 1)`), so the exact same code must remain ordered.
+#[test]
+fn lds_accesses_guarded_by_thread_zero_in_1d_group_need_no_meeting() {
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz +4 (over the two ds ops)
+        0xD8D8_0000,
+        0x0400_0001, // ds_read_b32 v4, v1
+        0xD834_0000,
+        0x0000_0401, // ds_write_b32 v1, v4
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xD834_0000,
+        0x0000_0001, // ds_write_b32 v1, v0
+        0xD8D8_0000,
+        0x0500_0001, // ds_read_b32 v5, v1
+    ];
+    let mut native_1d = native_of(&words, true, 128);
+    if let StageIo::Cs(cs) = &mut native_1d.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p = ir::build(&native_1d.code, native_1d.wave64, native_1d.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let order_1d = lower::lds_order(&p, &st, &native_1d);
+    let names = |order: &lower::LdsOrder| {
+        let mut v: Vec<_> = order
+            .unordered
+            .iter()
+            .map(|&(b, i)| (p.blocks[b].insts[i].name(), p.blocks[b].insts[i].machine.offset))
+            .collect();
+        v.sort_unstable_by_key(|x| x.1);
+        v
+    };
+    let u1 = names(&order_1d);
+    assert_eq!(
+        u1.iter().map(|x| x.0).collect::<Vec<_>>(),
+        ["ds_read_b32", "ds_write_b32"],
+        "1-D thread-0-only piece is unordered; post-barrier multi-thread piece stays ordered"
+    );
+    assert!(order_1d.unstable.is_empty());
+
+    // In a 2-D group, v0 == 0 matches multiple threads (one per y), so nothing
+    // may be marked unordered.
+    let mut native_2d = native_1d;
+    if let StageIo::Cs(cs) = &mut native_2d.io {
+        cs.threads = [64, 2, 1];
+    }
+    let order_2d = lower::lds_order(&p, &st, &native_2d);
+    assert!(
+        order_2d.unordered.is_empty(),
+        "2-D group must NOT treat v0 == 0 as single-thread: {:?}",
+        names(&order_2d)
+    );
+}
+
+/// The wave-size-independent allocation idiom (`s_bcnt1_i32_b64` + `s_ff1_i32_b64`
+/// + first-lane atomic add + `v_readfirstlane_b32` + `v_mbcnt`) is also valid
+/// when reserving slots from an LDS atomic counter (`ds_add_rtn_u32`), as in
+/// meshlet triangle collection shaders.
+#[test]
+fn wave_local_accepts_ds_add_rtn_u32_reservation() {
+    let words = [
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001,
+        0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0xBE86_107E, // s_bcnt1_i32_b64 s6, exec
+        0xBE87_147E, // s_ff1_i32_b64 s7, exec
+        0x7D84_0207, // v_cmp_eq_u32 vcc, s7, v1
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xD880_0000,
+        0x0400_0203, // ds_add_rtn_u32 v4, v3, v2
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E1C_0504, // v_readfirstlane_b32 s14, v4
+        0xD765_0005,
+        0x0001_007E, // v_mbcnt_lo_u32_b32 v5, exec_lo, 0
+        0xD766_0005,
+        0x0002_0A7F, // v_mbcnt_hi_u32_b32 v5, exec_hi, v5
+        0x4A0A_0A0E, // v_add_nc_u32 v5, s14, v5
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 6, // buffer_store_dword v5, v6, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, true, 1024);
+    if let StageIo::Cs(cs) = &mut native.io {
+        // Full 32 KiB LDS (64 * 512 B = 8,192 dwords) to also cover the TGSM cap.
+        cs.rsrc2 |= 64 << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    lower::wave_local(&p, &st).expect("ds_add_rtn_u32 reservation should satisfy wave_local");
+    let shader = lower::with_local_waves(|| lowered_on(&native, &p, &HashSet::new(), 32))
+        .expect("local-wave lowering with 32 KiB LDS should succeed");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    // Negative check: the same wave total written to LDS via a plain ds_write_b32
+    // (not an atomic reservation) must be rejected by wave_local.
+    let mut bad = words;
+    bad[10] = 0xD834_0000; // ds_write_b32 v3, v2
+    bad[11] = 0x0000_0203;
+    let bad_native = native_of(&bad, true, 1024);
+    let bp = ir::build(&bad_native.code, bad_native.wave64, bad_native.vgprs).expect("ir::build");
+    let bst = structure::structure(&bp).expect("structure");
+    assert!(
+        lower::wave_local(&bp, &bst).is_err(),
+        "plain ds_write_b32 of wave total must be rejected by wave_local"
+    );
 }

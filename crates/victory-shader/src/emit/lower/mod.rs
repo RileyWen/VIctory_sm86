@@ -804,6 +804,9 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
+            Fields::Ds { data, .. } if matches!(name, "ds_add_rtn_u32" | "ds_add_u32") => {
+                data.iter().copied().collect()
+            }
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
@@ -892,19 +895,20 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
             }
             // the reservation: the first lane adds its wave's total to a shared counter
-            (_, [Wave::Total(op)]) if name.contains("_atomic_") => {
-                let want = match op {
-                    Op::AddU => "buffer_atomic_add",
-                    Op::MinU => "buffer_atomic_umin",
-                    Op::MaxU => "buffer_atomic_umax",
-                    Op::MinI => "buffer_atomic_smin",
-                    Op::MaxI => "buffer_atomic_smax",
-                    Op::Or => "buffer_atomic_or",
-                    Op::And => "buffer_atomic_and",
-                    Op::Xor => "buffer_atomic_xor",
-                    _ => "",
+            // (either a global buffer atomic or an LDS atomic counter).
+            (_, [Wave::Total(op)]) if name.contains("_atomic_") || matches!(name, "ds_add_rtn_u32" | "ds_add_u32") => {
+                let ok_op = match op {
+                    Op::AddU => matches!(name, "buffer_atomic_add" | "ds_add_rtn_u32" | "ds_add_u32"),
+                    Op::MinU => name == "buffer_atomic_umin",
+                    Op::MaxU => name == "buffer_atomic_umax",
+                    Op::MinI => name == "buffer_atomic_smin",
+                    Op::MaxI => name == "buffer_atomic_smax",
+                    Op::Or => name == "buffer_atomic_or",
+                    Op::And => name == "buffer_atomic_and",
+                    Op::Xor => name == "buffer_atomic_xor",
+                    _ => false,
                 };
-                if name != want || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                if !ok_op || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
                     return Err(TOTAL);
                 }
                 reserved = true;
@@ -1089,10 +1093,95 @@ pub(super) struct LdsOrder {
     pub(super) looped: HashSet<(usize, usize)>,
 }
 
+/// Compares that test `v0 == 0` in a 1D `[N, 1, 1]` compute threadgroup:
+/// whenever a block's reachability or instruction guard forces such an atom
+/// true, at most one single thread in the entire group can run there.
+fn thread_zero_compares(p: &crate::ir::Program, native: &NativeProgram) -> HashSet<Value> {
+    let mut out = HashSet::new();
+    let StageIo::Cs(cs) = native.io else {
+        return out;
+    };
+    if cs.threads[1] != 1 || cs.threads[2] != 1 {
+        return out;
+    }
+    let Some(v0) = p.inputs.iter().find(|&&(r, _)| r == Reg::V(0)).map(|&(_, v)| v) else {
+        return out;
+    };
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            if !matches!(
+                inst.name(),
+                "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32"
+            ) {
+                continue;
+            }
+            let Fields::Valu(v) = &inst.fields else {
+                continue;
+            };
+            let tests_v0_zero = match v.src.as_slice() {
+                [Operand::Const(128), Operand::Vector { reg, .. }]
+                | [Operand::Vector { reg, .. }, Operand::Const(128)] => {
+                    inst.read(Reg::V(*reg)) == Some(v0)
+                }
+                _ => false,
+            };
+            if !tests_v0_zero {
+                continue;
+            }
+            if inst.name().starts_with("v_cmpx") {
+                if let Some(w) = inst.write(Reg::S(EXEC)) {
+                    out.insert(w);
+                }
+            } else if let Some(Operand::Scalar { code, .. }) = v.dst
+                && let Some(w) = inst.write(Reg::S(code))
+            {
+                out.insert(w);
+            }
+        }
+    }
+    out
+}
+
+/// True when BDD `root == true` logically requires at least one atom in
+/// `t0_cmps` to be true (i.e., `Bool::TRUE` is unreachable when all `t0_cmps`
+/// are forced false).
+fn forces_thread_zero(
+    bools: &crate::structure::Bools,
+    root: Bool,
+    t0_cmps: &HashSet<Value>,
+) -> bool {
+    if t0_cmps.is_empty() {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        if cur == Bool::TRUE {
+            return false;
+        }
+        if cur == Bool::FALSE || !seen.insert(cur) {
+            continue;
+        }
+        if let Some((atom, lo, hi)) = bools.node(cur) {
+            stack.push(lo);
+            if !matches!(atom, Atom::Lane(v) if t0_cmps.contains(&v)) {
+                stack.push(hi);
+            }
+        }
+    }
+    true
+}
+
 /// [`LdsOrder`] of `p`: the program cut at its `s_barrier`s into pieces joined by the edges
 /// between blocks; an access is ordered when a plain write stands in a piece it can reach or
 /// be reached from (or it is a plain write that can reach itself or another access).
-pub(super) fn lds_order(p: &crate::ir::Program, st: &Structured) -> LdsOrder {
+/// A piece whose every LDS access runs exclusively on thread 0 of a 1D group
+/// has at most one participating thread and needs no inter-wave meeting.
+pub(super) fn lds_order(
+    p: &crate::ir::Program,
+    st: &Structured,
+    native: &NativeProgram,
+) -> LdsOrder {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
         Read,
@@ -1100,6 +1189,10 @@ pub(super) fn lds_order(p: &crate::ir::Program, st: &Structured) -> LdsOrder {
         Atomic,
     }
     let n = st.exits.len().min(p.blocks.len());
+    let t0_cmps = thread_zero_compares(p, native);
+    let block_t0: Vec<bool> = (0..n)
+        .map(|b| forces_thread_zero(&st.bools, st.reach[b], &t0_cmps))
+        .collect();
     // pieces: per block, the barriers' places; piece k of block b lies after its k-th barrier
     let mut first = vec![0usize; n + 1];
     for b in 0..n {
@@ -1108,7 +1201,7 @@ pub(super) fn lds_order(p: &crate::ir::Program, st: &Structured) -> LdsOrder {
     }
     let pieces = first[n];
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); pieces];
-    let mut accesses: Vec<Vec<(usize, usize, Kind)>> = vec![Vec::new(); pieces];
+    let mut accesses: Vec<Vec<(usize, usize, Kind, bool)>> = vec![Vec::new(); pieces];
     for b in 0..n {
         let mut k = first[b];
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
@@ -1127,7 +1220,15 @@ pub(super) fn lds_order(p: &crate::ir::Program, st: &Structured) -> LdsOrder {
             } else {
                 Kind::Atomic
             };
-            accesses[k].push((b, i, kind));
+            let t0_only = block_t0[b]
+                || st
+                    .guards
+                    .get(b)
+                    .and_then(|g| g.get(i))
+                    .copied()
+                    .flatten()
+                    .is_some_and(|g| forces_thread_zero(&st.bools, g, &t0_cmps));
+            accesses[k].push((b, i, kind, t0_only));
         }
         let last = first[b + 1] - 1;
         let to: Vec<usize> = match st.exits[b] {
@@ -1163,24 +1264,29 @@ pub(super) fn lds_order(p: &crate::ir::Program, st: &Structured) -> LdsOrder {
             continue;
         }
         let (fwd, bwd) = (reach(&succ, k), reach(&pred, k));
-        let near: Vec<&(usize, usize, Kind)> = (0..pieces)
+        let near: Vec<&(usize, usize, Kind, bool)> = (0..pieces)
             .filter(|&x| x == k || fwd[x] || bwd[x])
             .flat_map(|x| accesses[x].iter())
             .collect();
+        let all_t0 = near.iter().all(|a| a.3);
         let writes = near.iter().any(|a| a.2 == Kind::Write);
         let atomics = near.iter().any(|a| a.2 == Kind::Atomic);
         // (on a cycle, and nothing but atomics in it and in what leads to it)
         if fwd[k] && (0..pieces).filter(|&x| x == k || bwd[x]).flat_map(|x| accesses[x].iter()).all(|a| a.2 == Kind::Atomic) {
             out.looped.extend(accesses[k].iter().map(|a| (a.0, a.1)));
         }
-        for &(b, i, kind) in &accesses[k] {
-            let ordered = match kind {
-                Kind::Read | Kind::Atomic => writes,
-                Kind::Write => fwd[k] || near.iter().any(|a| (a.0, a.1) != (b, i)),
+        for &(b, i, kind, _) in &accesses[k] {
+            let ordered = if all_t0 {
+                false
+            } else {
+                match kind {
+                    Kind::Read | Kind::Atomic => writes,
+                    Kind::Write => fwd[k] || near.iter().any(|a| (a.0, a.1) != (b, i)),
+                }
             };
             if !ordered {
                 out.unordered.insert((b, i));
-                if kind == Kind::Read && atomics {
+                if kind == Kind::Read && atomics && !all_t0 {
                     out.unstable.insert((b, i));
                 }
             }
@@ -1794,9 +1900,14 @@ impl<'a> Lower<'a> {
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
-            let all = if PAIR_MEETINGS.get() || loop_atomics_on() { lds_order(p, x.st) } else { LdsOrder::default() };
+            let need_unordered = PAIR_MEETINGS.get() || LOCAL_WAVES.get();
+            let all = if need_unordered || loop_atomics_on() {
+                lds_order(p, x.st, x.native)
+            } else {
+                LdsOrder::default()
+            };
             let looped = if loop_atomics_on() { all.looped } else { HashSet::new() };
-            if PAIR_MEETINGS.get() {
+            if need_unordered {
                 LdsOrder { looped, unordered: all.unordered, unstable: all.unstable }
             } else {
                 LdsOrder { looped, ..LdsOrder::default() }
@@ -1886,8 +1997,11 @@ impl<'a> Lower<'a> {
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
+                                // (local waves run each host wave on its own and never touch them)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                if !LOCAL_WAVES.get() {
+                                    s.lds_dwords += 2 * group.div_ceil(64);
+                                }
                             }
                         }
                     }
@@ -1932,9 +2046,16 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                // console threads go to host waves in the order the waves take them (`wave_base`);
+                // in local-wave mode for a 1-D group with a full 32 KiB LDS (8,192 dwords) no
+                // exchange happens and host waves already hold 32-aligned runs of flat ids, so
+                // skip `halves` to stay within D3D12's 32 KiB TGSM limit (`console_thread`
+                // falls back to `waveReadLaneFirst(flat) & !31 + lane`).
+                let one_dim = cs.threads[1] == 1 && cs.threads[2] == 1;
+                if !(LOCAL_WAVES.get() && one_dim && s.lds_dwords >= 8192) {
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
                 if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
                     // a counter per console wave, then two exchange buffers of four dwords each
                     pairs = Some(s.lds_dwords);
@@ -4455,7 +4576,7 @@ impl<'a> Lower<'a> {
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
             return Ok(self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]));
         }
-        if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
+        if !self.local && self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
             // The host's waves are the console's: the wave's own answer. The lanes that are
             // elsewhere have no bit set, as on the console, so "some lane" needs no one but
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
