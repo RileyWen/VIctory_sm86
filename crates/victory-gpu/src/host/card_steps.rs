@@ -444,44 +444,88 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// Steps of a level are done together, every read before every write; a
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
+#[derive(Default)]
+struct PlanScratch {
+    taken: Vec<bool>,
+    read: Vec<(usize, usize)>,
+    written: Vec<(usize, usize)>,
+    more: Vec<usize>,
+    round: Vec<usize>,
+    copy_indices: Vec<usize>,
+    placed_indices: Vec<usize>,
+    remaining: Vec<usize>,
+    reads: Vec<(usize, usize)>,
+    writes: Vec<(usize, usize)>,
+    order: Vec<usize>,
+    behind_ranges: Vec<(usize, usize)>,
+    out_rw: Vec<((usize, usize), (usize, usize))>,
+    copies: Vec<usize>,
+}
+
 fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+    thread_local! {
+        static SCRATCH: std::cell::Cell<PlanScratch> = std::cell::Cell::new(PlanScratch::default());
+    }
+    struct Guard(PlanScratch);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SCRATCH.set(std::mem::take(&mut self.0));
+        }
+    }
+    let mut g = Guard(SCRATCH.take());
+    let s = &mut g.0;
+    s.taken.clear();
+    s.taken.resize(does.len(), false);
+    s.read.clear();
+    s.written.clear();
+    s.more.clear();
+    s.round.clear();
+    s.copy_indices.clear();
+    s.placed_indices.clear();
+    s.remaining.clear();
+    s.reads.clear();
+    s.writes.clear();
+    s.order.clear();
+    s.behind_ranges.clear();
+    s.out_rw.clear();
+    s.copies.clear();
+
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
-    let mut taken = vec![false; does.len()];
     let mut taken_count = 0usize;
-    let (mut read, mut written) = (Vec::new(), Vec::new());
-    let mut more = Vec::new();
-    let mut copy_indices = Vec::new();
-    let mut placed_indices = Vec::new();
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
             Does::Copy { asked, .. } => {
-                copy_indices.push(i);
                 if asked {
-                    more.push(i);
+                    s.more.push(i);
+                } else {
+                    s.copy_indices.push(i);
+                    s.remaining.push(i);
                 }
             }
-            Does::Fill { asked: true, .. } => more.push(i),
-            Does::Placed { .. } => placed_indices.push(i),
+            Does::Fill { asked: true, .. } => s.more.push(i),
+            Does::Fill { to: true, asked: false, .. } => s.remaining.push(i),
+            Does::Placed { .. } => s.placed_indices.push(i),
             _ => {}
         }
     }
-    let (mut reads, mut writes) = (Vec::new(), Vec::new());
-    while !more.is_empty() {
+    while !s.more.is_empty() {
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
-        reads.clear();
-        writes.clear();
+        s.reads.clear();
+        s.writes.clear();
+        s.round.clear();
+        std::mem::swap(&mut s.round, &mut s.more);
         let mut round_wrote = false;
-        for i in std::mem::take(&mut more) {
+        for &i in &s.round {
             takes(&does[i])?;
-            if !taken[i] {
-                taken[i] = true;
+            if !s.taken[i] {
+                s.taken[i] = true;
                 taken_count += 1;
             }
             if let Some((r, w)) = reads_writes(&does[i]) {
@@ -490,56 +534,62 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
                         return Err("a copy onto itself");
                     }
                     round_wrote = true;
-                    writes.push(w);
+                    s.writes.push(w);
                 }
-                reads.push(r);
+                s.reads.push(r);
             }
         }
-        join_ranges(&mut read, reads.iter().copied());
+        join_ranges(&mut s.read, s.reads.iter().copied());
         if round_wrote {
-            join_ranges(&mut written, writes.iter().copied());
+            join_ranges(&mut s.written, s.writes.iter().copied());
         }
         if taken_count > MOST {
             return Err("too many steps depend on it");
         }
-        if written.is_empty() {
+        if s.written.is_empty() {
             // Only an untaken Copy writes memory that could intersect `read`.
-            for &i in &copy_indices {
+            let (read, taken, more) = (&s.read, &s.taken, &mut s.more);
+            s.copy_indices.retain(|&i| {
                 if taken[i] {
-                    continue;
+                    return false;
                 }
                 if let Some((_, w)) = reads_writes(&does[i])
-                    && touched(&read, w)
+                    && touched(read, w)
                 {
                     more.push(i);
+                    return false;
                 }
-            }
+                true
+            });
         } else {
-            for (i, d) in does.iter().enumerate() {
-                // A fill that cannot be taken is looked at below.
-                if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
-                    continue;
+            // Only untaken Copy and Fill{to:true} steps can ever depend on `read`/`written`.
+            let (read, written, taken, more) = (&s.read, &s.written, &s.taken, &mut s.more);
+            s.remaining.retain(|&i| {
+                if taken[i] {
+                    return false;
                 }
-                if let Some((r, w)) = reads_writes(d)
-                    && (touched(&written, r) || touched(&written, w) || touched(&read, w))
+                if let Some((r, w)) = reads_writes(&does[i])
+                    && (touched(written, r) || touched(written, w) || touched(read, w))
                 {
                     more.push(i);
+                    return false;
                 }
-            }
+                true
+            });
         }
     }
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
-    for &p in &placed_indices {
+    for &p in &s.placed_indices {
         if let Does::Placed { dst, src, len } = does[p]
-            && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
+            && (touched(&s.read, (dst, dst + len)) || touched(&s.written, (dst, dst + len)) || touched(&s.written, (src, src + len)))
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
             let in_the_way = |i: usize| {
                 reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
             };
-            let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
+            let found = (p + 1..does.len()).find(|&i| s.taken[i] && in_the_way(i));
             *behind = found.map(|i| (p, i));
             if !by_order || found.is_some() {
                 return Err(BEHIND_PLACED);
@@ -551,48 +601,44 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     }
     // Fast path: when no taken step writes memory (e.g. fills only), nothing
     // can be behind a taken write and every taken step runs at level 0.
-    if written.is_empty() {
+    if s.written.is_empty() {
         let mut out = Vec::with_capacity(taken_count);
-        for (i, &t) in taken.iter().enumerate() {
+        for (i, &t) in s.taken.iter().enumerate() {
             if t {
                 out.push((i, 0));
             }
         }
         return Ok(out);
     }
-    let mut order = Vec::with_capacity(taken_count);
     // What stays on the CPU and reads what an earlier taken copy writes
     // would read it too early.
-    let mut behind: Vec<(usize, usize)> = Vec::new();
     for (i, d) in does.iter().enumerate() {
-        if taken[i] {
-            order.push(i);
+        if s.taken[i] {
+            s.order.push(i);
             if let Some((_, w)) = reads_writes(d)
                 && w.0 < w.1
             {
-                join_ranges(&mut behind, [w]);
+                join_ranges(&mut s.behind_ranges, [w]);
             }
             continue;
         }
-        if behind.is_empty() {
+        if s.behind_ranges.is_empty() {
             continue;
         }
         match *d {
-            Does::Read { from, to, .. } if touched(&behind, (from, to)) => {
+            Does::Read { from, to, .. } if touched(&s.behind_ranges, (from, to)) => {
                 return Err("a texture or expanded vertices read what it writes");
             }
-            Does::Fill { src, len, .. } if touched(&behind, (src, src + len)) => {
+            Does::Fill { src, len, .. } if touched(&s.behind_ranges, (src, src + len)) => {
                 return Err("a fill of memory the card cannot be given the bytes of reads what it writes");
             }
             _ => {}
         }
     }
-    let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
-    let mut out_rw: Vec<((usize, usize), (usize, usize))> = Vec::with_capacity(order.len());
+    let mut out: Vec<(usize, u32)> = Vec::with_capacity(s.order.len());
     // The copies among them, which alone put others behind them or have to
     // stand behind others.
-    let mut copies: Vec<usize> = Vec::new();
-    for &i in &order {
+    for &i in &s.order {
         let Some((r, w)) = reads_writes(&does[i]) else {
             continue;
         };
@@ -604,23 +650,23 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             for k in 0..out.len() {
                 let (_, at) = out[k];
                 if at >= level {
-                    let (jr, jw) = out_rw[k];
+                    let (jr, jw) = s.out_rw[k];
                     if meet(jw, r) || meet(jw, w) || meet(jr, w) {
                         level = at + 1;
                     }
                 }
             }
-            copies.push(out.len());
+            s.copies.push(out.len());
         } else {
-            for &k in &copies {
+            for &k in &s.copies {
                 let (_, at) = out[k];
-                if at >= level && meet(out_rw[k].1, r) {
+                if at >= level && meet(s.out_rw[k].1, r) {
                     level = at + 1;
                 }
             }
         }
         out.push((i, level));
-        out_rw.push((r, w));
+        s.out_rw.push((r, w));
     }
     Ok(out)
 }

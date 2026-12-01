@@ -9,6 +9,7 @@ mod flat_written_tests {
         let mut j = Journal {
             written: BTreeMap::new(),
             written_flat: Vec::new(),
+            written_pending: Vec::new(),
             written_flat_valid: true,
             bucket_max: [0; Journal::BUCKETS],
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -19,13 +20,13 @@ mod flat_written_tests {
         for p in [10usize, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 100, 101] {
             j.note(p, WHOLE, (p as u64) * 2);
         }
-        assert!(!j.written_flat_valid);
-        j.rebuild_flat();
-        assert!(j.written_flat_valid);
+        assert!(j.range_slice(0, 200).is_none());
+        j.flush_flat();
+        assert!(j.written_flat_valid && j.written_pending.is_empty());
 
         // Existing-page update keeps flat mirror valid in place and updates bucket watermark.
         j.note(15, WHOLE, 999);
-        assert!(j.written_flat_valid);
+        assert!(j.written_flat_valid && j.written_pending.is_empty());
         assert_eq!(j.bucket_max[(15 >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1)], 999);
         assert_eq!(j.bucket_max[(100 >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1)], 202);
         assert_eq!(j.bucket_max[(500 >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1)], 0);
@@ -36,12 +37,21 @@ mod flat_written_tests {
             assert_eq!(j.range_vec(a, b), expected, "range_vec {a}..{b}");
         }
 
-        // Brand-new page invalidates flat mirror and range_vec falls back cleanly.
+        // Brand-new pages queue in `written_pending` (range_vec falls back cleanly),
+        // duplicate updates to a pending page coalesce, and `flush_flat` merges in-place.
         j.note(50, WHOLE, 777);
-        assert!(!j.written_flat_valid);
+        j.note(5, WHOLE, 111);
+        j.note(50, WHOLE, 888);
+        j.note(200, WHOLE, 900);
         assert!(j.range_slice(0, 100).is_none());
         let expected: Vec<(usize, u64)> = j.written.range(10..60).map(|(&p, &w)| (p, w)).collect();
         assert_eq!(j.range_vec(10, 60), expected);
+
+        j.flush_flat();
+        assert!(j.written_flat_valid && j.written_pending.is_empty());
+        let all_expected: Vec<(usize, u64)> = j.written.iter().map(|(&p, &w)| (p, w)).collect();
+        assert_eq!(j.written_flat, all_expected);
+        assert_eq!(j.range_slice(0, 300).unwrap(), all_expected.as_slice());
     }
 
     #[test]
@@ -117,6 +127,7 @@ mod parts_tests {
         let mut j = Journal {
             written: BTreeMap::new(),
             written_flat: Vec::new(),
+            written_pending: Vec::new(),
             written_flat_valid: true,
             bucket_max: [0; Journal::BUCKETS],
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),

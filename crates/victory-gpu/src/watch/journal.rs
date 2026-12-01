@@ -27,7 +27,7 @@ impl Journal {
             {
                 self.written_flat[idx].1 = now;
             } else {
-                self.written_flat_valid = false;
+                self.written_pending.push((page, now));
             }
         }
         if parts == WHOLE || !parts_on() {
@@ -43,20 +43,65 @@ impl Journal {
         before
     }
 
-    /// Rebuilds the contiguous sorted mirror of `written` so submission-wide
-    /// `nothing_new` / `asked` / `writes` queries binary-search a flat slice
-    /// instead of chasing BTreeMap node pointers.
+    /// Rebuilds the contiguous sorted mirror of `written` from scratch.
     pub(super) fn rebuild_flat(&mut self) {
+        self.written_pending.clear();
         self.written_flat.clear();
         self.written_flat.extend(self.written.iter().map(|(&p, &w)| (p, w)));
         self.written_flat_valid = true;
+    }
+
+    /// Incrementally merges newly written pages (`written_pending`) into the
+    /// sorted `written_flat` slice in-place (back-to-front), avoiding an O(N)
+    /// `BTreeMap` walk across hundreds of thousands of pages on every submission.
+    pub(super) fn flush_flat(&mut self) {
+        if !self.written_flat_valid || self.written_pending.len() >= self.written_flat.len().max(256) {
+            self.rebuild_flat();
+            return;
+        }
+        if self.written_pending.is_empty() {
+            return;
+        }
+        self.written_pending
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut unique = 0usize;
+        for read in 0..self.written_pending.len() {
+            let entry = self.written_pending[read];
+            if unique > 0 && self.written_pending[unique - 1].0 == entry.0 {
+                self.written_pending[unique - 1].1 = entry.1;
+            } else {
+                self.written_pending[unique] = entry;
+                unique += 1;
+            }
+        }
+        self.written_pending.truncate(unique);
+
+        let old_len = self.written_flat.len();
+        let add = self.written_pending.len();
+        self.written_flat.resize(old_len + add, (0, 0));
+        let mut i = old_len;
+        let mut j = add;
+        let mut dst = old_len + add;
+        while j > 0 {
+            let pj = self.written_pending[j - 1];
+            if i > 0 && self.written_flat[i - 1].0 > pj.0 {
+                i -= 1;
+                dst -= 1;
+                self.written_flat[dst] = self.written_flat[i];
+            } else {
+                j -= 1;
+                dst -= 1;
+                self.written_flat[dst] = pj;
+            }
+        }
+        self.written_pending.clear();
     }
 
     /// Returns the sorted slice of `(page, write)` entries in `first..last`
     /// when the flat mirror is current.
     #[inline]
     pub(super) fn range_slice(&self, first: usize, last: usize) -> Option<&[(usize, u64)]> {
-        if !self.written_flat_valid {
+        if !self.written_flat_valid || !self.written_pending.is_empty() {
             return None;
         }
         let lo = self.written_flat.partition_point(|&(p, _)| p < first);
@@ -135,16 +180,17 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 pub(super) struct Journal {
     /// Page number → the asking that last found it written.
     pub(super) written: BTreeMap<usize, u64>,
-    /// Contiguous sorted mirror of `written` built at the end of `ask_once` /
-    /// `ask_ahead` so thousands of per-submission `nothing_new` queries avoid
+    /// Contiguous sorted mirror of `written` maintained incrementally by
+    /// `flush_flat` so thousands of per-submission `nothing_new` queries avoid
     /// pointer-chasing through `BTreeMap`.
     pub(super) written_flat: Vec<(usize, u64)>,
+    /// Newly seen pages queued since the last `flush_flat` merge.
+    pub(super) written_pending: Vec<(usize, u64)>,
     pub(super) written_flat_valid: bool,
-    /// L1d-resident coarse watermark per 1 MiB address bucket (16 × 64 KiB
-    /// pages): `bucket_max[(page >> 4) & 1023]` holds an upper bound on the
-    /// latest write asking of any page in that bucket. Lets static/cold copies
-    /// prove `nothing_new` in O(1) without locking `Shadow::copied` or
-    /// binary-searching `written_flat`.
+    /// L2-resident coarse watermark per 1 MiB address bucket (16 × 64 KiB
+    /// pages): `bucket_max[(page >> 4) & 16383]` covers 16 GiB without modulo
+    /// aliasing and holds an upper bound on the latest write asking of any
+    /// page in that bucket.
     pub(super) bucket_max: [u64; Self::BUCKETS],
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
@@ -163,7 +209,7 @@ pub(super) struct Journal {
 
 impl Journal {
     pub(super) const BUCKET_SHIFT: usize = 4; // 16 * 64 KiB = 1 MiB per bucket
-    pub(super) const BUCKETS: usize = 1024;
+    pub(super) const BUCKETS: usize = 16384; // 16 GiB span (128 KiB L2 resident)
 }
 
 /// Read by many threads at once (a submission's refreshes run on several),
@@ -175,6 +221,7 @@ impl Journal {
 pub(super) static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
     written_flat: Vec::new(),
+    written_pending: Vec::new(),
     written_flat_valid: true,
     bucket_max: [0; Journal::BUCKETS],
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -433,9 +480,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    if !j.written_flat_valid {
-        j.rebuild_flat();
-    }
+    j.flush_flat();
 }
 
 /// Normalizes `ahead` into sorted, disjoint page ranges so lookups run in O(log n).
@@ -729,9 +774,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    if !j.written_flat_valid {
-        j.rebuild_flat();
-    }
+    j.flush_flat();
     let kept = !ahead.is_empty();
     j.kept = kept;
     KEPT.store(kept, std::sync::atomic::Ordering::Release);
@@ -773,6 +816,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
             j.note(other / PAGE, WHOLE, now);
         }
     }
+    j.flush_flat();
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -911,6 +955,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
+        j.flush_flat();
         (now, of(&j))
     };
     // Noted: what the guards made clean of it is known by its bits from

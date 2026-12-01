@@ -247,7 +247,7 @@ pub extern "system" fn XApuEnqueueCommand(
     command: *const CommandId,
     total: *mut u32,
 ) -> HRESULT {
-    super::audio::mmcss::ensure_pro_audio();
+    let _boost = super::audio::mmcss::PriorityGuard::boost();
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;
     }

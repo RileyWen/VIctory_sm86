@@ -155,7 +155,7 @@ pub(super) fn wide_threads() -> usize {
     asked.unwrap_or_else(|| {
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
         if cpus <= 12 {
-            (cpus / 4).clamp(2, 3)
+            (cpus / 3).clamp(2, 4)
         } else {
             (cpus * 3 / 8).clamp(2, 8)
         }

@@ -345,7 +345,7 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     POOL.get_or_init(|| {
         let default = {
             let cpus = std::thread::available_parallelism().map_or(6, |n| n.get());
-            if cpus <= 12 { (cpus / 4).clamp(2, 3) } else { 6 }
+            if cpus <= 12 { (cpus / 3).clamp(2, 4) } else { 6 }
         };
         let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
         Pool::new("victory-under", threads.clamp(1, 16))

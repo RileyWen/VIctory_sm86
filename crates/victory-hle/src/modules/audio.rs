@@ -613,7 +613,15 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    thread_local! {
+        static PCM_SCRATCH: std::cell::Cell<Vec<i16>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut pcm = PCM_SCRATCH.take();
+    pcm.clear();
+    let want = xma::FRAME_SAMPLES * channels;
+    if pcm.capacity() < want {
+        pcm.reserve(want - pcm.capacity());
+    }
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
@@ -647,6 +655,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let skip = (voice.skip * channels).min(pcm.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(&pcm[skip..]);
+    PCM_SCRATCH.set(pcm);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -694,19 +703,24 @@ fn wake_decoder() {
                 .spawn(|| {
                     #[cfg(windows)]
                     {
-                        mmcss::ensure_pro_audio();
-                        use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-                        };
-                        // Run above Victory's ABOVE_NORMAL GPU helpers so real-time
-                        // audio rings do not underrun on 6-core CPUs (`VICTORY_AUDIO_PRIORITY`
-                        // overrides, -2..=2).
-                        let priority = std::env::var("VICTORY_AUDIO_PRIORITY")
+                        mmcss::ensure_timer_1ms();
+                        let mmcss_ok = mmcss::ensure_pro_audio();
+                        // Only apply Win32 priority when explicitly overridden or
+                        // when MMCSS is unavailable/disabled; calling SetThreadPriority
+                        // unconditionally after AvSetMmThreadCharacteristicsW resets
+                        // the MMCSS-managed priority class.
+                        let asked = std::env::var("VICTORY_AUDIO_PRIORITY")
                             .ok()
                             .and_then(|v| v.trim().parse::<i32>().ok())
-                            .map_or(THREAD_PRIORITY_HIGHEST, |p| p.clamp(-2, 2));
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                            .map(|p| p.clamp(-2, 2));
+                        if let Some(priority) = asked.or_else(|| {
+                            use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+                            (!mmcss_ok).then_some(THREAD_PRIORITY_HIGHEST)
+                        }) {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
                     }
                     loop {
                         xma().pump();
@@ -869,7 +883,6 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    mmcss::ensure_pro_audio();
     static SEEN: Mutex<u64> = Mutex::new(0);
     if command < 64 && *lock(&SEEN) & 1 << command == 0 {
         *lock(&SEEN) |= 1 << command;
@@ -910,7 +923,6 @@ extern "system" fn submit(
 }
 
 extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
-    mmcss::ensure_pro_audio();
     let Some(message) = state(this).messages.pop_front() else {
         return false;
     };
