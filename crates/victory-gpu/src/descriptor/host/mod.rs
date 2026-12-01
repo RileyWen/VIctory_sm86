@@ -25,6 +25,7 @@ macro_rules! once {
 
 
 mod alloc;
+mod sampler_table;
 mod spans;
 mod texture_queue;
 mod view_cache;
@@ -38,6 +39,9 @@ pub(crate) use alloc::{
     wait_dynamic_freed,
 };
 use alloc::*;
+pub(crate) use sampler_table::{
+    DedicatedSamplerHeap, HOST_SAMPLER_HEAP_SIZE, SamplerKey, SamplerTablePool, sampler_key,
+};
 pub(crate) use spans::{
     FLIPPED, NEW_LATER, PAGE_WRITES, PendingListFlip, SPANS_QUICK, STALE, Spans,
     TABLED_WRITES, flip_now, levels_changed, levels_changed_after, levels_waiting, next_start,
@@ -198,6 +202,9 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// Dynamic immediate-sampler descriptor table pool (present on shader-visible
+    /// sampler heaps; `None` on view heaps).
+    sampler_pool: Option<SamplerTablePool>,
 }
 
 
@@ -309,7 +316,24 @@ impl HostHeap {
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
-        let (heap, count, size) = if null == 0 {
+        let (heap, count, size) = if sampler {
+            let fitted = count.min(HOST_SAMPLER_HEAP_SIZE);
+            let size = HOST_SAMPLER_HEAP_SIZE;
+            if count > HOST_SAMPLER_HEAP_SIZE {
+                tracing::warn!(
+                    count,
+                    size,
+                    "host sampler heap capped at {size}; samplers past it read a default slot"
+                );
+            }
+            match make(size) {
+                Ok(heap) => (heap, fitted, size),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, size, sampler, "no host descriptor heap");
+                    return None;
+                }
+            }
+        } else if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
@@ -427,6 +451,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            sampler_pool: sampler.then(|| SamplerTablePool::new(cpu, gpu, step, count, size)),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1264,6 +1289,11 @@ impl HostHeap {
         self.id
     }
 
+    /// Dynamic immediate-sampler descriptor table pool for this sampler heap.
+    pub(crate) fn sampler_pool(&self) -> Option<&SamplerTablePool> {
+        self.sampler_pool.as_ref()
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     #[cfg(test)]
@@ -2090,6 +2120,9 @@ impl HostHeap {
                 );
             }
             return None;
+        }
+        if let Some(pool) = &self.sampler_pool {
+            pool.note_title_write(index);
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };

@@ -33,8 +33,10 @@ pub(crate) const LISTED: u8 = 3;
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
 const MOST: u64 = 256 << 20;
-/// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (32 << 20, 128);
+/// Bytes and textures of one submission at most (Phase J2c: shrunk from
+/// 32 MiB / 128 to 8 MiB / 32 so the first textures in a burst flip visible
+/// ~4x sooner instead of waiting behind 127 CPU detiles).
+const BATCH: (u64, usize) = (8 << 20, 32);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {

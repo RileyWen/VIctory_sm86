@@ -355,6 +355,67 @@ pub(crate) fn bounded_root_srvs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_none())
 }
 
+/// Whether immediate samplers (`s<n>, space0`) are bound through dynamic
+/// `D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER` descriptor tables instead of
+/// `D3D12_STATIC_SAMPLER_DESC`. Enabled by default so every pipeline has
+/// `NumStaticSamplers == 0` and can safely load/store in `ID3D12PipelineLibrary`
+/// without NVIDIA's static-sampler table index baking bug.
+/// `VICTORY_DYNAMIC_SAMPLERS=0` reverts to legacy static samplers.
+pub(crate) fn dynamic_samplers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_SAMPLERS").is_none_or(|v| v != "0"))
+}
+
+/// D3D12 root signature cost in 32-bit DWORDs (hardware limit: 64 DWORDs).
+pub(crate) fn root_signature_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            // SAFETY: union variant matches `ParameterType`.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            D3D12_ROOT_PARAMETER_TYPE_CBV
+            | D3D12_ROOT_PARAMETER_TYPE_SRV
+            | D3D12_ROOT_PARAMETER_TYPE_UAV => 2,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Dynamic sampler descriptor table for one stage's immediate samplers
+/// (`s0..s(N-1)` in `SAMPLER_SPACE`).
+pub(crate) struct ImmediateSamplers {
+    /// Root parameter index of the `D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER` table.
+    pub(crate) param: u32,
+    /// Host-normalized sampler descriptors for `s0..s(N-1)`.
+    pub(crate) keys: Box<[crate::descriptor::host::SamplerKey]>,
+    /// Lock-free 1-entry cache `(pool_tag, gpu_descriptor_handle_ptr)` for the
+    /// primary sampler heap; secondary heaps fall back to `pool.get_or_insert`.
+    pub(crate) cached: std::sync::OnceLock<(u64, u64)>,
+}
+
+impl ImmediateSamplers {
+    /// Resolves the `D3D12_GPU_DESCRIPTOR_HANDLE.ptr` for this stage's
+    /// immediate samplers inside `pool`, using the lock-free `OnceLock` fast
+    /// path on hits.
+    #[inline]
+    pub(crate) fn resolve_gpu(
+        &self,
+        pool: &crate::descriptor::host::SamplerTablePool,
+        device: &ID3D12Device,
+    ) -> Option<u64> {
+        let tag = pool.tag();
+        if let Some(&(cached_tag, cached_gpu)) = self.cached.get()
+            && cached_tag == tag
+        {
+            return Some(cached_gpu);
+        }
+        let gpu = pool.get_or_insert(device, &self.keys)?;
+        let _ = self.cached.set((tag, gpu));
+        Some(gpu)
+    }
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -366,6 +427,8 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Dynamic sampler descriptor table for immediate samplers (`s0..s(N-1)`).
+    pub(crate) immediate_samplers: Option<ImmediateSamplers>,
 }
 
 impl Stage {
@@ -385,6 +448,9 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Whether any stage binds immediate samplers through a dynamic sampler
+    /// descriptor table (`Stage::immediate_samplers.is_some()`).
+    pub(crate) has_immediate_samplers: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -478,6 +544,7 @@ impl HostPipeline {
         // graphics pipeline so we consume at most 4 root-signature dwords total.
         let mut shared_dirty_tags_param: Option<u32> = None;
         let mut shared_tag_bases_param: Option<u32> = None;
+        let mut pending_samplers: Vec<(usize, D3D12_SHADER_VISIBILITY)> = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
@@ -486,6 +553,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                immediate_samplers: None,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -624,26 +692,77 @@ impl HostPipeline {
                     });
                 }
             }
-            super::samplers::know(&t.static_samplers);
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                });
+            if !t.static_samplers.is_empty() {
+                pending_samplers.push((bound.len(), visibility));
             }
             bound.push(stage);
         }
+        let sampler_tables_needed = pending_samplers.len() as u32;
+        let base_dwords = root_signature_dwords(&params);
+        let use_dynamic_samplers = dynamic_samplers() && base_dwords + sampler_tables_needed <= 64;
+        if dynamic_samplers() && !use_dynamic_samplers && sampler_tables_needed > 0 {
+            tracing::warn!(
+                dwords = base_dwords,
+                sampler_tables_needed,
+                ?shaders,
+                "root signature near 64-dword limit; falling back to static samplers for this pipeline"
+            );
+        }
+        for (stage_idx, visibility) in pending_samplers {
+            let t = &stages[stage_idx].0.translated()?.host;
+            if use_dynamic_samplers {
+                let keys: Box<[crate::descriptor::host::SamplerKey]> = t
+                    .static_samplers
+                    .iter()
+                    .map(|s| crate::descriptor::host::sampler_key(s, aniso_point_mip_supported))
+                    .collect();
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                    NumDescriptors: keys.len() as u32,
+                    BaseShaderRegister: 0,
+                    RegisterSpace: SAMPLER_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                let param = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                bound[stage_idx].immediate_samplers = Some(ImmediateSamplers {
+                    param,
+                    keys,
+                    cached: std::sync::OnceLock::new(),
+                });
+            } else {
+                super::samplers::know(&t.static_samplers);
+                for (n, s) in t.static_samplers.iter().enumerate() {
+                    samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                        Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                        MipLODBias: s.mip_lod_bias,
+                        MaxAnisotropy: s.max_anisotropy,
+                        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                        BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                        MinLOD: s.min_lod,
+                        MaxLOD: s.max_lod,
+                        ShaderRegister: n as u32,
+                        RegisterSpace: SAMPLER_SPACE,
+                        ShaderVisibility: visibility,
+                    });
+                }
+            }
+        }
+        let has_immediate_samplers = bound.iter().any(|s| s.immediate_samplers.is_some());
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -694,6 +813,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                has_immediate_samplers,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -747,6 +867,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                has_immediate_samplers,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -863,6 +984,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
+            has_immediate_samplers,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
@@ -1079,9 +1201,9 @@ fn root_signature(
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
                 NumParameters: params.len() as u32,
-                pParameters: params.as_ptr(),
+                pParameters: if params.is_empty() { std::ptr::null() } else { params.as_ptr() },
                 NumStaticSamplers: samplers.len() as u32,
-                pStaticSamplers: samplers.as_ptr(),
+                pStaticSamplers: if samplers.is_empty() { std::ptr::null() } else { samplers.as_ptr() },
                 Flags: input
                     | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
@@ -1566,5 +1688,53 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn phase_j_dynamic_sampler_root_sig_dwords_and_budget() {
+        let range = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+            NumDescriptors: 4,
+            BaseShaderRegister: 0,
+            RegisterSpace: SAMPLER_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: 16,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
+        // 16 constants + 2 (root SRV) + 1 (sampler descriptor table) = 19 dwords.
+        assert_eq!(root_signature_dwords(&params), 19);
     }
 }

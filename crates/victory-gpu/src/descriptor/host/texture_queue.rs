@@ -488,6 +488,14 @@ impl TextureQueue {
                 }
             }
         }
+        // When `again + fresh` hit `max`, report the true pending backlog of
+        // `due_again + due_fresh` slots due at `<= frame` so adaptive backlog
+        // budgets and diagnostics are never truncated at `max`.
+        if capped && fresh_pri && (due.again.len() + due.fresh.len()) >= max {
+            let true_again = self.due_again.range(..=(frame, u32::MAX)).count() as u64;
+            let true_fresh = self.due_fresh.range(..=(frame, u32::MAX)).count() as u64;
+            c[1] = c[1].max(true_again + true_fresh);
+        }
         (due, c)
     }
 }
@@ -1463,6 +1471,24 @@ mod tests {
         assert!(!q.slots.contains_key(&11));
         assert!(q.slots.contains_key(&12));
         assert_eq!(q.due_and_census(5).1, q.census(5));
+    }
+
+    #[test]
+    fn phase_j_census_reports_true_backlog_beyond_cap() {
+        let mut q = TextureQueue::default();
+        // 1,200 fresh slots due at frame 5, plus 200 future fresh slots due at frame 20.
+        for s in 0..1200u32 {
+            q.written(s, 5, 5, false);
+        }
+        for s in 1200..1400u32 {
+            q.written(s, 5, 20, false);
+        }
+        // Capped at 512: returned due set is bounded to 512, while census[1]
+        // reports the exact 1,200 due slots (never truncated at 512).
+        let (due, census) = q.due_and_census_capped(5, 512);
+        assert_eq!(due.again.len() + due.fresh.len(), 512);
+        assert_eq!(census[0], 1400);
+        assert_eq!(census[1], 1200);
     }
 }
 

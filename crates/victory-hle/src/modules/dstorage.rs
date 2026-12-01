@@ -568,6 +568,45 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+/// Default initial staging buffer size before the title calls
+/// `SetStagingBufferSize`: 128 MiB on hosts with `>= 32 GiB` RAM, else the
+/// console's 32 MiB (`VICTORY_DSTORAGE_STAGING_MB` overrides).
+fn default_staging_bytes(total_ram_bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    if total_ram_bytes >= 32 * GIB {
+        128 << 20
+    } else {
+        STAGING
+    }
+}
+
+fn host_total_ram_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{
+            GlobalMemoryStatusEx, MEMORYSTATUSEX,
+        };
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `status.dwLength` is initialized to the exact struct size.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return status.ullTotalPhys;
+        }
+    }
+    0
+}
+
+fn initial_staging_bytes() -> u64 {
+    std::env::var("VICTORY_DSTORAGE_STAGING_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb << 20)
+        .unwrap_or_else(|| default_staging_bytes(host_total_ram_bytes()))
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -640,7 +679,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: STAGING,
+                    staging: initial_staging_bytes(),
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -699,11 +738,11 @@ fn scheduler() -> Option<&'static Scheduler> {
 }
 
 fn default_dstorage_workers(cpus: usize) -> usize {
-    // On 6-core (<=12 logical CPU) systems, 3 decompression workers saturate
-    // NVMe streaming on the isolated background cores (Cores 3-5) without
-    // oversubscribing the title, `victory-list`, or L3 cache.
+    // On 6-core (<=12 logical CPU) systems, 4 decompression workers keep
+    // high-LOD geometry and texture RPF decompression flowing across isolated
+    // background cores (Cores 3-5) without oversubscribing `victory-list`.
     if cpus <= 12 {
-        (cpus / 4).clamp(2, 3)
+        (cpus / 3).clamp(2, 4)
     } else {
         cpus
     }
@@ -933,18 +972,36 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
-                requests = *requests,
-                mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
-                busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
-                reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
-                staging_waits = std::mem::take(&mut self.refused),
-                bcpack_mb = self.bcpack.0 / 1_000_000,
-                bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
-                waiting,
-                "dstorage: last {:.1} s",
-                elapsed.as_secs_f64()
-            );
+            let secs = elapsed.as_secs_f64();
+            let mb_per_s = *bytes as f64 / secs / 1e6;
+            let staging_waits = std::mem::take(&mut self.refused);
+            if mb_per_s >= 10.0 || staging_waits > 0 {
+                tracing::info!(
+                    requests = *requests,
+                    mb_per_s = format_args!("{mb_per_s:.1}"),
+                    busy_workers = format_args!("{:.2}", busy.as_secs_f64() / secs),
+                    reading_workers = format_args!("{:.2}", reading / secs),
+                    staging_waits,
+                    bcpack_mb = self.bcpack.0 / 1_000_000,
+                    bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / secs),
+                    waiting,
+                    "dstorage: last {:.1} s",
+                    secs
+                );
+            } else {
+                tracing::debug!(
+                    requests = *requests,
+                    mb_per_s = format_args!("{mb_per_s:.1}"),
+                    busy_workers = format_args!("{:.2}", busy.as_secs_f64() / secs),
+                    reading_workers = format_args!("{:.2}", reading / secs),
+                    staging_waits,
+                    bcpack_mb = self.bcpack.0 / 1_000_000,
+                    bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / secs),
+                    waiting,
+                    "dstorage: last {:.1} s",
+                    secs
+                );
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -2681,9 +2738,18 @@ mod tests {
     }
 
     #[test]
-    fn phase_i_default_dstorage_workers_right_sized_for_6c_12t() {
+    fn phase_j_staging_and_workers_scale_with_ram_and_cpus() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(default_staging_bytes(16 * GIB), 32 * MIB);
+        assert_eq!(default_staging_bytes(31 * GIB), 32 * MIB);
+        assert_eq!(default_staging_bytes(32 * GIB), 128 * MIB);
+        assert_eq!(default_staging_bytes(80 * GIB), 128 * MIB);
+
+        assert_eq!(default_dstorage_workers(6), 2);
         assert_eq!(default_dstorage_workers(8), 2);
-        assert_eq!(default_dstorage_workers(12), 3);
+        assert_eq!(default_dstorage_workers(9), 3);
+        assert_eq!(default_dstorage_workers(12), 4);
         assert_eq!(default_dstorage_workers(16), 16);
         assert_eq!(default_dstorage_workers(24), 24);
     }

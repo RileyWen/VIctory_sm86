@@ -468,14 +468,23 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<(Arc<Pending>, bool)> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
+        let mut urgent = false;
         let mut p = self.screen.pop_front();
+        if p.is_some() {
+            urgent = true;
+        }
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            if let Some(req) = self.requested.pop_front() {
+                p = Some(req);
+                urgent = true;
+            } else {
+                p = unclaimed(&mut self.early);
+            }
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -486,7 +495,7 @@ impl Queue {
         }
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, urgent))
     }
 }
 
@@ -519,11 +528,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next(screens_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
-            return p;
+        if let Some(item) = queue.pop(screens_only, slow_limit()) {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -585,8 +594,26 @@ fn workers() -> bool {
                     }
                     crate::cores::assign_role("victory-pipelines", crate::cores::CoreRole::BackgroundCompile);
                     loop {
-                        let p = next(screens_only);
+                        let (p, urgent) = next(screens_only);
+                        // Temporarily boost thread priority for on-screen REQUESTED
+                        // pipelines so active scene meshes do not starve at 0.48 PSO/s
+                        // behind dstorage/gameplay threads while speculative EARLY
+                        // compilations remain at THREAD_PRIORITY_LOWEST.
+                        if lowest && urgent {
+                            // SAFETY: plain call on our own thread.
+                            unsafe {
+                                use windows::Win32::System::Threading::*;
+                                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                            }
+                        }
                         p.make();
+                        if lowest && urgent {
+                            // SAFETY: plain call on our own thread.
+                            unsafe {
+                                use windows::Win32::System::Threading::*;
+                                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                            }
+                        }
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -713,10 +740,13 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        let (p1, u1) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p1, &requested) && u1);
+        let (p2, u2) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p2, &promoted) && u2);
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
+        let (p3, u3) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p3, &earlier) && !u3);
         assert!(queue.pop(false, 1).is_none());
     }
 
@@ -731,15 +761,16 @@ mod tests {
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap().0, &quick));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap().0, &long));
         assert!(queue.pop(false, 1).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        let (popped, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&popped, &asked) && urgent);
         assert!(!asked.was_slow.load(Ordering::Relaxed));
         assert!(queue.pop(false, 1).is_none());
         queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap().0, &longer));
         assert!(queue.pop(false, 1).is_none());
     }
 
@@ -756,8 +787,10 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
+        let (ps, us) = queue.pop(true, 1).unwrap();
+        assert!(Arc::ptr_eq(&ps, &screen) && us);
         assert!(queue.pop(true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        let (pw, uw) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&pw, &world) && uw);
     }
 }

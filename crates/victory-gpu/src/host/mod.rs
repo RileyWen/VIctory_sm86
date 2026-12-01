@@ -61,6 +61,10 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Dedicated 2048-descriptor shader-visible sampler heap for dynamic
+    /// immediate-sampler descriptor tables (used when no title sampler heap is
+    /// bound or a title sampler heap's embedded pool is exhausted).
+    immediate_samplers: OnceLock<Option<crate::descriptor::host::DedicatedSamplerHeap>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1031,6 +1035,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            immediate_samplers: OnceLock::new(),
         })
     }
 }
@@ -2449,6 +2454,17 @@ impl Host {
                     Some(heap)
                 }
             })
+            .as_ref()
+    }
+
+    /// Dedicated 2048-descriptor shader-visible sampler heap and pool for
+    /// dynamic immediate-sampler descriptor tables, isolated from
+    /// [`Self::fallback_sampler_heap`].
+    pub(crate) fn immediate_sampler_heap(
+        &self,
+    ) -> Option<&crate::descriptor::host::DedicatedSamplerHeap> {
+        self.immediate_samplers
+            .get_or_init(|| crate::descriptor::host::DedicatedSamplerHeap::new(&self.device))
             .as_ref()
     }
 }

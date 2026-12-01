@@ -1094,13 +1094,16 @@ impl State {
         let baking = crate::texture::BAKING.get();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let frame_pass = !required && !baking && sync.is_none();
-        // Phase H3a: if this frame's `VICTORY_TEXSPK_PASS_MS` budget is already
-        // spent by an earlier run (e.g. `early_textures`), skip the heavy queue
-        // prep/scan and only flip already-uploaded slots to visible.
-        if frame_pass && let Some(cap) = texspk_pass_ms() {
+        // Phase H3a / J2: if this frame's effective `VICTORY_TEXSPK_PASS_MS`
+        // net upload budget is already spent by an earlier run (e.g.
+        // `early_textures`), skip the heavy queue prep/scan and only flip
+        // already-uploaded slots to visible.
+        if frame_pass && let Some(base_cap) = texspk_pass_ms() {
             if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                 PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
             }
+            let prev_backlog = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
+            let cap = effective_texspk_cap_ms(base_cap, texspk_backlog_ms(), prev_backlog);
             if pass_span_left(
                 std::time::Duration::from_millis(cap),
                 cap,
@@ -1114,48 +1117,60 @@ impl State {
                 return false;
             }
         }
-        before(0, || {
-            // Room again: the slots held back while the card was full are
-            // due now (`full_card_pass`).
+        // Phase J2a: deduplicate heavy `before(0)` queue maintenance and
+        // `texture_views_remade()` to at most once per frame for non-bake
+        // passes, while always flipping finished async uploads to visible.
+        let run_heavy_prep = baking || PREP_FRAME.swap(frame, Ordering::Relaxed) != frame;
+        if run_heavy_prep {
+            before(0, || {
+                // Room again: the slots held back while the card was full are
+                // due now (`full_card_pass`).
+                if room {
+                    host.texture_slots_room(frame);
+                }
+                // Slots whose texture's memory the runtime mapped, unmapped or
+                // wrote since the last pass are due again.
+                host.texture_slots_remapped(frame);
+                if baking {
+                    host.texture_slots_bake_written(frame);
+                }
+                host.texture_slots_short(frame);
+            });
+            before(1, || {
+                // The slots of textures whose first level with memory (levels
+                // on demand), or whose host copy for one with more levels,
+                // changed since the last pass are made again from it; those
+                // whose new view's upload has run are made from that.
+                host.texture_views_remade();
+                host.texture_slots_flip();
+            });
+            // And with room, the textures whose upload left a held level
+            // without the card's memory are uploaded again.
             if room {
-                host.texture_slots_room(frame);
+                before(0, || host.texture_slots_waiting(frame));
             }
-            // Slots whose texture's memory the runtime mapped, unmapped or
-            // wrote since the last pass are due again.
-            host.texture_slots_remapped(frame);
-            if baking {
-                host.texture_slots_bake_written(frame);
-            }
-            host.texture_slots_short(frame);
-        });
-        before(1, || {
-            // The slots of textures whose first level with memory (levels
-            // on demand), or whose host copy for one with more levels,
-            // changed since the last pass are made again from it; those
-            // whose new view's upload has run are made from that.
-            host.texture_views_remade();
-            host.texture_slots_flip();
-        });
-        // And with room, the textures whose upload left a held level
-        // without the card's memory are uploaded again.
-        if room {
-            before(0, || host.texture_slots_waiting(frame));
+        } else {
+            before(1, || {
+                host.texture_slots_flip();
+            });
         }
-        // Cap non-bake scans to 512 slots (Phase H1a + H3a): an 8-16 ms pass
-        // only consumes tens to ~150 slots, so bounding `due_and_census_capped`
-        // keeps texture-queue lock holds under ~0.15 ms and skips recheck floods.
+        // Cap non-bake scans to 512 in steady state, rising to 1024 during
+        // active scene/cutscene backlogs so adaptive catch-up has plenty of
+        // fresh/again slots while keeping lock holds short.
+        let prev_backlog = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
         let due_limit = if baking {
             1 << 16
         } else if frame_pass {
-            512
+            if prev_backlog >= TEXSPK_BACKLOG_THRESHOLD { 1024 } else { 512 }
         } else {
             4096
         };
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, due_limit));
-        // (Those that are due later after all that are due.)
-        let on_time = due.len();
+        // Use the true due backlog reported by `census[1]` (not truncated at
+        // `due_limit`) so adaptive backlog catch-up triggers accurately.
+        let on_time = (census[1] as usize).max(due.len());
         if baking {
             before(2, || {
                 let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
@@ -1237,8 +1252,9 @@ impl State {
         };
 
         // A frame's runs of the pass (its own and the early ones, not those
-        // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
-        // ([`texspk_pass_ms`]), including pre-loop `before(0..2)` overhead.
+        // before a bake) share `VICTORY_TEXSPK_PASS_MS` (or the adaptive
+        // `VICTORY_TEXSPK_BACKLOG_MS` ceiling during heavy scene backlogs) for
+        // net upload work only (`PASS_FRAME_NANOS` excludes `before(0..2)`).
         let span = if !room && frame_pass {
             span.min(std::time::Duration::from_millis(2))
         } else {
@@ -1247,15 +1263,17 @@ impl State {
         let began = std::time::Instant::now();
         let pre_ns = began.duration_since(entered).as_nanos() as u64;
         let span = match texspk_pass_ms() {
-            Some(cap) if frame_pass => {
+            Some(base_cap) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                pass_span_left(
-                    span,
-                    cap,
-                    PASS_FRAME_NANOS.load(Ordering::Relaxed).saturating_add(pre_ns),
-                )
+                let cap = effective_texspk_cap_ms(base_cap, texspk_backlog_ms(), on_time as u64);
+                let effective_span = if cap > base_cap && PASS_BUDGET.get().is_none() && room {
+                    span.max(std::time::Duration::from_millis(cap))
+                } else {
+                    span
+                };
+                pass_span_left(effective_span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
         };
@@ -1694,9 +1712,42 @@ impl State {
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
         if frame_pass && texspk_pass_ms().is_some() {
-            PASS_FRAME_NANOS.fetch_add(entered.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
         served
+    }
+}
+
+/// The last frame that ran heavy `before(0)` texture-queue maintenance and
+/// `texture_views_remade()` (deduplicated to once per frame in Phase J2a).
+static PREP_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// True due-backlog threshold above which `effective_texspk_cap_ms` expands
+/// the per-frame net upload cap from `VICTORY_TEXSPK_PASS_MS` (8 ms) up to
+/// `VICTORY_TEXSPK_BACKLOG_MS` (default 18 ms).
+const TEXSPK_BACKLOG_THRESHOLD: u64 = 256;
+
+/// Adaptive backlog upload cap in milliseconds (`VICTORY_TEXSPK_BACKLOG_MS`,
+/// default `18`; `0` disables adaptive expansion).
+fn texspk_backlog_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXSPK_BACKLOG_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(18)
+            .min(1000)
+    })
+}
+
+/// Effective per-frame net upload cap in milliseconds: keeps `base_cap_ms` in
+/// steady state (`due_backlog < 256`), expanding gently to `backlog_ms` while
+/// a scene cut / cutscene replay backlog drains.
+fn effective_texspk_cap_ms(base_cap_ms: u64, backlog_ms: u64, due_backlog: u64) -> u64 {
+    if backlog_ms > base_cap_ms && due_backlog >= TEXSPK_BACKLOG_THRESHOLD {
+        backlog_ms
+    } else {
+        base_cap_ms
     }
 }
 
@@ -1824,5 +1875,19 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+
+    #[test]
+    fn phase_j_adaptive_backlog_budget() {
+        use super::effective_texspk_cap_ms;
+        // Steady state (< 256 due) stays on base 8 ms cap.
+        assert_eq!(effective_texspk_cap_ms(8, 18, 0), 8);
+        assert_eq!(effective_texspk_cap_ms(8, 18, 255), 8);
+        // Active scene/cutscene backlog (>= 256 due) expands gently to 18 ms.
+        assert_eq!(effective_texspk_cap_ms(8, 18, 256), 18);
+        assert_eq!(effective_texspk_cap_ms(8, 18, 12_964), 18);
+        // Explicitly disabled (backlog_ms == 0 or <= base_cap_ms) stays at base.
+        assert_eq!(effective_texspk_cap_ms(8, 0, 12_964), 8);
+        assert_eq!(effective_texspk_cap_ms(16, 12, 12_964), 16);
     }
 }
