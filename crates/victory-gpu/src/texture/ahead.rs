@@ -32,9 +32,9 @@ pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
-const MOST: u64 = 96 << 20;
+const MOST: u64 = 256 << 20;
 /// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+const BATCH: (u64, usize) = (32 << 20, 128);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -205,7 +205,19 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
             };
             for n in 0..2 {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
-                std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
+                std::thread::Builder::new()
+                    .name(format!("uploads ahead {n}"))
+                    .spawn(move || {
+                        if std::thread::available_parallelism().map_or(false, |c| c.get() <= 12) {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            // SAFETY: lowers this background texture-detile worker's priority on 6-core CPUs.
+                            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        }
+                        worker.work()
+                    })
+                    .ok()?;
             }
             Some(Queue(queue))
         })

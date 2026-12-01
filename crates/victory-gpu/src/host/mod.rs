@@ -218,7 +218,10 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
 }
 
 mod residency_fence;
-pub(crate) use residency_fence::{ensure_mapped_on, mapped, mapped_buffer, mapped_sync, not_resident, resident};
+pub(crate) use residency_fence::{
+    ensure_mapped_on, mapped, mapped_buffer, mapped_sync, not_resident, resident, resident_sync,
+    wait_residency_sync,
+};
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader

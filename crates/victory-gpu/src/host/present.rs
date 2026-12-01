@@ -86,7 +86,13 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
+                    match b.Map(0, None, Some(&mut data)) {
+                        Ok(()) => Ok(()),
+                        Err(_) => {
+                            wait_residency_sync(&self.device)?;
+                            b.Map(0, None, Some(&mut data))
+                        }
+                    }
                 })
         };
         #[cfg(feature = "diagnostics")]
@@ -1254,7 +1260,13 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
                     mapped_buffer(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
+                    match b.Map(0, None, Some(&mut data)) {
+                        Ok(()) => Ok(()),
+                        Err(_) => {
+                            wait_residency_sync(&self.device)?;
+                            b.Map(0, None, Some(&mut data))
+                        }
+                    }
                 })
         };
         #[cfg(feature = "diagnostics")]
@@ -1343,7 +1355,13 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
                     mapped_buffer(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
+                    match b.Map(0, None, Some(&mut data)) {
+                        Ok(()) => Ok(()),
+                        Err(_) => {
+                            wait_residency_sync(&self.device)?;
+                            b.Map(0, None, Some(&mut data))
+                        }
+                    }
                 })
         };
         match made {

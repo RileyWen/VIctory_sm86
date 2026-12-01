@@ -869,6 +869,7 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
+    mmcss::ensure_pro_audio();
     static SEEN: Mutex<u64> = Mutex::new(0);
     if command < 64 && *lock(&SEEN) & 1 << command == 0 {
         *lock(&SEEN) |= 1 << command;
@@ -909,6 +910,7 @@ extern "system" fn submit(
 }
 
 extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
+    mmcss::ensure_pro_audio();
     let Some(message) = state(this).messages.pop_front() else {
         return false;
     };

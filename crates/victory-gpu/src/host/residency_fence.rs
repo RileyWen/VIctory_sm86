@@ -89,12 +89,53 @@ static SIGNALED_VAL: AtomicU64 = AtomicU64::new(0);
 /// Highest fence value known completed on the GPU (lock-free fast-path bound).
 static COMPLETED_VAL: AtomicU64 = AtomicU64::new(0);
 
+/// Asynchronous `ID3D12Device3::EnqueueMakeResident` state.
+///
+/// Serializes only the monotonic `(next_val += 1, EnqueueMakeResident)` pair
+/// (microsecond non-blocking WDDM call) so fence signal values never invert
+/// across threads; GPU queues wait on `fence` via `ID3D12CommandQueue::Wait`
+/// inside [`ensure_mapped_on`] with zero CPU blocking.
+struct ResidencyQueue {
+    device3: ID3D12Device3,
+    fence: ID3D12Fence,
+    next_val: Mutex<u64>,
+}
+
+// SAFETY: `ID3D12Device3` and `ID3D12Fence` are free-threaded COM objects;
+// `next_val` serializes `EnqueueMakeResident` fence ordering.
+unsafe impl Send for ResidencyQueue {}
+// SAFETY: as above.
+unsafe impl Sync for ResidencyQueue {}
+
+static RESIDENCY_QUEUE: OnceLock<Option<ResidencyQueue>> = OnceLock::new();
+/// Latest fence value queued via `EnqueueMakeResident`.
+static RESIDENCY_SIGNALED: AtomicU64 = AtomicU64::new(0);
+/// Highest `RESIDENCY_QUEUE` fence value known completed on the GPU.
+static RESIDENCY_COMPLETED: AtomicU64 = AtomicU64::new(0);
+
+fn residency_queue(device: &ID3D12Device) -> Option<&'static ResidencyQueue> {
+    RESIDENCY_QUEUE
+        .get_or_init(|| {
+            let device3: ID3D12Device3 = device.cast().ok()?;
+            // SAFETY: plain fence creation on a live device.
+            let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+            Some(ResidencyQueue {
+                device3,
+                fence,
+                next_val: Mutex::new(0),
+            })
+        })
+        .as_ref()
+}
+
 /// Telemetry: `[sync_calls, sync_us, sync_max_us]`.
 static MAPPED_SYNC: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Telemetry: `[async_notes, async_gpu_waits]`.
 static MAPPED_ASYNC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Telemetry: `[resident_calls, resident_us, resident_max_us]`.
+/// Telemetry: `[resident_sync_calls, resident_sync_us, resident_sync_max_us]`.
 static RESIDENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Telemetry: `[resident_async_calls, resident_async_gpu_waits]`.
+static RESIDENT_ASYNC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn init_aside(device: &ID3D12Device) -> windows::core::Result<Aside> {
     // SAFETY: plain D3D12 object creation; kept alive inside `Aside::_keep`.
@@ -185,6 +226,7 @@ pub(crate) fn mapped_sync(device: &ID3D12Device) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
+    wait_residency_sync(device)?;
     let started = std::time::Instant::now();
     let (fence, target_val) = {
         let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,21 +278,81 @@ pub(crate) fn mapped_sync(device: &ID3D12Device) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Ensures every pending async `MakeResident` recorded via [`mapped`] /
-/// [`mapped_buffer`] is mapped before `queue` executes its next command list,
-/// using a hardware GPU-side `ID3D12CommandQueue::Wait` (zero CPU blocking).
+/// Ensures every pending async `MakeResident` recorded via [`resident`],
+/// [`mapped`], or [`mapped_buffer`] is resident and mapped before `queue`
+/// executes its next command list, using hardware GPU-side
+/// `ID3D12CommandQueue::Wait` (zero CPU blocking).
 #[inline]
 pub(crate) fn ensure_mapped_on(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     if !wait_resident() || async_mode() == AsyncMode::Off {
         return;
     }
+    let res_target = RESIDENCY_SIGNALED.load(Ordering::Acquire);
+    let need_res = res_target > RESIDENCY_COMPLETED.load(Ordering::Acquire);
     let pending = PENDING_GEN.load(Ordering::Acquire);
-    if pending == FLUSHED_GEN.load(Ordering::Acquire)
-        && SIGNALED_VAL.load(Ordering::Acquire) <= COMPLETED_VAL.load(Ordering::Acquire)
-    {
+    let need_aside = pending != FLUSHED_GEN.load(Ordering::Acquire)
+        || SIGNALED_VAL.load(Ordering::Acquire) > COMPLETED_VAL.load(Ordering::Acquire);
+    if !need_res && !need_aside {
         return;
     }
-    ensure_mapped_slow(device, queue);
+    if need_res {
+        ensure_residency_on(device, queue, res_target);
+    }
+    if need_aside {
+        ensure_mapped_slow(device, queue);
+    }
+}
+
+#[cold]
+fn ensure_residency_on(device: &ID3D12Device, queue: &ID3D12CommandQueue, target: u64) {
+    let Some(rq) = residency_queue(device) else {
+        return;
+    };
+    // SAFETY: valid D3D12 fence.
+    let done = unsafe { rq.fence.GetCompletedValue() };
+    if done >= target {
+        RESIDENCY_COMPLETED.fetch_max(done, Ordering::Release);
+        return;
+    }
+    // SAFETY: `queue` and `rq.fence` belong to the same D3D12 device.
+    if let Err(e) = unsafe { queue.Wait(&rq.fence, target) } {
+        tracing::warn!(error = %e, "async EnqueueMakeResident queue.Wait failed");
+        return;
+    }
+    let waits = RESIDENT_ASYNC[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if waits == 1 || waits.is_multiple_of(1000) {
+        tracing::info!(
+            "async EnqueueMakeResident (VICTORY_ASYNC_RESIDENT=1): {} resources batched into {waits} GPU-side queue waits (0 ms CPU stall)",
+            RESIDENT_ASYNC[0].load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// Synchronously waits for any previously enqueued `EnqueueMakeResident` calls
+/// to finish on the GPU without double-incrementing residency refcounts.
+pub(crate) fn wait_residency_sync(device: &ID3D12Device) -> windows::core::Result<()> {
+    let target = RESIDENCY_SIGNALED.load(Ordering::Acquire);
+    if target <= RESIDENCY_COMPLETED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let Some(rq) = residency_queue(device) else {
+        return Ok(());
+    };
+    // SAFETY: valid D3D12 fence and temporary event handle.
+    unsafe {
+        let completed = rq.fence.GetCompletedValue();
+        if completed < target {
+            let event = CreateEventW(None, false, false, None)?;
+            let res = rq.fence.SetEventOnCompletion(target, event);
+            if res.is_ok() {
+                WaitForSingleObject(event, INFINITE);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            res?;
+        }
+    }
+    RESIDENCY_COMPLETED.fetch_max(target, Ordering::Release);
+    Ok(())
 }
 
 #[cold]
@@ -304,8 +406,46 @@ fn ensure_mapped_slow(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     }
 }
 
-/// New memory (made with [`not_resident`]) is resident when this returns.
+/// Makes new memory (created with [`not_resident`]) resident.
+///
+/// With `VICTORY_ASYNC_RESIDENT` (default ON), uses non-blocking
+/// `ID3D12Device3::EnqueueMakeResident` signaled onto a dedicated residency
+/// fence that [`ensure_mapped_on`] waits for on the GPU queue (0 ms CPU stall).
+/// Falls back to [`resident_sync`] when disabled or on devices without
+/// `ID3D12Device3`.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    if !wait_resident() {
+        return Ok(());
+    }
+    if async_mode() != AsyncMode::Off
+        && let Some(rq) = residency_queue(device)
+    {
+        let pageable: ID3D12Pageable = object.cast()?;
+        let mut guard = rq.next_val.lock().unwrap_or_else(|e| e.into_inner());
+        let val = *guard + 1;
+        // SAFETY: live device3, pageable resource, and fence; monotonic `val`
+        // serialized by `rq.next_val` so fence signaling never inverts.
+        unsafe {
+            rq.device3.EnqueueMakeResident(
+                D3D12_RESIDENCY_FLAG_NONE,
+                &[Some(pageable)],
+                &rq.fence,
+                val,
+            )?;
+        }
+        *guard = val;
+        RESIDENCY_SIGNALED.store(val, Ordering::Release);
+        drop(guard);
+        RESIDENT_ASYNC[0].fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+    resident_sync(device, object)
+}
+
+/// Synchronously makes new memory (created with [`not_resident`]) resident
+/// before returning. Used for 64 MiB texture-pool heaps (`pool.rs`) and as
+/// fallback when `VICTORY_ASYNC_RESIDENT=0`.
+pub(crate) fn resident_sync(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -322,7 +462,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
         SAID.store(n / 1000, Ordering::Relaxed);
         tracing::info!(
-            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new memory waited for synchronously (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
             RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
             RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
         );
