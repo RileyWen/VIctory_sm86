@@ -682,10 +682,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
                         #[cfg(windows)]
-                        if priority != 0 {
-                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                            // SAFETY: this thread's own priority.
-                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        {
+                            if priority != 0 {
+                                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                                // SAFETY: this thread's own priority.
+                                unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                            }
+                            victory_gpu::isolate_background_io("dstorage");
                         }
                         work(scheduler, priority)
                     })

@@ -1243,32 +1243,37 @@ mod phase_e_tests {
         let shadow = Shadow::unbacked(base as u64, backing.as_mut_ptr(), LEN as u64, false);
         assert_eq!(shadow.clean_all_at.load(Ordering::Relaxed), 0);
 
-        // Publish two partial clean spans [base + 1 MiB, base + 2 MiB) and [base + 4 MiB, base + 5 MiB)
-        // at asking watermark 100.
-        let (a0, b0) = (base + (1 << 20), base + (2 << 20));
-        let (a1, b1) = (base + (4 << 20), base + (5 << 20));
+        // Publish 4 disjoint partial clean spans across all 4 slots (0..4) at
+        // asking watermark 100.
+        let spans = [
+            (base + (1 << 20), base + (2 << 20)),
+            (base + (3 << 20), base + (4 << 20)),
+            (base + (5 << 20), base + (6 << 20)),
+            (base + (6 << 20) + 4096, base + (7 << 20)),
+        ];
         let seq = shadow.ranged_seq.load(Ordering::Relaxed);
         shadow.ranged_seq.store(seq + 1, Ordering::Release);
-        shadow.ranged_fast[0].store(a0 as u64, Ordering::Relaxed);
-        shadow.ranged_fast[1].store(b0 as u64, Ordering::Relaxed);
-        shadow.ranged_fast[2].store(100, Ordering::Relaxed);
-        shadow.ranged_fast[3].store(a1 as u64, Ordering::Relaxed);
-        shadow.ranged_fast[4].store(b1 as u64, Ordering::Relaxed);
-        shadow.ranged_fast[5].store(100, Ordering::Relaxed);
+        for (i, &(a, b)) in spans.iter().enumerate() {
+            shadow.ranged_fast[i * 3].store(a as u64, Ordering::Relaxed);
+            shadow.ranged_fast[i * 3 + 1].store(b as u64, Ordering::Relaxed);
+            shadow.ranged_fast[i * 3 + 2].store(100, Ordering::Relaxed);
+        }
         shadow.ranged_seq.store(seq + 2, Ordering::Release);
 
         crate::watch::with_journal(|j| {
-            // Contained in slot 0 and slot 1 -> lock-free hit (journal has no writes at `base`).
-            assert!(shadow.ranged_clean_lockfree(a0 + 4096, a0 + 65536, j));
-            assert!(shadow.ranged_clean_lockfree(a1, b1, j));
-            // Outside both spans or spanning across gap -> conservative miss.
+            // Contained in every slot 0..4 -> lock-free hit (journal has no writes at `base`).
+            for &(a, b) in &spans {
+                assert!(shadow.ranged_clean_lockfree(a + 4096, a + 65536, j));
+                assert!(shadow.ranged_clean_lockfree(a, b, j));
+            }
+            // Outside all spans or spanning across gap -> conservative miss.
             assert!(!shadow.ranged_clean_lockfree(base, base + 4096, j));
-            assert!(!shadow.ranged_clean_lockfree(a0, b1, j));
+            assert!(!shadow.ranged_clean_lockfree(spans[0].0, spans[1].1, j));
             // Odd seqlock (writer in progress) -> conservative miss.
             shadow.ranged_seq.store(seq + 3, Ordering::Release);
-            assert!(!shadow.ranged_clean_lockfree(a0 + 4096, a0 + 65536, j));
+            assert!(!shadow.ranged_clean_lockfree(spans[0].0 + 4096, spans[0].0 + 65536, j));
             shadow.ranged_seq.store(seq + 4, Ordering::Release);
-            assert!(shadow.ranged_clean_lockfree(a0 + 4096, a0 + 65536, j));
+            assert!(shadow.ranged_clean_lockfree(spans[3].0 + 4096, spans[3].0 + 65536, j));
         });
     }
 

@@ -65,19 +65,19 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Four ranges of title memory taken whole (3 most recent distinct spans in
+    /// `0..3` plus the longest in slot `3`), and the asking after which each was
+    /// ([`Shadow::copy_stale`]). A page a range holds in part cannot say so in
+    /// `copied`. Locked inside `copied`'s lock.
+    ranged: Mutex<[(usize, usize, u64); 4]>,
     /// Fast-path flag: true once `ranged` holds any non-zero asking.
     has_ranged: AtomicBool,
-    /// Lock-free seqlock mirror of `ranged[0..2]` (`[from0, to0, now0, from1, to1, now1]`).
+    /// Lock-free seqlock mirror of `ranged[0..4]` (`[from_i, to_i, now_i]` x 4).
     /// Odd `ranged_seq` indicates a writer updating under `copied`/`ranged`; even
     /// non-zero `ranged_seq` allows O(1) lock-free `nothing_new_with` skips even
-    /// on partial ranges and >2 MiB buffers where `clean_all_at == 0`.
+    /// on partial ranges and >2 MiB multi-region buffers where `clean_all_at == 0`.
     ranged_seq: AtomicU64,
-    ranged_fast: [AtomicU64; 6],
+    ranged_fast: [AtomicU64; 12],
     /// Monotonic asking watermark at which EVERY page of `[start, start + len)`
     /// was already copied and clean (`0` until the full copy is populated).
     /// Paired with `watch::JournalView::bucket_clean_since`, proves `nothing_new`
@@ -544,7 +544,7 @@ impl Shadow {
             ranged: Mutex::default(),
             has_ranged: AtomicBool::new(false),
             ranged_seq: AtomicU64::new(0),
-            ranged_fast: [const { AtomicU64::new(0) }; 6],
+            ranged_fast: [const { AtomicU64::new(0) }; 12],
             clean_all_at: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -1535,31 +1535,33 @@ impl Shadow {
         same
     }
 
-    /// Lock-free seqlock read of `ranged_fast`: returns `true` only when
-    /// `[from, to)` is contained in a previously whole-refreshed range whose
-    /// 1 MiB write-watch buckets have not been written since that asking.
+    /// Lock-free seqlock read of `ranged_fast` (4 slots): returns `true` only
+    /// when `[from, to)` is contained in a previously whole-refreshed range
+    /// whose 1 MiB write-watch buckets have not been written since that asking.
     #[inline]
     fn ranged_clean_lockfree(&self, from: usize, to: usize, j: &crate::watch::JournalView) -> bool {
         let seq1 = self.ranged_seq.load(Ordering::Acquire);
         if seq1 == 0 || (seq1 & 1) != 0 {
             return false;
         }
-        let f0 = self.ranged_fast[0].load(Ordering::Relaxed) as usize;
-        let t0 = self.ranged_fast[1].load(Ordering::Relaxed) as usize;
-        let n0 = self.ranged_fast[2].load(Ordering::Relaxed);
-        let f1 = self.ranged_fast[3].load(Ordering::Relaxed) as usize;
-        let t1 = self.ranged_fast[4].load(Ordering::Relaxed) as usize;
-        let n1 = self.ranged_fast[5].load(Ordering::Relaxed);
+        let mut snap = [(0usize, 0usize, 0u64); 4];
+        for (i, slot) in snap.iter_mut().enumerate() {
+            let base = i * 3;
+            *slot = (
+                self.ranged_fast[base].load(Ordering::Relaxed) as usize,
+                self.ranged_fast[base + 1].load(Ordering::Relaxed) as usize,
+                self.ranged_fast[base + 2].load(Ordering::Relaxed),
+            );
+        }
         std::sync::atomic::fence(Ordering::Acquire);
         if self.ranged_seq.load(Ordering::Relaxed) != seq1 {
             return false;
         }
         let mut best = 0u64;
-        if n0 != 0 && f0 <= from && to <= t0 {
-            best = best.max(n0);
-        }
-        if n1 != 0 && f1 <= from && to <= t1 {
-            best = best.max(n1);
+        for &(f, t, n) in &snap {
+            if n != 0 && f <= from && to <= t {
+                best = best.max(n);
+            }
         }
         best != 0 && j.bucket_clean_since(from, to, best)
     }
@@ -1732,20 +1734,41 @@ impl Shadow {
         }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
+            // Keep up to 3 recent distinct spans in `0..3` plus the longest in `3`.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
+            if let Some(slot) = ranged[..3]
+                .iter_mut()
+                .find(|r| r.2 != 0 && r.0 <= from && to <= r.1)
+            {
+                if from == slot.0 && to == slot.1 {
+                    slot.2 = slot.2.max(now);
+                } else {
+                    ranged[2] = ranged[1];
+                    ranged[1] = ranged[0];
+                    ranged[0] = (from, to, now);
+                }
+            } else if let Some(slot) = ranged[..3]
+                .iter_mut()
+                .find(|r| r.2 != 0 && from <= r.0 && r.1 <= to)
+            {
+                *slot = (from, to, now);
+            } else {
+                ranged[2] = ranged[1];
+                ranged[1] = ranged[0];
+                ranged[0] = (from, to, now);
+            }
+            if to - from >= ranged[3].1 - ranged[3].0 {
+                ranged[3] = (from, to, now);
             }
             let seq = self.ranged_seq.load(Ordering::Relaxed);
             self.ranged_seq.store(seq + 1, Ordering::Release);
             std::sync::atomic::fence(Ordering::Release);
-            self.ranged_fast[0].store(ranged[0].0 as u64, Ordering::Relaxed);
-            self.ranged_fast[1].store(ranged[0].1 as u64, Ordering::Relaxed);
-            self.ranged_fast[2].store(ranged[0].2, Ordering::Relaxed);
-            self.ranged_fast[3].store(ranged[1].0 as u64, Ordering::Relaxed);
-            self.ranged_fast[4].store(ranged[1].1 as u64, Ordering::Relaxed);
-            self.ranged_fast[5].store(ranged[1].2, Ordering::Relaxed);
+            for (i, &(f, t, n)) in ranged.iter().enumerate() {
+                let base = i * 3;
+                self.ranged_fast[base].store(f as u64, Ordering::Relaxed);
+                self.ranged_fast[base + 1].store(t as u64, Ordering::Relaxed);
+                self.ranged_fast[base + 2].store(n, Ordering::Relaxed);
+            }
             self.ranged_seq.store(seq + 2, Ordering::Release);
             self.has_ranged.store(true, Ordering::Release);
         }

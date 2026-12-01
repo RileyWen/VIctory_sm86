@@ -327,7 +327,7 @@ fn start() {
                 // SAFETY: this thread's own priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), priority) };
             }
-            crate::cores::keep_many_on_fast_cores("victory-list");
+            crate::cores::assign_role("victory-list", crate::cores::CoreRole::ThinList);
             crate::queue::no_drain_here();
             loop {
                 let recording = {

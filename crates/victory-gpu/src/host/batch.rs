@@ -932,13 +932,18 @@ impl Batch {
     }
 
     pub(super) fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
+        // Most of a flush's copies are as they were: pre-filter the entire
+        // batch under ONE shared `JOURNAL` read lock before asking the kernel
+        // or waking `wide` workers, then LPT-sort only the dirty remainder.
+        // (`VICTORY_FRONT_PREFILTER=0` restores the <=256 threshold.)
         const FEW: usize = 256;
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
+        let prefilter_all = {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("VICTORY_FRONT_PREFILTER").is_none_or(|v| v != "0"))
+        };
+        let prefiltered = light && (prefilter_all || self.refreshes.len() <= FEW);
+        if prefiltered {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             crate::watch::with_journal(|j| {
@@ -973,10 +978,15 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                let refreshes = std::mem::take(&mut self.refreshes);
-                let many = refreshes.len() > FEW;
+                let mut refreshes = std::mem::take(&mut self.refreshes);
+                if prefiltered {
+                    // LPT scheduling: start largest dirty buffer refreshes first
+                    // so multi-MB copies do not straggle at the end of a wave.
+                    refreshes.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+                }
+                let check_in_worker = !prefiltered && refreshes.len() > FEW;
                 crate::shadow::wide_chunks(refreshes.len(), move |from_idx, to_idx| {
-                    Self::update_span_chunk(&refreshes, from_idx, to_idx, many);
+                    Self::update_span_chunk(&refreshes, from_idx, to_idx, check_in_worker);
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self

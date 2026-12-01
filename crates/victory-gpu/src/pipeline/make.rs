@@ -539,9 +539,18 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
+        // On <=12 logical CPUs (6C/12T), cap default background compilation to
+        // 3 general workers (+1 screen worker = 4 total) so NVIDIA's internal
+        // driver compiler threads do not saturate all 6 physical cores during
+        // zone loads (`VICTORY_PIPELINE_WORKERS=<n>` overrides).
+        None if processors <= 12 => (processors / 4).clamp(2, 3),
         None if limited_ram => (processors * 3 / 4).clamp(2, 8),
         None => (processors * 2 / 3).clamp(2, 16),
     }
+}
+
+fn screen_workers_for(processors: usize) -> usize {
+    if processors <= 12 { 1 } else { SCREEN_WORKERS }
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -549,15 +558,16 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
         let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            processors,
             crate::residency::limited_host_ram(),
         );
-        tracing::info!(workers, "pipeline workers");
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let screens = if screens_first() { screen_workers_for(processors) } else { 0 };
+        tracing::info!(workers, screens, "pipeline workers");
         for i in 0..workers + screens {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
@@ -573,6 +583,7 @@ fn workers() -> bool {
                         let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
+                    crate::cores::assign_role("victory-pipelines", crate::cores::CoreRole::BackgroundCompile);
                     loop {
                         let p = next(screens_only);
                         p.make();
@@ -623,14 +634,20 @@ mod tests {
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
+        assert_eq!(worker_count(None, 8), 2);
+        assert_eq!(worker_count(None, 12), 3);
+        assert_eq!(worker_count(None, 16), 10);
         assert_eq!(worker_count(None, 24), 16);
         assert_eq!(worker_count(None, 64), 16);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
+        assert_eq!(worker_count_for(None, 8, true), 2);
+        assert_eq!(worker_count_for(None, 12, true), 3);
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        assert_eq!(screen_workers_for(12), 1);
+        assert_eq!(screen_workers_for(16), SCREEN_WORKERS);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
