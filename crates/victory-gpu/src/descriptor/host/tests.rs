@@ -1421,4 +1421,202 @@ mod bake_flip_tests {
         assert_ne!(h0, h2);
         assert_ne!(h1, h2);
     }
+
+    #[test]
+    fn shared_view_twin_identical_raw_predicate() {
+        // Exact match: raw R32_TYPELESS, stride 0, aligned twin (by=0), same first/count
+        assert!(twin_is_identical_raw(
+            DXGI_FORMAT_R32_TYPELESS,
+            true,
+            0,
+            16,
+            64,
+            16,
+            64,
+            0
+        ));
+        // Non-raw typed buffer -> must rebuild raw twin
+        assert!(!twin_is_identical_raw(
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            false,
+            0,
+            0,
+            64,
+            0,
+            256,
+            0
+        ));
+        // Structured non-promoted view -> must rebuild raw twin
+        assert!(!twin_is_identical_raw(
+            DXGI_FORMAT_UNKNOWN,
+            false,
+            16,
+            0,
+            10,
+            0,
+            40,
+            0
+        ));
+        // Unaligned byte offset (by > 0) or clipped count -> must rebuild raw twin
+        assert!(!twin_is_identical_raw(
+            DXGI_FORMAT_R32_TYPELESS,
+            true,
+            0,
+            16,
+            64,
+            16,
+            64,
+            4
+        ));
+        assert!(!twin_is_identical_raw(
+            DXGI_FORMAT_R32_TYPELESS,
+            true,
+            0,
+            16,
+            64,
+            16,
+            60,
+            0
+        ));
+    }
+
+    #[test]
+    fn shared_view_pool_shards_distribute_evenly() {
+        let mut counts = [0usize; SharedViewPool::SHARDS];
+        for i in 0..1024u32 {
+            let key = ListViewKey([0x4000_0000, i, (i / 16) + 1]);
+            counts[SharedViewPool::shard_index(key)] += 1;
+        }
+        for (idx, &c) in counts.iter().enumerate() {
+            assert!(c > 0, "shard {idx} received zero keys");
+        }
+    }
+
+    #[test]
+    fn shared_view_partition_pinning_rollover_and_gen_invalidation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let created = AtomicU32::new(0);
+        let make_heap = |cap: u32| -> Option<u32> {
+            assert_eq!(cap, 2);
+            Some(created.fetch_add(1, Ordering::Relaxed))
+        };
+
+        let mut part: SharedPartition<u32, u32> = SharedPartition::new(1, 2);
+        let k0 = ListViewKey([1, 10, 1]);
+        let k1 = ListViewKey([1, 11, 1]);
+        let k2 = ListViewKey([1, 12, 1]);
+
+        // Fill capacity (2 pairs) on heap #0.
+        let (h0, p0, g0, c0) = part.reserve(1, make_heap).unwrap();
+        assert_eq!((*h0, p0, g0, c0), (0, 0, false, false));
+        assert!(part.publish(1, &h0, k0, 100));
+
+        let (h0_b, p1, g1, c1) = part.reserve(1, make_heap).unwrap();
+        assert!(Arc::ptr_eq(&h0, &h0_b));
+        assert_eq!((p1, g1, c1), (1, false, false));
+        assert!(part.publish(1, &h0_b, k1, 101));
+
+        // Keep `h0` pinned (simulating an in-flight TableBatch referencing heap #0!).
+        // Capacity rollover MUST allocate a brand-new heap #1 and NEVER reuse pinned heap #0!
+        let (h1, p2, g2, c2) = part.reserve(1, make_heap).unwrap();
+        assert_eq!((*h1, p2, g2, c2), (1, 0, false, true));
+        assert!(!Arc::ptr_eq(&h0, &h1));
+        assert!(part.publish(1, &h1, k2, 102));
+        // Publishing against stale heap #0 must be rejected.
+        assert!(!part.publish(1, &h0, k0, 999));
+
+        // Now drop `h0` and `h0_b` (simulating `flush_table_batch` finishing CopyDescriptors).
+        drop(h0);
+        drop(h0_b);
+
+        // Generation bump invalidates heap #1 and puts it in spare; next reserve should
+        // recycle unpinned heap #0 from spare WITHOUT allocating a 3rd heap!
+        let (h_reused, p3, g3, c3) = part.reserve(2, make_heap).unwrap();
+        assert_eq!((p3, g3, c3), (0, true, false));
+        assert_eq!(*h_reused, 0, "unpinned spare heap #0 should be recycled");
+        assert_eq!(created.load(Ordering::Relaxed), 2, "must not allocate a 3rd heap");
+        assert!(part.get(2, &k2).is_none());
+        assert!(part.publish(2, &h_reused, k0, 200));
+        assert_eq!(part.get(2, &k0).map(|(_, &v)| v), Some(200));
+        // Stale gen lookup returns None.
+        assert!(part.get(3, &k0).is_none());
+    }
+
+    #[test]
+    fn shared_view_partition_multithreaded_stress() {
+        use std::sync::{Arc, RwLock};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let part = Arc::new(RwLock::new(SharedPartition::<Vec<AtomicU32>, u32>::new(1, 64)));
+        let allocs = Arc::new(AtomicU32::new(0));
+        let mut handles = Vec::new();
+        for t in 0..8u32 {
+            let part = Arc::clone(&part);
+            let allocs = Arc::clone(&allocs);
+            handles.push(std::thread::spawn(move || {
+                for step in 0..200u32 {
+                    let key = ListViewKey([0x4000_0000, (step % 48) + 1, 1]);
+                    // Fast path read
+                    {
+                        let guard = part.read().unwrap();
+                        if let Some((heap, &slot)) = guard.get(1, &key) {
+                            let val = heap[slot as usize].load(Ordering::Acquire);
+                            assert_eq!(val, key.0[1], "slot must hold published descriptor value");
+                            continue;
+                        }
+                    }
+                    // Miss path: reserve under write lock, write outside lock, publish under write lock.
+                    let reserved = {
+                        let mut guard = part.write().unwrap();
+                        if let Some((heap, &slot)) = guard.get(1, &key) {
+                            let val = heap[slot as usize].load(Ordering::Acquire);
+                            assert_eq!(val, key.0[1]);
+                            continue;
+                        }
+                        guard.reserve(1, |cap| {
+                            allocs.fetch_add(1, Ordering::Relaxed);
+                            Some((0..cap).map(|_| AtomicU32::new(0)).collect())
+                        })
+                    };
+                    if let Some((heap, pair, _, _)) = reserved {
+                        heap[pair as usize].store(key.0[1], Ordering::Release);
+                        let mut guard = part.write().unwrap();
+                        guard.publish(1, &heap, key, pair);
+                        let _ = t;
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Every one of the 48 unique keys should be cached and readable with zero corruption.
+        let guard = part.read().unwrap();
+        for id in 1..=48u32 {
+            let key = ListViewKey([0x4000_0000, id, 1]);
+            let (heap, &slot) = guard.get(1, &key).expect("key must be cached");
+            assert_eq!(heap[slot as usize].load(Ordering::Acquire), id);
+        }
+    }
+
+    #[test]
+    fn shared_view_thread_listed_resets_across_recordings() {
+        let mut tl = ThreadListed::new();
+        let k = ListViewKey([1, 2, 3]);
+        let l1 = Listed {
+            kind: None,
+            texture: true,
+            ready: (5, 1, true),
+            tabled: Some((42, true)),
+        };
+        assert!(tl.get(10, k).is_none());
+        tl.note(10, k, l1);
+        let got = tl.get(10, k).expect("must hit in same recording");
+        assert_eq!(got.ready, (5, 1, true));
+        assert_eq!(got.tabled, Some((42, true)));
+        // Switching recording lazily resets per-recording state.
+        assert!(tl.get(11, k).is_none());
+    }
 }

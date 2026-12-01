@@ -88,6 +88,31 @@ pub(super) fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_H
 /// these that could not be moved there (null).
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Raw twins satisfied by a 32-byte `CopyDescriptorsSimple` from an identical
+/// main raw descriptor instead of a second `CreateShaderResourceView` /
+/// `CreateUnorderedAccessView` driver call.
+pub(crate) static TWINS_COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the raw twin `(twin_first, twin_count, by)` describes the exact same
+/// raw R32_TYPELESS descriptor as the main view `(format, first, count, stride, raw)`.
+#[inline]
+pub(super) fn twin_is_identical_raw(
+    format: DXGI_FORMAT,
+    raw: bool,
+    stride: u32,
+    first: u64,
+    count: u32,
+    twin_first: u64,
+    twin_count: u32,
+    by: u32,
+) -> bool {
+    raw && format == DXGI_FORMAT_R32_TYPELESS
+        && stride == 0
+        && by == 0
+        && twin_first == first
+        && twin_count == count
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
@@ -153,6 +178,7 @@ pub(super) fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    cpu_src: bool,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
@@ -224,23 +250,37 @@ pub(super) fn buffer_srv(
     };
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer_gpu() + first * 4
-            };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
+        if let Some((twin_first, twin_count, by)) = window {
+            if cpu_src && twin_is_identical_raw(desc.Format, raw, stride, first, count, twin_first, twin_count, by) {
+                TWINS_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: `at` is in a non-shader-visible CPU heap (`cpu_src`) and holds
+                // the exact same raw R32_TYPELESS SRV descriptor needed at `twin`.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        twin,
+                        at,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                    FirstElement: twin_first,
+                    NumElements: twin_count,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                };
+                // SAFETY: a live buffer and a slot of our heap.
+                let start = unsafe {
+                    host.device
+                        .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                    shadow.buffer_gpu() + twin_first * 4
+                };
+                if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, twin_count.saturating_mul(4), by)) {
+                    TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    null_buffer_view(twin);
+                }
             }
         } else {
             null_buffer_view(twin);
@@ -260,6 +300,7 @@ pub(super) fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    cpu_src: bool,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
@@ -347,24 +388,38 @@ pub(super) fn buffer_uav(
     };
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                CounterOffsetInBytes: 0,
-                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
+        if let Some((twin_first, twin_count, by)) = window {
+            if cpu_src && twin_is_identical_raw(desc.Format, raw, stride, first, count, twin_first, twin_count, by) {
+                TWINS_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: `at` is in a non-shader-visible CPU heap (`cpu_src`) and holds
+                // the exact same raw R32_TYPELESS UAV descriptor needed at `twin`.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        twin,
+                        at,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+                    FirstElement: twin_first,
+                    NumElements: twin_count,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                };
+                // SAFETY: a live buffer and a slot of our heap.
+                let start = unsafe {
+                    host.device
+                        .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
+                    shadow.buffer.GetGPUVirtualAddress() + twin_first * 4
+                };
+                if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, twin_count.saturating_mul(4), by)) {
+                    TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    null_buffer_view(twin);
+                }
             }
         } else {
             null_buffer_view(twin);
@@ -532,6 +587,27 @@ pub(super) fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    let cpu_src = staged(false, 0).is_some_and(|s| s.ptr == at.ptr);
+    make_twinned_with_src(view, at, twin, cpu_src)
+}
+
+/// As [`make_twinned`], when `at` is known to live in a non-shader-visible CPU
+/// descriptor heap (such as [`ListViews`] or [`SharedViewPool`]) so identical
+/// raw twins can be copied with `CopyDescriptorsSimple`.
+pub(super) fn make_twinned_cpu(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    make_twinned_with_src(view, at, twin, true)
+}
+
+fn make_twinned_with_src(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    cpu_src: bool,
+) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -553,7 +629,17 @@ pub(super) fn make_twinned(
             unsafe {
                 device.CreateConstantBufferView(Some(&desc), at);
                 if let Some(twin) = twin {
-                    device.CreateConstantBufferView(Some(&desc), twin);
+                    if cpu_src {
+                        TWINS_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        device.CopyDescriptorsSimple(
+                            1,
+                            twin,
+                            at,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        );
+                    } else {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                    }
                 }
             }
             Some(Some(shadow.buffer.clone()))
@@ -633,7 +719,7 @@ pub(super) fn make_twinned(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin, cpu_src)
             } else {
                 None
             }
@@ -643,7 +729,7 @@ pub(super) fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, cpu_src)
                     }
                     _ => None,
                 };
@@ -750,9 +836,9 @@ pub(super) fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin, cpu_src)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin, cpu_src)
             }
         }
     }
@@ -1134,12 +1220,18 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
+            if copy_null_descriptor(host, at, 2) {
+                return;
+            }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
             // SAFETY: a slot of our heap; a zero location makes a null view.
             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
         }
         _ => return null_view(at),
     };
+    if buffer && copy_null_descriptor(host, at, 3) {
+        return;
+    }
     let desc = if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
@@ -1200,10 +1292,123 @@ pub(super) fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VI
     desc
 }
 
+/// Pre-built static null descriptors in a 4-slot non-shader-visible CPU heap so
+/// `null_buffer_view` / `null_view` / `null_for` (CBV & buffer UAV) can copy a
+/// 32-byte descriptor via `CopyDescriptorsSimple` instead of calling driver
+/// `Create*View` thousands of times per frame.
+struct NullDescriptors {
+    /// `[raw_buffer_srv, tex2d_srv, cbv, buffer_uav]`
+    slots: [usize; 4],
+    _heap: ID3D12DescriptorHeap,
+}
+
+// SAFETY: read-only non-shader-visible descriptor heap; handles are read-only
+// once populated during `OnceLock` initialization.
+unsafe impl Send for NullDescriptors {}
+// SAFETY: as above.
+unsafe impl Sync for NullDescriptors {}
+
+fn null_descriptors() -> Option<&'static NullDescriptors> {
+    static NULLS: std::sync::OnceLock<Option<NullDescriptors>> = std::sync::OnceLock::new();
+    NULLS
+        .get_or_init(|| {
+            let host = host()?;
+            // SAFETY: plain non-shader-visible CPU heap creation and view creation.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 4,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let step = host
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                let slots = [start, start + step, start + 2 * step, start + 3 * step];
+                let raw_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: 1,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                host.device.CreateShaderResourceView(
+                    None::<&ID3D12Resource>,
+                    Some(&raw_srv),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slots[0] },
+                );
+                let tex_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
+                    },
+                };
+                host.device.CreateShaderResourceView(
+                    None::<&ID3D12Resource>,
+                    Some(&tex_srv),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slots[1] },
+                );
+                let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+                host.device.CreateConstantBufferView(
+                    Some(&cbv),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slots[2] },
+                );
+                let buf_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    ..Default::default()
+                };
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&buf_uav),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slots[3] },
+                );
+                Some(NullDescriptors { slots, _heap: heap })
+            }
+        })
+        .as_ref()
+}
+
+#[inline]
+fn copy_null_descriptor(host: &crate::host::Host, at: D3D12_CPU_DESCRIPTOR_HANDLE, slot: usize) -> bool {
+    let Some(nulls) = null_descriptors() else {
+        return false;
+    };
+    // SAFETY: `nulls.slots[slot]` is a valid immutable descriptor in our
+    // non-shader-visible CPU heap; `at` is a valid CBV/SRV/UAV descriptor slot.
+    unsafe {
+        host.device.CopyDescriptorsSimple(
+            1,
+            at,
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: nulls.slots[slot] },
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    true
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 pub(super) fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
+    if copy_null_descriptor(host, at, 0) {
+        return;
+    }
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -1256,6 +1461,9 @@ pub(super) fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// page faults (2026-11-24, run w10), so they are not the cause.
 pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
+    if copy_null_descriptor(host, at, 1) {
+        return;
+    }
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,

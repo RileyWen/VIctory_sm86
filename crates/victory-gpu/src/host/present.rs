@@ -217,6 +217,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        crate::descriptor::host::sweep_shared_views();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;

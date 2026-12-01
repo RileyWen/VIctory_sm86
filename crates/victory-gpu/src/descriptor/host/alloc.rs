@@ -9,12 +9,14 @@ pub(super) fn raw_view_clamp() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
 }
 
-/// Reusable per-table batch of queued descriptor copies (`ListViews` -> dynamic
-/// heap slots) and replaced COM resources to retire under a single `RETIRED` lock.
+/// Reusable per-table batch of queued descriptor copies (`ListViews` /
+/// `SharedViewPool` -> dynamic heap slots) and replaced COM resources to
+/// retire under a single `RETIRED` lock.
 #[derive(Default)]
 pub(crate) struct TableBatch {
     pub(super) dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     pub(super) srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub(super) pinned: Vec<std::sync::Arc<SharedHeap>>,
     pub(super) retired: Vec<ID3D12Resource>,
 }
 
@@ -23,6 +25,7 @@ thread_local! {
         std::cell::RefCell::new(TableBatch {
             dsts: Vec::new(),
             srcs: Vec::new(),
+            pinned: Vec::new(),
             retired: Vec::new(),
         })
     };
@@ -38,14 +41,28 @@ impl TableBatch {
         })
     }
 
+    /// Pins a shared descriptor heap chunk for the duration of this batch so
+    /// its write-once slots cannot be recycled until `flush_table_batch` finishes
+    /// `CopyDescriptors`.
+    #[inline]
+    pub(super) fn pin(&mut self, heap: &std::sync::Arc<SharedHeap>) {
+        if !self.pinned.iter().any(|h| std::sync::Arc::ptr_eq(h, heap)) {
+            self.pinned.push(std::sync::Arc::clone(heap));
+        }
+    }
+
     /// Returns a flushed batch to the thread-local cache to retain capacity.
     pub(crate) fn give_back(mut self) {
         self.dsts.clear();
         self.srcs.clear();
+        self.pinned.clear();
         self.retired.clear();
         let _ = SPARE_TABLE_BATCH.try_with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut() {
-                if self.dsts.capacity() <= 2048 && self.retired.capacity() <= 2048 {
+                if self.dsts.capacity() <= 2048
+                    && self.retired.capacity() <= 2048
+                    && self.pinned.capacity() <= 64
+                {
                     *b = self;
                 }
             }

@@ -49,6 +49,7 @@ pub(crate) use texture_queue::{
 use texture_queue::*;
 pub(crate) use view_cache::{
     Listed, list_views, list_views_persist, list_views_stats_line, note_listed,
+    shared_list_views, sweep_shared_views,
 };
 use view_cache::*;
 #[cfg(feature = "diagnostics")]
@@ -1939,13 +1940,43 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        let persist = list_views_persist();
+        if persist && shared_list_views() {
+            let key = ListViewKey(words);
+            let cached_listed = THREAD_LISTED.with(|tl| tl.borrow_mut().get(recording, key));
+            let hit = SharedViewPool::global().get_or_make(key, cached_listed, need_view)?;
+            let twins = self.twins.get(index as usize).is_some();
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            batch.pin(&hit.heap);
+            batch.dsts.push(self.cpu(index));
+            batch.srcs.push(hit.heap.slot(hit.at));
+            if hit.twin && twins {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get((self.raw + index) as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                batch.dsts.push(self.cpu(self.raw + index));
+                batch.srcs.push(hit.heap.slot(hit.at + 1));
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.clear_twin(index);
+            }
+            self.write_stride(index, hit.stride_word);
+            self.write_tag_base(index, hit.tag_info);
+            if let Some(old) = self.replace_kept_ref(index, hit.kept.as_ref()) {
+                batch.retired.push(old);
+            }
+            return Some((hit.listed, hit.view));
+        }
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            let persist = list_views_persist();
             if !persist {
                 if views.recording != recording {
                     self.flush_table_batch(batch);
@@ -2022,7 +2053,7 @@ impl HostHeap {
                 let slot_twin = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: views_start + (next_at + 1) as usize * views_step,
                 };
-                let kept = make_twinned(&view, slot_main, twin.then_some(slot_twin))?;
+                let kept = make_twinned_cpu(&view, slot_main, twin.then_some(slot_twin))?;
                 let stride_word = view_stride_word(&view);
                 let tag_info = view_tag_info(&view);
                 let listed = Listed {
@@ -2108,6 +2139,7 @@ impl HostHeap {
             batch.dsts.clear();
             batch.srcs.clear();
         }
+        batch.pinned.clear();
         if !batch.retired.is_empty() {
             crate::host::retire_resources_from(&mut batch.retired);
         }
