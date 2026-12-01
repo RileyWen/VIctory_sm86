@@ -2148,4 +2148,35 @@ mod many_askers_tests {
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
     }
+
+    #[test]
+    fn ahead_gap_kb_clamps_and_groups_disjoint_pieces() {
+        assert_eq!(super::ahead_gap_from_kb(None), super::AHEAD_GAP);
+        assert_eq!(super::ahead_gap_from_kb(Some(0)), 1);
+        assert_eq!(super::ahead_gap_from_kb(Some(2048)), (2 << 20) / PAGE);
+        assert_eq!(super::ahead_gap_from_kb(Some(1_000_000)), (64 << 20) / PAGE);
+
+        // Two pieces 40 pages (2.5 MiB) apart:
+        // merged when gap = 128 pages (8 MiB), split when gap = 32 pages (2 MiB).
+        let pieces = [(10, 12), (52, 54), (55, 58)];
+        assert_eq!(
+            super::group_disjoint_pieces_with_gap(&pieces, 128),
+            vec![(0, 3)]
+        );
+        assert_eq!(
+            super::group_disjoint_pieces_with_gap(&pieces, 32),
+            vec![(0, 1), (1, 3)]
+        );
+    }
+
+    #[test]
+    fn with_journal_batches_covers_and_nothing_new() {
+        // An uncovered synthetic range must return covers=false and nothing_new=false.
+        let base = 0x1000_0000usize;
+        let copied = [100u64; 4];
+        super::with_journal(|j| {
+            assert!(!j.covers(base, base + 2 * PAGE));
+            assert!(!j.nothing_new(base, base + 2 * PAGE, base / PAGE, &copied, 0));
+        });
+    }
 }

@@ -1336,8 +1336,21 @@ impl Shadow {
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
-    /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+    /// (`crate::watch::with_journal`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        crate::watch::with_journal(|j| self.nothing_new_with(j, address, len))
+    }
+
+    /// As [`Shadow::nothing_new`], reusing a caller-held [`crate::watch::JournalView`]
+    /// so batch pre-filtering across many distinct host copies takes `JOURNAL`
+    /// once per flush or worker chunk instead of once per copy, and skips
+    /// locking `self.copied` when the journal does not cover `[from, to)`.
+    pub(crate) fn nothing_new_with(
+        &self,
+        j: &crate::watch::JournalView,
+        address: usize,
+        len: usize,
+    ) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -1349,14 +1362,24 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
+        // Fast bail before taking `self.pending` or `self.copied` locks if the
+        // journal/guards do not cover `[from, to)`.
+        if !j.covers(from, to) {
+            return false;
+        }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+            && self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(a, e)| a < to && e > from)
         {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = j.nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -1364,85 +1387,6 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
-    }
-
-    /// Batch version of [`Shadow::nothing_new`] for multiple `(from, to)` spans
-    /// of this same host copy: takes `copied` once and `watch::JOURNAL` once,
-    /// pushing indices that need [`Shadow::update`] into `out_dirty` and
-    /// returning how many spans were skipped.
-    pub(crate) fn filter_nothing_new(&self, spans: &[(usize, usize)], out_dirty: &mut Vec<usize>) -> usize {
-        thread_local! {
-            static SCRATCH: std::cell::Cell<(Vec<(usize, usize, u64)>, Vec<usize>, Vec<usize>)> =
-                const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
-        }
-        out_dirty.clear();
-        if self.place.is_some() {
-            return spans.len();
-        }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            out_dirty.extend(0..spans.len());
-            return 0;
-        }
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (mut clipped, mut batch_idx, mut local_dirty) = SCRATCH.take();
-        clipped.clear();
-        batch_idx.clear();
-        local_dirty.clear();
-        let mut skipped = 0usize;
-        let pending = self
-            .has_pending
-            .load(Ordering::Acquire)
-            .then(|| self.pending.lock().unwrap_or_else(|e| e.into_inner()));
-        let has_ranged = self.has_ranged.load(Ordering::Acquire);
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let ranged_snap = if has_ranged {
-            *self.ranged.lock().unwrap_or_else(|e| e.into_inner())
-        } else {
-            [(0, 0, 0); 2]
-        };
-        for (i, &(addr, stop)) in spans.iter().enumerate() {
-            let (from, to) = (addr.max(start), stop.min(end));
-            if from >= to {
-                skipped += 1;
-                continue;
-            }
-            if let Some(p) = &pending
-                && p.iter().any(|&(a, e)| a < to && e > from)
-            {
-                out_dirty.push(i);
-                continue;
-            }
-            let r = if has_ranged {
-                ranged_snap.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
-            } else {
-                0
-            };
-            clipped.push((from, to, r));
-            batch_idx.push(i);
-        }
-        drop(pending);
-        if !clipped.is_empty() {
-            let batch_skipped = crate::watch::nothing_new_batch(start / PAGE, &copied, &clipped, &mut local_dirty);
-            skipped += batch_skipped;
-            #[cfg(feature = "diagnostics")]
-            if batch_skipped > 0 {
-                use crate::copystat::{C, add};
-                let mut di = 0usize;
-                for (bi, &(from, to, _)) in clipped.iter().enumerate() {
-                    if local_dirty.get(di) == Some(&bi) {
-                        di += 1;
-                    } else {
-                        add(C::Checked, (to - from) as u64);
-                        add(C::Unchanged, (to - from) as u64);
-                    }
-                }
-            }
-            for &bi in &local_dirty {
-                out_dirty.push(batch_idx[bi]);
-            }
-        }
-        SCRATCH.set((clipped, batch_idx, local_dirty));
-        skipped
     }
 
     /// The latest asking after which a range that holds `[from, to)` was

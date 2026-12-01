@@ -339,13 +339,30 @@ pub(super) fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u1
     Some(pages)
 }
 
-/// Ranges of one submission closer than this are asked about together:
+/// Default gap for coalescing write-watch ranges into one kernel call:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
+/// range). Overridable via `VICTORY_WATCH_GAP_KB` (64 KiB..=64 MiB).
 pub(super) const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 pub(super) const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+pub(super) fn ahead_gap_from_kb(kb: Option<usize>) -> usize {
+    match kb {
+        None => AHEAD_GAP,
+        Some(kb) => ((kb.clamp(64, 65536) << 10) / PAGE).max(1),
+    }
+}
+
+pub(super) fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let kb = std::env::var("VICTORY_WATCH_GAP_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        ahead_gap_from_kb(kb)
+    })
+}
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -375,13 +392,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let gap = ahead_gap();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -610,8 +628,12 @@ pub(super) fn wide_watch() -> bool {
 }
 
 /// Groups sorted page ranges into strictly disjoint `(start_idx, end_idx)` runs
-/// bounded by [`AHEAD_GAP`] and [`AHEAD_MAX`].
+/// bounded by [`ahead_gap`] and [`AHEAD_MAX`].
 pub(super) fn group_disjoint_pieces(pieces: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    group_disjoint_pieces_with_gap(pieces, ahead_gap())
+}
+
+pub(super) fn group_disjoint_pieces_with_gap(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -619,7 +641,7 @@ pub(super) fn group_disjoint_pieces(pieces: &[(usize, usize)]) -> Vec<(usize, us
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -884,22 +906,48 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
-/// Whether nothing of `[start, end)` was written that a copy with the notes
-/// `copied` (the asking after which each page from page `base` on was taken)
-/// and `ranged` (the asking after which a range that holds this one was
-/// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
-/// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+/// Shared read-only view of the write-watch [`Journal`] held across a batch of
+/// distinct host copies so thousands of `nothing_new` checks take `JOURNAL`
+/// once per flush or worker chunk instead of once per buffer copy.
+pub(crate) struct JournalView(std::sync::RwLockReadGuard<'static, Journal>);
+
+impl JournalView {
+    /// Whether `[start, end)` is covered by guard bits or the current
+    /// ahead-asking without needing a kernel call. Callers can check this
+    /// before taking per-copy `copied` locks.
+    #[inline]
+    pub(crate) fn covers(&self, start: usize, end: usize) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        published(start, end) || ahead_holds(&self.0.ahead, first, last)
     }
-    let j = journal();
-    nothing_new_in(&j, known, first, last, base, copied, ranged)
+
+    /// As [`nothing_new`], reusing this already-held `JOURNAL` read lock.
+    #[inline]
+    pub(crate) fn nothing_new(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        copied: &[u64],
+        ranged: u64,
+    ) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        nothing_new_in(&self.0, known, first, last, base, copied, ranged)
+    }
+}
+
+/// Runs `f` with a single shared read lock on the write-watch [`Journal`].
+/// Never call [`writes`] or `Shadow::update` inside `f` (they may take a write
+/// lock on `JOURNAL`).
+#[inline]
+pub(crate) fn with_journal<R>(f: impl FnOnce(&JournalView) -> R) -> R {
+    let view = JournalView(journal());
+    f(&view)
 }
 
 #[inline]
@@ -917,37 +965,6 @@ pub(super) fn nothing_new_in(j: &Journal, known: bool, first: usize, last: usize
         Some(slice) => slice.iter().all(|&(page, write)| write <= taken[page - first].max(ranged)),
         None => j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged)),
     }
-}
-
-/// Checks a batch of spans `(from, to, ranged)` belonging to one host copy
-/// under a single `JOURNAL` read lock, pushing indices that need an update
-/// into `out_dirty` and returning how many spans were skipped as unchanged.
-pub(crate) fn nothing_new_batch(
-    base: usize,
-    copied: &[u64],
-    spans: &[(usize, usize, u64)],
-    out_dirty: &mut Vec<usize>,
-) -> usize {
-    let mut skipped = 0usize;
-    let j = journal();
-    for (idx, &(start, end, ranged)) in spans.iter().enumerate() {
-        if start >= end {
-            skipped += 1;
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        let known = published(start, end);
-        #[cfg(feature = "diagnostics")]
-        if known {
-            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-        }
-        if nothing_new_in(&j, known, first, last, base, copied, ranged) {
-            skipped += 1;
-        } else {
-            out_dirty.push(idx);
-        }
-    }
-    skipped
 }
 
 impl Tracked {

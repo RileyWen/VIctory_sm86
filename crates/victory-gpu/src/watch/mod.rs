@@ -64,8 +64,8 @@ use guard::*;
 #[cfg(feature = "diagnostics")]
 pub(crate) use journal::{early_asks, lock_waits, slow_asks};
 pub(crate) use journal::{
-    Tracked, ask_ahead, ask_ahead_done, ask_once, ask_once_end, asked, is_kept, nothing_new,
-    nothing_new_batch, once, parts_written, track, writes, wrote,
+    JournalView, Tracked, ask_ahead, ask_ahead_done, ask_once, ask_once_end, asked, is_kept,
+    once, parts_written, track, with_journal, writes, wrote,
 };
 use journal::*;
 

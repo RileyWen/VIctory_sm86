@@ -640,39 +640,48 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // Those known to copy nothing are filtered under a single `JOURNAL` read
+        // lock here (for small flushes), or one `JOURNAL` read lock per worker
+        // chunk in `update_span_chunk` (for large flushes).
         const FEW: usize = 256;
         let mut spans = spans;
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            crate::watch::with_journal(|j| {
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(j, *from, *to - *from));
+            });
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        } else {
-            // Group by Shadow pointer so each worker chunk checks consecutive
-            // spans of the same host copy under a single lock and hot L1 cache.
-            spans.sort_unstable_by_key(|(shadow, from, _)| (std::sync::Arc::as_ptr(shadow) as usize, *from));
+        }
+        if spans.is_empty() && due.is_empty() {
+            SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
         }
         let ahead = spans.len() > 1 && !crate::watch::is_kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        if due.len() >= 2 {
-            // LPT scheduling: start the largest textures first on separate
-            // worker threads so a multi-MB texture does not straggle at the end.
-            due.sort_unstable_by(|a, b| b.read_bytes().cmp(&a.read_bytes()));
+        if !many && due.is_empty() && spans.len() < 4 {
+            for (shadow, from, to) in &spans {
+                Self::update(shadow, *from, *to);
+            }
+        } else {
+            FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            if due.len() >= 2 {
+                // LPT scheduling: start the largest textures first on separate
+                // worker threads so a multi-MB texture does not straggle at the end.
+                due.sort_unstable_by(|a, b| b.read_bytes().cmp(&a.read_bytes()));
+            }
+            crate::shadow::wide_each_and_chunks(
+                due.len(),
+                spans.len(),
+                move |i| due[i].refresh(),
+                move |span_from, span_to| {
+                    Self::update_span_chunk(&spans, span_from, span_to, many);
+                },
+            );
         }
-        crate::shadow::wide_each_and_chunks(
-            due.len(),
-            spans.len(),
-            move |i| due[i].refresh(),
-            move |span_from, span_to| {
-                Self::update_span_chunk(&spans, span_from, span_to, many);
-            },
-        );
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -685,10 +694,11 @@ impl Batch {
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// Refreshes `spans[span_from..span_to]`. When `check_nothing_new` is true
-    /// (sorted by Shadow pointer), consecutive spans of the same host copy are
-    /// filtered in a single batch under one `copied` lock and one `JOURNAL`
-    /// read lock, with `FLUSHES[2]` updated once per chunk.
+    /// Refreshes `spans[span_from..span_to]`. When `check_nothing_new` is true,
+    /// the entire chunk is pre-filtered under ONE shared `JOURNAL` read lock
+    /// (avoiding thousands of cross-core `RwLock` atomic bounces across distinct
+    /// host copies), then `JOURNAL` is released before running `Self::update`
+    /// only on the dirty subset.
     pub(super) fn update_span_chunk(
         spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
         span_from: usize,
@@ -699,8 +709,7 @@ impl Batch {
             // Use `Cell::take`/`set` (never `RefCell::borrow_mut`) because
             // `Self::update` -> `take_all` -> `wide_each` can recursively drain
             // another `update_span_chunk` job on the same worker thread.
-            static SCRATCH: std::cell::Cell<(Vec<(usize, usize)>, Vec<usize>)> =
-                const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+            static SCRATCH: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
         }
         if !check_nothing_new {
             for (shadow, from, to) in &spans[span_from..span_to] {
@@ -708,37 +717,24 @@ impl Batch {
             }
             return;
         }
+        let mut dirty = SCRATCH.take();
+        dirty.clear();
         let mut local_skipped = 0usize;
-        let (mut batch_ranges, mut dirty) = SCRATCH.take();
-        let mut idx = span_from;
-        while idx < span_to {
-            let shadow = &spans[idx].0;
-            let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-            let mut end = idx + 1;
-            while end < span_to && std::sync::Arc::as_ptr(&spans[end].0) as usize == ptr {
-                end += 1;
-            }
-            if end - idx == 1 {
-                let (_, from, to) = &spans[idx];
-                if shadow.nothing_new(*from, *to - *from) {
+        crate::watch::with_journal(|j| {
+            for idx in span_from..span_to {
+                let (shadow, from, to) = &spans[idx];
+                if shadow.nothing_new_with(j, *from, *to - *from) {
                     local_skipped += 1;
                 } else {
-                    Self::update(shadow, *from, *to);
-                }
-            } else {
-                batch_ranges.clear();
-                for &(_, from, to) in &spans[idx..end] {
-                    batch_ranges.push((from, to));
-                }
-                local_skipped += shadow.filter_nothing_new(&batch_ranges, &mut dirty);
-                for &d in &dirty {
-                    let (_, from, to) = &spans[idx + d];
-                    Self::update(shadow, *from, *to);
+                    dirty.push(idx);
                 }
             }
-            idx = end;
+        });
+        for &idx in &dirty {
+            let (shadow, from, to) = &spans[idx];
+            Self::update(shadow, *from, *to);
         }
-        SCRATCH.set((batch_ranges, dirty));
+        SCRATCH.set(dirty);
         if local_skipped > 0 {
             FLUSHES[2].fetch_add(local_skipped as u64, Ordering::Relaxed);
         }
@@ -764,7 +760,7 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
+        let mut due: Vec<_> = written_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
@@ -772,13 +768,23 @@ impl Batch {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
         let started = std::time::Instant::now();
+        // Pre-filter unchanged copies under one shared `JOURNAL` read lock
+        // before waking the `WIDE` worker pool (avoids waking threads for 0-work
+        // or tiny 1-3 copy flushes).
+        crate::watch::with_journal(|j| {
+            due.retain(|(shadow, from, to)| !shadow.nothing_new_with(j, *from, *to - *from));
+        });
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
+        if due.len() >= 4 {
+            crate::shadow::wide_each(due.len(), move |i| {
+                let (shadow, from, to) = &due[i];
+                Self::update(shadow, *from, *to);
+            });
+        } else {
+            for (shadow, from, to) in &due {
                 Self::update(shadow, *from, *to);
             }
-        });
+        }
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -854,9 +860,15 @@ impl Batch {
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            crate::watch::with_journal(|j| {
+                self.refreshes
+                    .retain(|(shadow, from, to)| !shadow.nothing_new_with(j, *from, *to - *from));
+            });
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            if self.refreshes.is_empty() {
+                return;
+            }
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -880,15 +892,8 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // Group by Shadow pointer when filtering many spans so each
-                // worker chunk batches `filter_nothing_new` under one lock.
-                let mut refreshes = std::mem::take(&mut self.refreshes);
+                let refreshes = std::mem::take(&mut self.refreshes);
                 let many = refreshes.len() > FEW;
-                if many {
-                    refreshes.sort_unstable_by_key(|(shadow, from, _)| {
-                        (std::sync::Arc::as_ptr(shadow) as usize, *from)
-                    });
-                }
                 crate::shadow::wide_chunks(refreshes.len(), move |from_idx, to_idx| {
                     Self::update_span_chunk(&refreshes, from_idx, to_idx, many);
                 });
