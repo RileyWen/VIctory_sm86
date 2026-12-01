@@ -1392,3 +1392,104 @@ fn group_uniform_lds_branch_preserves_barrier_and_rejects_aliased_writes() {
         .expect("same-guard disjoint write must still allow group-uniform proof");
     assert_eq!(gstats.total_wide, 0);
 }
+
+/// Regression test for black water tile artifacts in `water_shading:CS_TransmissionVolumetrics_Tiled`:
+/// In a lockstep 64-lane Wave64→Wave32 shader (`!PAIR_MEETINGS && !LOCAL_WAVES`), a barrier-free
+/// LDS piece containing both an atomic reduction (`ds_add_u32` / `ds_min` / `ds_max`) and a
+/// subsequent `ds_read_b32` MUST keep inter-wave barriers (`self.meet()`) so host wave 0 cannot
+/// read the reduced LDS value before host wave 1's atomics land.
+/// Meanwhile, a pure read-only piece (after `s_barrier`) stays unordered (0 extra barriers).
+#[test]
+fn wave64_single_wave_atomic_then_read_keeps_meeting_barrier() {
+    let words = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        // Piece 0 (atomic + read without s_barrier — e.g. tile depth/light reduction):
+        0xD800_0000,
+        0x0000_0403, // ds_add_u32 v3(=0), v4(=1)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD8D8_0000,
+        0x0500_0003, // ds_read_b32 v5, v3(=0)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        // Piece 1 (read-only after barrier — stays unordered):
+        0xD8D8_0000,
+        0x0500_0003, // ds_read_b32 v5, v3(=0)
+    ];
+    let mut native = native_of(&words, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.threads = [8, 8, 1];
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let order = lower::lds_order(&p, &st, &native);
+    // Piece 0's `ds_add_u32` and `ds_read_b32` are flagged in `atomic_read_race`,
+    // while Piece 1's pure `ds_read_b32` is NOT.
+    assert_eq!(order.atomic_read_race.len(), 2);
+    assert_eq!(order.unordered.len(), 3);
+
+    // Lowered as lockstep Wave64→Wave32 (`!PAIR_MEETINGS && !LOCAL_WAVES`):
+    // Piece 0 stays ordered (`self.meet()` barriers kept) and validates cleanly.
+    let shader = lowered_on(&native, &p, &HashSet::new(), 32).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    // Now put `ds_add_u32` + `ds_read_b32` inside a lane branch (`s_cbranch_execz`)
+    // in a 64-thread `[8, 8, 1]` group: because lockstep Wave64→Wave32 keeps
+    // `atomic_read_race` ordered, `lds_meetings` must detect the read+atomic
+    // inside the lane branch and demand widening (`wave == Some(64)` + non-empty
+    // `needs`) instead of silently omitting barriers!
+    let branched_words = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0005, // s_cbranch_execz +5 (skips ds_add + wait + ds_read)
+        0xD800_0000,
+        0x0000_0403, // ds_add_u32 v3(=0), v4(=1)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD8D8_0000,
+        0x0500_0003, // ds_read_b32 v5, v3(=0)
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    let mut b_native = native_of(&branched_words, true, 64);
+    if let StageIo::Cs(cs) = &mut b_native.io {
+        cs.threads = [8, 8, 1];
+        cs.rsrc2 |= 1 << 15;
+    }
+    let bp = ir::build(&b_native.code, b_native.wave64, b_native.vgprs).expect("ir::build");
+    let bst = structure::structure(&bp).expect("structure");
+    let bres = resource::track(&bp, &b_native.layout, b_native.stage, Some(&bst)).expect("track");
+    let bio = io::raise(&bp, &b_native).expect("io");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    lower::take_needs();
+    let res = lower::lower_counted(
+        &lower::Parts {
+            native: &b_native,
+            p: &bp,
+            st: &bst,
+            io: &bio,
+            res: &bres,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        },
+        false,
+    );
+    let needs = lower::take_needs();
+    lower::TEST_HOST_WAVE.set(was);
+    let lowered_b = res.expect("lower branched");
+    assert_eq!(
+        lowered_b.wave_size,
+        Some(64),
+        "atomic+read inside a lane branch must require widening instead of silently lowering without barriers"
+    );
+    assert!(
+        !needs.is_empty(),
+        "atomic+read inside a lane branch must report `needs` for widen()"
+    );
+}

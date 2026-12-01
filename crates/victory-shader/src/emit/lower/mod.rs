@@ -1111,6 +1111,14 @@ pub(super) struct LdsOrder {
     /// Of `unordered`, the reads near an LDS atomic: the two halves of a console wave may see
     /// different values there ([`lane_uniform`] does not take them as alike).
     pub(super) unstable: HashSet<(usize, usize)>,
+    /// Subset of `unordered` that is only safe under loose multi-wave atomic
+    /// semantics (`PAIR_MEETINGS` / `LOCAL_WAVES`): a barrier-free piece with
+    /// both `Kind::Atomic` and `Kind::Read` (and no `all_single_wave` /
+    /// `all_disjoint` proof). In lockstep single-wave Wave64→Wave32 lowering
+    /// (e.g. `water_shading:CS_TransmissionVolumetrics_Tiled` reducing tile
+    /// depth via `ds_min`/`ds_max` then reading via `ds_read_b32`), the two
+    /// 32-lane host waves must still meet between the atomic and the read.
+    pub(super) atomic_read_race: HashSet<(usize, usize)>,
     /// LDS atomics in a loop that no plain LDS write or read leads into or stands in: they get
     /// no meeting of the host waves ([`loop_atomics_on`]), with or without
     /// [`with_pair_meetings`].
@@ -1226,6 +1234,7 @@ pub(super) fn lds_order(
             .collect();
         let all_t0 = near.iter().all(|a| a.3);
         let all_single_wave = near.iter().all(|a| a.4);
+        let reads = near.iter().any(|a| a.2 == Kind::Read);
         let writes = near.iter().any(|a| a.2 == Kind::Write);
         let atomics = near.iter().any(|a| a.2 == Kind::Atomic);
         let all_disjoint = !all_single_wave && writes && {
@@ -1247,6 +1256,9 @@ pub(super) fn lds_order(
             };
             if !ordered {
                 out.unordered.insert((b, i));
+                if !all_single_wave && !all_disjoint && atomics && reads {
+                    out.atomic_read_race.insert((b, i));
+                }
                 if kind == Kind::Read && atomics && !all_t0 && !all_disjoint {
                     out.unstable.insert((b, i));
                 }
@@ -1862,17 +1874,27 @@ impl<'a> Lower<'a> {
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
-            let need_unordered = PAIR_MEETINGS.get()
-                || LOCAL_WAVES.get()
-                || (x.native.wave64 && host_max_wave() == 32);
-            let all = if need_unordered || loop_atomics_on() {
+            let loose_atomics = PAIR_MEETINGS.get() || LOCAL_WAVES.get();
+            let need_unordered = loose_atomics || (x.native.wave64 && host_max_wave() == 32);
+            let mut all = if need_unordered || loop_atomics_on() {
                 lds_order(p, x.st, x.native)
             } else {
                 LdsOrder::default()
             };
+            if !loose_atomics {
+                for site in &all.atomic_read_race {
+                    all.unordered.remove(site);
+                    all.unstable.remove(site);
+                }
+            }
             let looped = if loop_atomics_on() { all.looped } else { HashSet::new() };
             if need_unordered {
-                LdsOrder { looped, unordered: all.unordered, unstable: all.unstable }
+                LdsOrder {
+                    looped,
+                    unordered: all.unordered,
+                    unstable: all.unstable,
+                    atomic_read_race: all.atomic_read_race,
+                }
             } else {
                 LdsOrder { looped, ..LdsOrder::default() }
             }
