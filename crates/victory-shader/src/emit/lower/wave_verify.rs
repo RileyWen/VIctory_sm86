@@ -77,7 +77,7 @@ pub(crate) fn verify_wide_safe(
     // 1. Every original `s_barrier` must remain reachable by every lane in the
     //    CFG (a widened branch must never strand a group barrier on a path
     //    only some lanes/waves take).
-    let all = super::all_lane_blocks_of(st, pairs)
+    let all = super::all_lane_blocks_of(p, st, pairs)
         .ok_or("program has an indirect exit and cannot prove barrier convergence")?;
     if has_downgraded_barrier(p, &all) {
         return Err("s_barrier is not reachable by all lanes under widened CFG");

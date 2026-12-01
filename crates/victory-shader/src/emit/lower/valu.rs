@@ -951,7 +951,7 @@ impl<'a> Lower<'a> {
                 self.cross_lane(false)?;
                 let fetch_inactive = v.opsel & 1 != 0;
                 if fetch_inactive
-                    && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+                    && !all_lane_blocks(self.x.p, self.x.st).is_some_and(|all| all[self.cur_ir])
                 {
                     // DXIL cannot read the last VGPR value of a host invocation
                     // that has left through a lane branch. A guard keeps it here.

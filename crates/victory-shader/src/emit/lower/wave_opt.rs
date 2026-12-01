@@ -9,6 +9,11 @@
 //!   (single thread) and `v0 < 32` (lower 32-lane host wave) in 1-D compute
 //!   threadgroups, eliminating unnecessary inter-wave LDS barriers, cross-half
 //!   `ballot` exchanges, and local `v_readlane_b32` exchanges.
+//! - **Group-uniform LDS proof (`group_uniform_values`)**: proves that a
+//!   constant-address `ds_read_b32` synchronized by an all-group `s_barrier`
+//!   with no intervening potentially-aliasing LDS writes/atomics produces an
+//!   identical value across the entire workgroup, keeping derived `v_cmp_*` +
+//!   `s_cbranch_vcc*` branches group-uniform with native hardware `s_barrier`s.
 
 use std::collections::{HashMap, HashSet};
 
@@ -550,4 +555,386 @@ fn forces_any(bools: &Bools, root: Bool, atoms: &HashSet<Value>) -> bool {
         }
     }
     true
+}
+
+/// Computes SSA values guaranteed to hold the exact same bit pattern in every
+/// thread of the entire workgroup (not merely within one wave).
+///
+/// Seeds from compile-time constants and barrier-synchronized constant-address
+/// `ds_read_b32` loads where EVERY backward CFG path hits an all-group
+/// `s_barrier` with zero potentially-aliasing LDS writes/atomics in between,
+/// then propagates through unguarded pure lane-independent VALU ops (and
+/// `v_readfirstlane_b32` of already-proven values) in all-group blocks.
+///
+/// Soundness: unlike wave-local `lane_uniform`, arbitrary SGPRs are NOT assumed
+/// group-uniform (a multi-wave compute group's SGPRs may hold wave-varying data
+/// such as `v_readfirstlane` of a divergent VGPR). Only inline constants,
+/// proven barrier-synchronized constant-address LDS reads, and pure functions
+/// thereof enter the set.
+pub(crate) fn group_uniform_values(
+    p: &Program,
+    st: &Structured,
+    all_group: &[bool],
+) -> HashSet<Value> {
+    // Fast O(1) bailout: only programs with both `ds_read_b32` and `s_barrier`
+    // can produce barrier-synchronized group-uniform LDS values.
+    let mut has_ds_read = false;
+    let mut has_barrier = false;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            let n = inst.name();
+            if n == "ds_read_b32" {
+                has_ds_read = true;
+            } else if n == "s_barrier" && all_group.get(b).copied().unwrap_or(false) {
+                has_barrier = true;
+            }
+        }
+    }
+    if !has_ds_read || !has_barrier {
+        return HashSet::new();
+    }
+
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut reachable = vec![false; p.blocks.len()];
+    for &b in &order {
+        reachable[b] = true;
+    }
+
+    // Track constant VGPR values (along with the guard under which each holds)
+    // across all reachable blocks so both unguarded `ds_read_b32` and guarded
+    // intervening `ds_write_*` constant addresses resolve accurately even after
+    // `ir::without_skips`.
+    let const_vgprs = compute_const_vgprs(p, st, &order);
+
+    let mut same: HashSet<Value> = HashSet::new();
+    for &b in &order {
+        if !all_group.get(b).copied().unwrap_or(false) {
+            continue;
+        }
+        let blk = &p.blocks[b];
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if st.guards[b][i].is_some() {
+                continue;
+            }
+            let name = inst.name();
+            match &inst.fields {
+                Fields::Ds {
+                    addr: Some(Operand::Vector { reg, dwords: 1 }),
+                    offset0,
+                    offset1,
+                    gds: false,
+                    ..
+                } if name == "ds_read_b32" => {
+                    let Some(addr_val) = inst.read(Reg::V(*reg)) else {
+                        continue;
+                    };
+                    let Some(&(base, None)) = const_vgprs.get(&addr_val) else {
+                        continue;
+                    };
+                    let off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+                    let Some(byte_addr) = base.checked_add(off) else {
+                        continue;
+                    };
+                    if byte_addr.checked_add(4).is_none_or(|hi| hi > 65536) {
+                        continue;
+                    }
+                    if lds_read_is_group_uniform(
+                        p,
+                        st,
+                        all_group,
+                        &reachable,
+                        &const_vgprs,
+                        b,
+                        i,
+                        byte_addr,
+                    ) {
+                        same.extend(inst.writes.iter().map(|w| w.1));
+                    }
+                }
+                Fields::Valu(v) if name == "v_readfirstlane_b32" => {
+                    if let Some(Operand::Vector { reg, .. }) = v.src.first()
+                        && inst.read(Reg::V(*reg)).is_some_and(|x| same.contains(&x))
+                    {
+                        same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+                    }
+                }
+                Fields::Valu(v)
+                    if v.dpp.is_none()
+                        && v.sdwa.is_none()
+                        && !name.starts_with("v_mbcnt")
+                        && !name.starts_with("v_cmpx")
+                        && !name.contains("lane") =>
+                {
+                    let alike = v.src.iter().all(|op| match *op {
+                        Operand::Vector { reg, dwords } => {
+                            let end = reg.saturating_add(dwords);
+                            let mut any = false;
+                            let ok = inst
+                                .reads
+                                .iter()
+                                .filter(|r| matches!(r.0, Reg::V(x) if x >= reg && x < end))
+                                .all(|r| {
+                                    any = true;
+                                    same.contains(&r.1)
+                                });
+                            any && ok
+                        }
+                        Operand::Scalar { code, .. } if code != NULL => {
+                            inst.read(Reg::S(code)).is_some_and(|x| same.contains(&x))
+                        }
+                        Operand::Const(_) | Operand::Literal(_) => true,
+                        _ => false,
+                    });
+                    if alike {
+                        same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    same
+}
+
+/// Computes compile-time constant VGPR values produced by plain `v_mov_b32`
+/// (constant or copy) and `v_add_nc_u32` of constants, paired with the guard
+/// `Option<Bool>` under which each value is guaranteed to hold.
+fn compute_const_vgprs(
+    p: &Program,
+    st: &Structured,
+    order: &[usize],
+) -> HashMap<Value, (u32, Option<Bool>)> {
+    let mut consts: HashMap<Value, (u32, Option<Bool>)> = HashMap::new();
+    for &b in order {
+        let blk = &p.blocks[b];
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let guard = st.guards[b][i];
+            let Fields::Valu(v) = &inst.fields else {
+                continue;
+            };
+            if v.dpp.is_some()
+                || v.sdwa.is_some()
+                || v.clamp
+                || v.omod != 0
+                || v.abs != 0
+                || v.neg != 0
+            {
+                continue;
+            }
+            let Some(Operand::Vector { reg: dst_reg, dwords: 1 }) = v.dst else {
+                continue;
+            };
+            let Some(dst_val) = inst.write(Reg::V(dst_reg)) else {
+                continue;
+            };
+            let resolve = |op: &Operand| -> Option<u32> {
+                match *op {
+                    Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)).and_then(|val| {
+                        let &(c, vg) = consts.get(&val)?;
+                        (vg.is_none() || vg == guard).then_some(c)
+                    }),
+                    _ => inline_u32_const(op),
+                }
+            };
+            match inst.name() {
+                "v_mov_b32" => {
+                    if let Some(val) = v.src.first().and_then(resolve) {
+                        consts.insert(dst_val, (val, guard));
+                    }
+                }
+                "v_add_nc_u32" => {
+                    if let [a, b_op] = v.src.as_slice()
+                        && let (Some(va), Some(vb)) = (resolve(a), resolve(b_op))
+                    {
+                        consts.insert(dst_val, (va.wrapping_add(vb), guard));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    consts
+}
+
+/// Proves that EVERY backward CFG path from `ds_read_b32` at `(b, i)` hits an
+/// all-group `s_barrier` before program entry, with no potentially-aliasing LDS
+/// write/atomic to `[byte_addr, byte_addr + 4)` in between.
+#[allow(clippy::too_many_arguments)]
+fn lds_read_is_group_uniform(
+    p: &Program,
+    st: &Structured,
+    all_group: &[bool],
+    reachable: &[bool],
+    const_vgprs: &HashMap<Value, (u32, Option<Bool>)>,
+    b: usize,
+    i: usize,
+    byte_addr: u32,
+) -> bool {
+    let rd_lo = byte_addr;
+    let rd_hi = byte_addr + 4;
+
+    // 1. Scan instructions before `i` in the same block `b`.
+    for (prev_i, prev) in p.blocks[b].insts[..i].iter().enumerate().rev() {
+        if prev.name() == "s_barrier" && all_group[b] {
+            return true;
+        }
+        if ds_write_may_overlap(prev, st.guards[b][prev_i], const_vgprs, rd_lo, rd_hi) {
+            return false;
+        }
+    }
+    if b == 0 {
+        // Reached entry without passing an all-group `s_barrier`.
+        return false;
+    }
+
+    // 2. Walk backward across all reachable predecessors until every path hits
+    //    an all-group `s_barrier`.
+    let mut visited_end: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for &pred in &p.blocks[b].preds {
+        if reachable.get(pred).copied().unwrap_or(false) && visited_end.insert(pred) {
+            stack.push(pred);
+        }
+    }
+    if stack.is_empty() {
+        return false;
+    }
+
+    while let Some(cur) = stack.pop() {
+        let mut hit_barrier = false;
+        for (inst_i, inst) in p.blocks[cur].insts.iter().enumerate().rev() {
+            if inst.name() == "s_barrier" && all_group.get(cur).copied().unwrap_or(false) {
+                hit_barrier = true;
+                break;
+            }
+            if ds_write_may_overlap(inst, st.guards[cur][inst_i], const_vgprs, rd_lo, rd_hi) {
+                return false;
+            }
+        }
+        if hit_barrier {
+            continue;
+        }
+        if cur == 0 {
+            return false;
+        }
+        let mut pushed_any = false;
+        for &pred in &p.blocks[cur].preds {
+            if reachable.get(pred).copied().unwrap_or(false) {
+                pushed_any = true;
+                if visited_end.insert(pred) {
+                    stack.push(pred);
+                }
+            }
+        }
+        if !pushed_any {
+            return false;
+        }
+    }
+    true
+}
+
+/// True if `inst` is a non-GDS LDS write/atomic that may overlap `[rd_lo, rd_hi)`.
+/// Conservatively returns `true` for any LDS write/atomic whose exact constant
+/// byte range(s) cannot be proved disjoint.
+fn ds_write_may_overlap(
+    inst: &Inst,
+    guard: Option<Bool>,
+    const_vgprs: &HashMap<Value, (u32, Option<Bool>)>,
+    rd_lo: u32,
+    rd_hi: u32,
+) -> bool {
+    let Fields::Ds {
+        addr,
+        offset0,
+        offset1,
+        gds: false,
+        ..
+    } = &inst.fields
+    else {
+        return false;
+    };
+    let name = inst.name();
+    // Pure LDS reads and cross-lane shuffles never modify LDS.
+    if name.starts_with("ds_read")
+        || name.starts_with("ds_swizzle")
+        || name.starts_with("ds_permute")
+        || name.starts_with("ds_bpermute")
+        || name == "ds_nop"
+    {
+        return false;
+    }
+    let Some(Operand::Vector { reg, dwords: 1 }) = *addr else {
+        return true;
+    };
+    let Some(addr_val) = inst.read(Reg::V(reg)) else {
+        return true;
+    };
+    let Some(&(base, vg)) = const_vgprs.get(&addr_val) else {
+        return true;
+    };
+    if vg.is_some() && vg != guard {
+        return true;
+    }
+    let Some(ranges) = ds_write_byte_ranges(name, base, *offset0, *offset1) else {
+        return true;
+    };
+    ranges
+        .into_iter()
+        .any(|(lo, hi)| lo < hi && lo < rd_hi && rd_lo < hi)
+}
+
+/// Returns up to two exact `[lo, hi)` LDS byte ranges touched by a constant-base
+/// DS write/atomic, or `None` if the instruction's footprint cannot be bounded.
+fn ds_write_byte_ranges(
+    name: &str,
+    base: u32,
+    offset0: u8,
+    offset1: u8,
+) -> Option<[(u32, u32); 2]> {
+    if name.contains("2_b32") || name.contains("2_b64") || name.contains("2st64") {
+        let elem = if name.contains("b64") { 8u32 } else { 4u32 };
+        let scale = if name.contains("2st64") { 64 * elem } else { elem };
+        let lo0 = base.checked_add(u32::from(offset0).checked_mul(scale)?)?;
+        let hi0 = lo0.checked_add(elem)?;
+        let lo1 = base.checked_add(u32::from(offset1).checked_mul(scale)?)?;
+        let hi1 = lo1.checked_add(elem)?;
+        if hi0 > 65536 || hi1 > 65536 {
+            return None;
+        }
+        return Some([(lo0, hi0), (lo1, hi1)]);
+    }
+    let offset = u32::from(offset0) | (u32::from(offset1) << 8);
+    let elem = if name.ends_with("_b32")
+        || name.ends_with("_u32")
+        || name.ends_with("_i32")
+        || name.ends_with("_f32")
+    {
+        4
+    } else if name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64") {
+        8
+    } else if name.ends_with("_b96") {
+        12
+    } else if name.ends_with("_b128") {
+        16
+    } else if name.ends_with("_u16")
+        || name.ends_with("_i16")
+        || name.ends_with("_b16")
+        || name.ends_with("_b16_d16_hi")
+    {
+        2
+    } else if name.ends_with("_u8")
+        || name.ends_with("_i8")
+        || name.ends_with("_b8")
+        || name.ends_with("_b8_d16_hi")
+    {
+        1
+    } else {
+        return None;
+    };
+    let lo = base.checked_add(offset)?;
+    let hi = lo.checked_add(elem)?;
+    if hi > 65536 {
+        return None;
+    }
+    Some([(lo, hi), (0, 0)])
 }

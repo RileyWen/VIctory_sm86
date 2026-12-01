@@ -985,7 +985,7 @@ fn widen(
                 what: "multi-wave pair-meeting widening exceeds safe performance budget",
             });
         }
-        let around = || lower::branches_around(&st, &needs);
+        let around = || lower::branches_around(p, &st, &needs);
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()

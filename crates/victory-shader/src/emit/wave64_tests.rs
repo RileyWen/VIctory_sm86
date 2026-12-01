@@ -528,7 +528,7 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     // ... and the lowering names the block, around which that branch is the one to widen
     let needs = lower::take_needs();
     let st = structure::structure(&p).expect("structure");
-    assert_eq!(lower::branches_around(&st, &needs), Some(vec![branch]));
+    assert_eq!(lower::branches_around(&p, &st, &needs), Some(vec![branch]));
     // (taken, past the body, when every lane's bit is clear)
     assert_eq!(st.wave_any[branch], Some(false));
     // wave-wide, every lane runs the reduction (EXEC stays a guard on what it does there)
@@ -682,7 +682,7 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
         per_lane.err()
     );
     let st = structure::structure(&p).expect("structure");
-    assert_eq!(lower::branches_around(&st, &lower::take_needs()), Some(vec![branch]));
+    assert_eq!(lower::branches_around(&p, &st, &lower::take_needs()), Some(vec![branch]));
     let shader = lowered(&native, &p, &HashSet::from([branch])).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -825,7 +825,7 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
     assert_eq!(wave, Some(64));
     let needs = lower::take_needs();
     let st = structure::structure(&p).expect("structure");
-    assert_eq!(lower::with_pair_meetings(|| lower::branches_around(&st, &needs)), Some(vec![back]));
+    assert_eq!(lower::with_pair_meetings(|| lower::branches_around(&p, &st, &needs)), Some(vec![back]));
     // the back edge taken per console wave: waves of 32, meeting per console wave
     let wide = HashSet::from([back]);
     let (wave, shader) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &wide));
@@ -1291,4 +1291,104 @@ fn wave_verify_accepts_safe_forward_and_rejects_unsafe_or_overbudget() {
         lower::wave_verify::verify_wide_safe(&bp, &bst, &b_wide, 128, true).is_err(),
         "s_barrier inside widened multi-wave branch must be rejected"
     );
+}
+
+/// Group-uniform LDS read proof (`wave_opt::group_uniform_values`):
+/// - Positive: a constant-address `ds_read_b32` after an all-group `s_barrier`
+///   with only a disjoint constant-address LDS write in between proves the
+///   derived `v_cmp_gt_u32` + `s_cbranch_vccnz` branch group-uniform, keeping
+///   an inner `s_barrier` safe in a 512-thread group with zero widening.
+/// - Negative: an overlapping write, a dynamic-address write, or a missing
+///   preceding `s_barrier` must all refuse to mark the branch group-uniform.
+#[test]
+fn group_uniform_lds_branch_preserves_barrier_and_rejects_aliased_writes() {
+    // 1. Positive: write offset 4096 (0x1000) after s_barrier, read offset 4104 (0x1008).
+    let good_words = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0xD800_1008, 0x0000_0403, // ds_add_u32 v3, v4 offset:4104
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier (all-group!)
+        0xD834_1000, 0x0000_0403, // ds_write_b32 v3(=0), v4 offset:4096 (disjoint!)
+        0xD8D8_1008, 0x0300_0003, // ds_read_b32 v3, v3(=0) offset:4104
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7D88_0682, // v_cmp_gt_u32 vcc, 2, v3
+        0xBF87_0001, // s_cbranch_vccnz +1 (skips inner s_barrier)
+        0xBF8A_0000, // s_barrier (inside group-uniform branch!)
+        0x7E0A_0281, // v_mov_b32 v5, 1
+    ];
+    let mut native = native_of(&good_words, true, 512);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 16 << 15; // 8 KiB LDS
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let stats = lower::wave_verify::verify_wide_safe(&p, &st, &HashSet::new(), 512, true)
+        .expect("group-uniform LDS branch must keep inner s_barrier safe with zero widening");
+    assert_eq!(stats.total_wide, 0);
+
+    // 2. Negative: overlapping write to offset 4104 after s_barrier must be rejected.
+    let mut alias_words = good_words;
+    alias_words[6] = 0xD834_1008; // ds_write_b32 v3(=0), v4 offset:4104 (aliases read!)
+    let alias_native = native_of(&alias_words, true, 512);
+    let ap = ir::build(&alias_native.code, alias_native.wave64, alias_native.vgprs).expect("ir");
+    let ast = structure::structure(&ap).expect("st");
+    assert!(
+        lower::wave_verify::verify_wide_safe(&ap, &ast, &HashSet::new(), 512, true).is_err(),
+        "overlapping LDS write after barrier must reject group-uniform proof"
+    );
+
+    // 3. Negative: dynamic-address write (addr = v0) after s_barrier must be rejected.
+    let mut dyn_words = good_words;
+    dyn_words[7] = 0x0000_0400; // ds_write_b32 v0, v4 offset:4096 (dynamic addr!)
+    let dyn_native = native_of(&dyn_words, true, 512);
+    let dp = ir::build(&dyn_native.code, dyn_native.wave64, dyn_native.vgprs).expect("ir");
+    let dst = structure::structure(&dp).expect("st");
+    assert!(
+        lower::wave_verify::verify_wide_safe(&dp, &dst, &HashSet::new(), 512, true).is_err(),
+        "dynamic-address LDS write after barrier must reject group-uniform proof"
+    );
+
+    // 4. Negative: missing s_barrier before ds_read_b32 must be rejected.
+    let mut nobar_words = good_words;
+    nobar_words[5] = 0xBF80_0000; // replace s_barrier with s_nop
+    let nobar_native = native_of(&nobar_words, true, 512);
+    let np = ir::build(&nobar_native.code, nobar_native.wave64, nobar_native.vgprs).expect("ir");
+    let nst = structure::structure(&np).expect("st");
+    assert!(
+        lower::wave_verify::verify_wide_safe(&np, &nst, &HashSet::new(), 512, true).is_err(),
+        "ds_read_b32 without preceding s_barrier must reject group-uniform proof"
+    );
+
+    // 5. Positive: guarded constant-address disjoint write (same guard on addr
+    //    mov and ds_write_b32, as produced by `ir::without_skips`) still proves
+    //    the subsequent unguarded `ds_read_b32` group-uniform.
+    let guarded_words = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0xD800_1008, 0x0000_0403, // ds_add_u32 v3, v4 offset:4104
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+        0x7E06_0280, // v_mov_b32 v3, 0 (guarded!)
+        0xD834_1000, 0x0000_0403, // ds_write_b32 v3, v4 offset:4096 (same guard, disjoint!)
+        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+        0x7E06_0280, // v_mov_b32 v3, 0 (unguarded!)
+        0xD8D8_1008, 0x0300_0003, // ds_read_b32 v3, v3 offset:4104
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7D88_0682, // v_cmp_gt_u32 vcc, 2, v3
+        0xBF87_0001, // s_cbranch_vccnz +1
+        0xBF8A_0000, // s_barrier
+        0x7E0A_0281, // v_mov_b32 v5, 1
+    ];
+    let mut g_native = native_of(&guarded_words, true, 512);
+    if let StageIo::Cs(cs) = &mut g_native.io {
+        cs.rsrc2 |= 16 << 15;
+    }
+    let gp = ir::build(&g_native.code, g_native.wave64, g_native.vgprs).expect("ir");
+    let gst = structure::structure(&gp).expect("st");
+    let gstats = lower::wave_verify::verify_wide_safe(&gp, &gst, &HashSet::new(), 512, true)
+        .expect("same-guard disjoint write must still allow group-uniform proof");
+    assert_eq!(gstats.total_wide, 0);
 }
