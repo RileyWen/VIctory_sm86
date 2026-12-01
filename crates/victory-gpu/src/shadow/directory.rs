@@ -27,6 +27,31 @@ pub(super) static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 /// buffer (never on pure disjoint `register()` or first-time shadow creation).
 pub(super) static BUFFER_VIEWS_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Monotonic counter incremented whenever an individual [`Shadow`] is marked
+/// stale (`Phase H2a`), triggering lazy per-entry pruning in `SharedViewPool`
+/// without flushing unrelated live buffer descriptors.
+static STALE_BUFFER_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether removed/evicted buffer shadows invalidate only their own cached
+/// views (`VICTORY_VIEW_CACHE_FINE_BUFFER_INVAL=0`: fall back to global
+/// `bump_buffer_views_gen()`).
+#[inline]
+pub(crate) fn fine_buffer_invalidation() -> bool {
+    crate::toggled!("VICTORY_VIEW_CACHE_FINE_BUFFER_INVAL")
+}
+
+#[inline]
+pub(crate) fn stale_buffer_events() -> u64 {
+    STALE_BUFFER_EVENTS.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn mark_shadow_stale(shadow: &Shadow) {
+    if !shadow.stale.swap(true, Ordering::AcqRel) {
+        STALE_BUFFER_EVENTS.fetch_add(1, Ordering::Release);
+    }
+}
+
 #[inline]
 pub(crate) fn buffer_views_gen() -> u64 {
     BUFFER_VIEWS_GEN.load(Ordering::Acquire)
@@ -170,7 +195,7 @@ pub(super) fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u6
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let end = start.saturating_add(len);
-    let shadows_existing = {
+    let (encloses, replaced_shadow) = {
         let mut map = buffers();
         let encloses = map
             .range(..=(start, resource))
@@ -184,9 +209,13 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
                 shadow: None,
             },
         );
-        encloses || replaced.is_some_and(|e| e.shadow.is_some())
+        (encloses, replaced.and_then(|e| e.shadow))
     };
-    if shadows_existing {
+    if let Some(shadow) = &replaced_shadow {
+        mark_shadow_stale(shadow);
+    }
+    let replaced_needs_global = replaced_shadow.is_some() && !fine_buffer_invalidation();
+    if encloses || replaced_needs_global {
         bump_buffer_views_gen();
     } else {
         // Also invalidate if this newly registered buffer overlaps an existing
@@ -205,9 +234,12 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     if let Some(removed) = buffers().remove(&(start, resource))
-        && removed.shadow.is_some()
+        && let Some(shadow) = removed.shadow
     {
-        bump_buffer_views_gen();
+        mark_shadow_stale(&shadow);
+        if !fine_buffer_invalidation() {
+            bump_buffer_views_gen();
+        }
     }
 }
 
@@ -250,7 +282,12 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     if n > 0 {
-        bump_buffer_views_gen();
+        for shadow in &gone {
+            mark_shadow_stale(shadow);
+        }
+        if !fine_buffer_invalidation() {
+            bump_buffer_views_gen();
+        }
     }
     for shadow in gone {
         crate::host::retire(shadow);

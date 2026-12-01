@@ -40,7 +40,11 @@ pub(crate) use wide::{send_stats, stale_why};
 #[cfg(test)]
 pub(crate) use wide::{land_as_before, set_passes_hot};
 use wide::*;
-pub(crate) use directory::{OWN_MADE, buffer_views_gen, bump_buffer_views_gen, by_address, exact, exact_line, find, find_any, in_buffer, in_place_let_go, near, peek, register, small_buffer_in, spans, unregister};
+pub(crate) use directory::{
+    OWN_MADE, buffer_views_gen, bump_buffer_views_gen, by_address, exact, exact_line, find,
+    find_any, fine_buffer_invalidation, in_buffer, in_place_let_go, mark_shadow_stale, near, peek,
+    register, small_buffer_in, spans, stale_buffer_events, unregister,
+};
 #[cfg(feature = "diagnostics")]
 pub(crate) use directory::{extent, window_cover};
 use directory::*;
@@ -142,6 +146,11 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Per-shadow invalidation flag shared with cached buffer views in
+    /// `SharedViewPool` / `ThreadViewL1` (Phase H2a). Flipped to `true` when
+    /// this shadow is removed/evicted so only views referencing it are
+    /// invalidated without flushing unrelated cached buffers.
+    pub(crate) stale: Arc<AtomicBool>,
 }
 
 
@@ -151,6 +160,7 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        mark_shadow_stale(self);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -390,7 +400,12 @@ pub(crate) fn let_go_idle() {
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
-        bump_buffer_views_gen();
+        for shadow in &gone {
+            mark_shadow_stale(shadow);
+        }
+        if !fine_buffer_invalidation() {
+            bump_buffer_views_gen();
+        }
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -567,6 +582,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            stale: Arc::new(AtomicBool::new(false)),
         }
     }
 

@@ -354,11 +354,15 @@ pub(super) struct SharedViewPool {
 
 impl SharedViewPool {
     pub(super) const SHARDS: usize = 16;
-    pub(super) const SHARD_BUFFER_PAIRS: u32 = 8192;
+    pub(super) const SHARD_BUFFER_PAIRS: u32 = 12288;
     pub(super) const SHARD_TEXTURE_PAIRS: u32 = 4096;
     /// Frames a cached texture entry may sit untouched before `sweep_if_stale`
     /// prunes it to release its COM reference for `resource::let_go_idle`.
     const IDLE_TEXTURE_FRAMES: u64 = 120;
+    /// Frames a cached buffer entry may sit untouched in L2 before
+    /// `sweep_if_stale` prunes it so `shadow::let_go_idle` can reclaim idle
+    /// loose windows without global `buf(gen)` flushes.
+    const IDLE_BUFFER_FRAMES: u64 = 240;
 
     #[inline]
     pub(super) fn shard_index(key: ListViewKey) -> usize {
@@ -405,6 +409,7 @@ impl SharedViewPool {
             let found = guard
                 .buffers
                 .get(bgen, &key)
+                .filter(|(_, e)| !e.is_stale())
                 .map(|(h, e)| (h, e, false, bgen))
                 .or_else(|| {
                     guard
@@ -415,7 +420,7 @@ impl SharedViewPool {
                 });
             if let Some((heap, entry, is_tex, entry_gen)) = found {
                 LIST_VIEW_STATS[0].fetch_add(1, Ordering::Relaxed);
-                if is_tex && entry.last_frame.load(Ordering::Relaxed) != cur_frame {
+                if entry.last_frame.load(Ordering::Relaxed) != cur_frame {
                     entry.last_frame.store(cur_frame, Ordering::Relaxed);
                 }
                 let listed = cached_listed.unwrap_or(Listed {
@@ -463,7 +468,7 @@ impl SharedViewPool {
             };
             if let Some((heap, entry)) = part.get(cur_gen, &key).filter(|(_, e)| !e.is_stale()) {
                 LIST_VIEW_STATS[0].fetch_add(1, Ordering::Relaxed);
-                if is_tex && entry.last_frame.load(Ordering::Relaxed) != cur_frame {
+                if entry.last_frame.load(Ordering::Relaxed) != cur_frame {
                     entry.last_frame.store(cur_frame, Ordering::Relaxed);
                 }
                 let listed = cached_listed.unwrap_or(Listed {
@@ -578,20 +583,23 @@ impl SharedViewPool {
     pub(super) fn sweep_if_stale(&self) {
         static LAST_BGEN: AtomicU64 = AtomicU64::new(0);
         static LAST_TGEN: AtomicU64 = AtomicU64::new(0);
-        static LAST_STALE: AtomicU64 = AtomicU64::new(0);
+        static LAST_STALE_TEX: AtomicU64 = AtomicU64::new(0);
+        static LAST_STALE_BUF: AtomicU64 = AtomicU64::new(0);
         static LAST_IDLE_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
 
         let bgen = crate::shadow::buffer_views_gen();
         let tgen = crate::resource::host_views_gen();
-        let stale_ev = crate::resource::stale_texture_events();
+        let stale_tex_ev = crate::resource::stale_texture_events();
+        let stale_buf_ev = crate::shadow::stale_buffer_events();
         let cur_frame = crate::frame::current();
 
         let b_changed = LAST_BGEN.load(Ordering::Relaxed) != bgen;
         let t_changed = LAST_TGEN.load(Ordering::Relaxed) != tgen;
-        let stale_changed = LAST_STALE.load(Ordering::Relaxed) != stale_ev;
+        let stale_tex_changed = LAST_STALE_TEX.load(Ordering::Relaxed) != stale_tex_ev;
+        let stale_buf_changed = LAST_STALE_BUF.load(Ordering::Relaxed) != stale_buf_ev;
         let idle_due = cur_frame.saturating_sub(LAST_IDLE_SWEEP_FRAME.load(Ordering::Relaxed)) >= 30;
 
-        if !b_changed && !t_changed && !stale_changed && !idle_due {
+        if !b_changed && !t_changed && !stale_tex_changed && !stale_buf_changed && !idle_due {
             return;
         }
         if b_changed {
@@ -600,8 +608,11 @@ impl SharedViewPool {
         if t_changed {
             LAST_TGEN.store(tgen, Ordering::Relaxed);
         }
-        if stale_changed {
-            LAST_STALE.store(stale_ev, Ordering::Relaxed);
+        if stale_tex_changed {
+            LAST_STALE_TEX.store(stale_tex_ev, Ordering::Relaxed);
+        }
+        if stale_buf_changed {
+            LAST_STALE_BUF.store(stale_buf_ev, Ordering::Relaxed);
         }
         if idle_due {
             LAST_IDLE_SWEEP_FRAME.store(cur_frame, Ordering::Relaxed);
@@ -613,11 +624,28 @@ impl SharedViewPool {
             if b_changed && guard.buffers.sync_gen(bgen) {
                 LIST_VIEW_STATS[2].fetch_add(1, Ordering::Relaxed);
                 pruned_any = true;
+            } else if (stale_buf_changed || idle_due) && !guard.buffers.map.is_empty() {
+                let before = guard.buffers.map.len();
+                guard.buffers.map.retain(|_, e| {
+                    if e.is_stale() {
+                        return false;
+                    }
+                    if idle_due {
+                        let used = e.last_frame.load(Ordering::Relaxed);
+                        if cur_frame.saturating_sub(used) > Self::IDLE_BUFFER_FRAMES {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if guard.buffers.map.len() < before {
+                    pruned_any = true;
+                }
             }
             if t_changed && guard.textures.sync_gen(tgen) {
                 LIST_VIEW_STATS[3].fetch_add(1, Ordering::Relaxed);
                 pruned_any = true;
-            } else if (stale_changed || idle_due) && !guard.textures.map.is_empty() {
+            } else if (stale_tex_changed || idle_due) && !guard.textures.map.is_empty() {
                 let before = guard.textures.map.len();
                 guard.textures.map.retain(|_, e| {
                     if e.is_stale() {
@@ -922,7 +950,8 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
         return shard
             .buffers
             .get(bgen, &key)
-            .or_else(|| shard.textures.get(tgen, &key))
+            .filter(|(_, e)| !e.is_stale())
+            .or_else(|| shard.textures.get(tgen, &key).filter(|(_, e)| !e.is_stale()))
             .map(|(_, e)| e.view.clone());
     }
     LIST_VIEWS.with(|views| {

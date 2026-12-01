@@ -179,6 +179,7 @@ pub(super) fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     cpu_src: bool,
+    stale_out: Option<&mut Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
@@ -286,6 +287,9 @@ pub(super) fn buffer_srv(
             null_buffer_view(twin);
         }
     }
+    if let Some(out) = stale_out {
+        *out = Some(std::sync::Arc::clone(&shadow.stale));
+    }
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -301,6 +305,7 @@ pub(super) fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     cpu_src: bool,
+    stale_out: Option<&mut Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
@@ -424,6 +429,9 @@ pub(super) fn buffer_uav(
         } else {
             null_buffer_view(twin);
         }
+    }
+    if let Some(out) = stale_out {
+        *out = Some(std::sync::Arc::clone(&shadow.stale));
     }
     Some(Some(shadow.buffer.clone()))
 }
@@ -656,6 +664,9 @@ fn make_twinned_with_src(
                     }
                 }
             }
+            if let Some(out) = stale_out {
+                *out = Some(std::sync::Arc::clone(&shadow.stale));
+            }
             Some(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
@@ -736,7 +747,7 @@ fn make_twinned_with_src(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin, cpu_src)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin, cpu_src, stale_out)
             } else {
                 None
             }
@@ -746,7 +757,7 @@ fn make_twinned_with_src(
             let Some(copy) = crate::resource::host_copy(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, cpu_src)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, cpu_src, stale_out)
                     }
                     _ => None,
                 };
@@ -857,9 +868,9 @@ fn make_twinned_with_src(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin, cpu_src)
+                buffer_uav(address, len, uav_desc(words), at, twin, cpu_src, stale_out)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin, cpu_src)
+                buffer_srv(address, len, srv_desc(words), at, twin, cpu_src, stale_out)
             }
         }
     }

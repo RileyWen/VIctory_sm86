@@ -1716,4 +1716,52 @@ mod bake_flip_tests {
         assert!(part.get(1, &k_dead).is_none());
         assert!(part.get(1, &k_live).is_some());
     }
+
+    #[test]
+    fn phase_h_buffer_stale_evicts_only_dead_shadow_entry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let bgen0 = crate::shadow::buffer_views_gen();
+        let ev0 = crate::shadow::stale_buffer_events();
+        // Verify SHARD_BUFFER_PAIRS capacity bump and fine-grained buffer partition behavior.
+        assert!(SharedViewPool::SHARD_BUFFER_PAIRS >= 12288);
+
+        struct BufEntry {
+            slot: u32,
+            stale: Arc<AtomicBool>,
+        }
+        impl BufEntry {
+            fn is_stale(&self) -> bool {
+                self.stale.load(Ordering::Acquire)
+            }
+        }
+
+        let mut bufs = SharedPartition::<u32, BufEntry>::new(bgen0, 32);
+        let k_a = ListViewKey([1, 100, 1]);
+        let k_b = ListViewKey([1, 200, 1]);
+        let stale_a = Arc::new(AtomicBool::new(false));
+        let stale_b = Arc::new(AtomicBool::new(false));
+        let (heap, p0, _, _) = bufs.reserve(bgen0, |_| Some(1)).unwrap();
+        assert!(bufs.publish_or_replace(
+            bgen0,
+            &heap,
+            k_a,
+            BufEntry { slot: p0, stale: Arc::clone(&stale_a) },
+            BufEntry::is_stale,
+        ));
+        let (_, p1, _, _) = bufs.reserve(bgen0, |_| Some(1)).unwrap();
+        assert!(bufs.publish_or_replace(
+            bgen0,
+            &heap,
+            k_b,
+            BufEntry { slot: p1, stale: Arc::clone(&stale_b) },
+            BufEntry::is_stale,
+        ));
+        // Unregistering shadow A flips only stale_a without bumping global buffer_views_gen.
+        stale_a.store(true, Ordering::Release);
+        assert_eq!(crate::shadow::buffer_views_gen(), bgen0);
+        assert!(bufs.get(bgen0, &k_a).filter(|(_, e)| !e.is_stale()).is_none());
+        assert_eq!(bufs.get(bgen0, &k_b).filter(|(_, e)| !e.is_stale()).unwrap().1.slot, p1);
+        let _ = ev0;
+    }
 }
