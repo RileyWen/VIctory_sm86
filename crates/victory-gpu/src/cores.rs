@@ -11,25 +11,32 @@ struct CpuSetEntry {
 }
 
 /// Role-based soft CPU Set assignment (`SetThreadSelectedCpuSets`).
-/// Isolates the critical-path `victory-submit` thread on Physical Core 0
-/// (preventing HT sibling L1/L2/AVX2 contention), spreads `victory-wide`
-/// workers across distinct physical cores, keeps `thin`/`relay`/`land` off
-/// Core 0, and confines background shader compilation to E-cores or the last
-/// two physical cores.
+///
+/// Uses **asymmetric containment**:
+/// - Latency-critical threads (`Submit`, `Wide`, `RelayLand`, `ThinList`) are
+///   NEVER single-CPU pinned (single-CPU pinning traps `Submit` on noisy CPU 0
+///   IRQs/DPCs and causes synchronous barrier convoys on `Wide`). On hybrid
+///   P+E CPUs they prefer all P-cores; on homogeneous multi-core CPUs (e.g.
+///   6C/12T i7-8700) they stay completely free across all cores and rely on
+///   thread priority (`ABOVE_NORMAL` > `NORMAL` > `BELOW_NORMAL` > `LOWEST`).
+/// - Only noisy background storm pools (`BackgroundCompile` = shader/pipeline
+///   workers, `BackgroundIo` = DirectStorage decompression) are softly
+///   confined to E-cores (hybrid) or the last 2–3 physical cores (homogeneous),
+///   leaving the first 3–4 physical cores immune from compile/IO storms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoreRole {
-    /// `victory-submit`: dedicated to Physical Core 0 primary logical CPU.
+    /// `victory-submit`: all P-cores on hybrid CPUs; unrestricted on homogeneous CPUs.
     Submit,
-    /// `victory-wide-{idx}`: each worker pinned to a distinct non-Core-0 physical core primary.
+    /// `victory-wide-{idx}`: all P-cores on hybrid CPUs; unrestricted on homogeneous CPUs.
     Wide(usize),
     /// `victory-relay`, `victory-land`, `victory-late-wait`, `victory-heap`, `victory-aside`:
-    /// all fast physical cores except Core 0.
+    /// all P-cores on hybrid CPUs; unrestricted on homogeneous CPUs.
     RelayLand,
-    /// `victory-list` (`thin`): all cores except Core 0 (full throughput, zero Core 0 HT pollution).
+    /// `victory-list` (`thin`): unrestricted (or P-cores if `VICTORY_FAST_CORES >= 3` on hybrid).
     ThinList,
     /// `victory-pipelines`: E-cores on hybrid CPUs, or last 2 physical cores on homogeneous >=4C CPUs.
     BackgroundCompile,
-    /// `dstorage` IO/decompression workers: E-cores or Cores 2..N (avoids Core 0 and Core 1).
+    /// `dstorage` IO/decompression workers: E-cores on hybrid CPUs, or last 2–3 physical cores.
     BackgroundIo,
 }
 
@@ -71,41 +78,51 @@ impl CoreLayout {
             + self.slow_cores.iter().map(Vec::len).sum::<usize>()
     }
 
-    /// Returns the soft CPU Set IDs for `role`, or an empty `Vec` if the
-    /// machine has fewer than 4 fast physical cores (no isolation applied).
-    fn sets_for(&self, role: CoreRole) -> Vec<u32> {
+    /// Returns the soft CPU Set IDs for `role`, or an empty `Vec` to leave the
+    /// thread unrestricted across all CPUs.
+    fn sets_for(&self, role: CoreRole, fast_stage: u32) -> Vec<u32> {
         let n = self.fast_cores.len();
-        if n < 4 {
-            // Hybrid CPUs with <4 P-cores still fall back to legacy fast-core
-            // selection via `fast_of`.
-            return Vec::new();
-        }
+        let hybrid = !self.slow_cores.is_empty();
         match role {
-            CoreRole::Submit => vec![self.fast_cores[0][0]],
-            CoreRole::Wide(idx) => {
-                let pool = &self.fast_cores[1..];
-                vec![pool[idx % pool.len()][0]]
-            }
-            CoreRole::RelayLand => self.fast_cores[1..].iter().flatten().copied().collect(),
-            CoreRole::ThinList => self.fast_cores[1..]
-                .iter()
-                .chain(self.slow_cores.iter())
-                .flatten()
-                .copied()
-                .collect(),
-            CoreRole::BackgroundCompile => {
-                if !self.slow_cores.is_empty() {
-                    self.slow_cores.iter().flatten().copied().collect()
+            CoreRole::Submit => {
+                if hybrid && fast_stage >= 1 {
+                    self.fast_cores.iter().flatten().copied().collect()
                 } else {
+                    Vec::new()
+                }
+            }
+            CoreRole::Wide(_) | CoreRole::RelayLand => {
+                if hybrid && fast_stage >= 2 {
+                    self.fast_cores.iter().flatten().copied().collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            CoreRole::ThinList => {
+                if hybrid && fast_stage >= 3 {
+                    self.fast_cores.iter().flatten().copied().collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            CoreRole::BackgroundCompile => {
+                if hybrid {
+                    self.slow_cores.iter().flatten().copied().collect()
+                } else if n >= 4 {
                     self.fast_cores[n - 2..].iter().flatten().copied().collect()
+                } else {
+                    Vec::new()
                 }
             }
             CoreRole::BackgroundIo => {
-                if !self.slow_cores.is_empty() {
+                if hybrid {
                     self.slow_cores.iter().flatten().copied().collect()
+                } else if n >= 6 {
+                    self.fast_cores[n - 3..].iter().flatten().copied().collect()
+                } else if n >= 4 {
+                    self.fast_cores[n - 2..].iter().flatten().copied().collect()
                 } else {
-                    let start = 2.min(n - 2);
-                    self.fast_cores[start..].iter().flatten().copied().collect()
+                    Vec::new()
                 }
             }
         }
@@ -169,7 +186,8 @@ fn layout() -> &'static CoreLayout {
             fast_cores = l.fast_cores.len(),
             slow_cores = l.slow_cores.len(),
             logical_cpus = l.total_logical(),
-            active = l.fast_cores.len() >= 4 && core_layout_on(),
+            active = (l.fast_cores.len() >= 4 || !l.slow_cores.is_empty()) && core_layout_on(),
+            mode = "asymmetric",
             "CPU physical-core topology layout (VICTORY_CORE_LAYOUT=0 disables)"
         );
         l
@@ -200,7 +218,7 @@ pub(crate) fn assign_role(what: &str, role: CoreRole) {
         return;
     }
     let l = layout();
-    let ids = l.sets_for(role);
+    let ids = l.sets_for(role, stage());
     if ids.is_empty() {
         return;
     }
@@ -350,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn homogeneous_6c_12t_isolates_submit_and_spreads_wide_without_ht_collision() {
+    fn homogeneous_6c_12t_keeps_critical_free_and_confines_background() {
         // Simulates i7-8700: 6 physical cores (CoreIndex 0..6), 2 HT threads each.
         let mut entries = Vec::new();
         for c in 0u8..6 {
@@ -362,36 +380,22 @@ mod tests {
         assert_eq!(l.fast_cores.len(), 6);
         assert!(l.slow_cores.is_empty());
 
-        let submit = l.sets_for(CoreRole::Submit);
-        assert_eq!(submit, vec![256]);
-        let core0_ids = [256u32, 257u32];
-
-        // 4 wide workers spread across distinct physical cores 1..=4 (primary HT only).
-        let wides: Vec<Vec<u32>> = (0..4).map(|i| l.sets_for(CoreRole::Wide(i))).collect();
-        assert_eq!(wides, vec![vec![258], vec![260], vec![262], vec![264]]);
-
-        // RelayLand, ThinList, BackgroundCompile, BackgroundIo must NEVER include either HT of Core 0.
-        for role in [
-            CoreRole::RelayLand,
-            CoreRole::ThinList,
-            CoreRole::BackgroundCompile,
-            CoreRole::BackgroundIo,
-        ] {
-            let sets = l.sets_for(role);
-            assert!(!sets.is_empty(), "{role:?} should have assigned sets");
-            assert!(
-                sets.iter().all(|id| !core0_ids.contains(id)),
-                "{role:?} must not overlap Core 0 HTs: {sets:?}"
-            );
+        // Critical threads stay unrestricted across all 12 CPUs (zero CPU-0 IRQ trap / Wide convoy).
+        assert!(l.sets_for(CoreRole::Submit, 2).is_empty());
+        for i in 0..4 {
+            assert!(l.sets_for(CoreRole::Wide(i), 2).is_empty());
         }
+        assert!(l.sets_for(CoreRole::RelayLand, 2).is_empty());
+        assert!(l.sets_for(CoreRole::ThinList, 2).is_empty());
+
         // BackgroundCompile confined to last 2 physical cores (Cores 4 & 5: IDs 264..=267).
-        assert_eq!(l.sets_for(CoreRole::BackgroundCompile), vec![264, 265, 266, 267]);
-        // BackgroundIo confined to Cores 2..=5 (IDs 260..=267).
-        assert_eq!(l.sets_for(CoreRole::BackgroundIo), vec![260, 261, 262, 263, 264, 265, 266, 267]);
+        assert_eq!(l.sets_for(CoreRole::BackgroundCompile, 2), vec![264, 265, 266, 267]);
+        // BackgroundIo confined to last 3 physical cores (Cores 3..=5: IDs 262..=267).
+        assert_eq!(l.sets_for(CoreRole::BackgroundIo, 2), vec![262, 263, 264, 265, 266, 267]);
     }
 
     #[test]
-    fn hybrid_p_and_e_cores_confine_compile_to_e_cores() {
+    fn hybrid_p_and_e_cores_keep_critical_on_all_p_cores_and_compile_on_e_cores() {
         // 6 P-cores (2 HT each, eff=1) + 4 E-cores (1 thread each, eff=0).
         let mut entries = Vec::new();
         for c in 0u8..6 {
@@ -405,11 +409,14 @@ mod tests {
         let l = CoreLayout::from_entries(&entries);
         assert_eq!(l.fast_cores.len(), 6);
         assert_eq!(l.slow_cores.len(), 4);
-        assert_eq!(l.sets_for(CoreRole::Submit), vec![256]);
-        assert_eq!(l.sets_for(CoreRole::BackgroundCompile), vec![268, 269, 270, 271]);
-        assert_eq!(l.sets_for(CoreRole::BackgroundIo), vec![268, 269, 270, 271]);
-        assert!(!l.sets_for(CoreRole::RelayLand).contains(&256));
-        assert!(!l.sets_for(CoreRole::RelayLand).contains(&257));
+        let all_p: Vec<u32> = (256..268).collect();
+        assert_eq!(l.sets_for(CoreRole::Submit, 2), all_p);
+        assert_eq!(l.sets_for(CoreRole::Wide(0), 2), all_p);
+        assert_eq!(l.sets_for(CoreRole::RelayLand, 2), all_p);
+        assert!(l.sets_for(CoreRole::ThinList, 2).is_empty());
+        assert_eq!(l.sets_for(CoreRole::ThinList, 3), all_p);
+        assert_eq!(l.sets_for(CoreRole::BackgroundCompile, 2), vec![268, 269, 270, 271]);
+        assert_eq!(l.sets_for(CoreRole::BackgroundIo, 2), vec![268, 269, 270, 271]);
     }
 
     #[test]
@@ -419,7 +426,8 @@ mod tests {
             CpuSetEntry { id: 257, core_index: 1, efficiency_class: 0 },
         ];
         let l = CoreLayout::from_entries(&entries);
-        assert!(l.sets_for(CoreRole::Submit).is_empty());
-        assert!(l.sets_for(CoreRole::BackgroundCompile).is_empty());
+        assert!(l.sets_for(CoreRole::Submit, 2).is_empty());
+        assert!(l.sets_for(CoreRole::BackgroundCompile, 2).is_empty());
+        assert!(l.sets_for(CoreRole::BackgroundIo, 2).is_empty());
     }
 }
