@@ -1,7 +1,9 @@
-//! [`SINK`]: sinks pure, side-effect-free instructions whose every use lies
-//! in a single dominated child block `b` with sole predecessor `a`
-//! (`preds[b] == [a]`) from `a` into the start of `b`. This shrinks VGPR live
-//! ranges across branches and avoids computing values on untaken paths,
+//! [`SINK`]: sinks pure, side-effect-free instructions (including pure DXIL
+//! calls such as math intrinsics, `cbufferLoadLegacy`, `getDimensions`, heap
+//! handle creation/annotation, and immutable host metadata SRV loads) whose
+//! every use lies in a single dominated child block `b` with sole predecessor
+//! `a` (`preds[b] == [a]`) from `a` into the start of `b`. This shrinks VGPR
+//! live ranges across branches and avoids computing values on untaken paths,
 //! without ever sinking into loops or across Phi operands.
 
 use super::super::{Module, Op, Term, V, for_each_operand};
@@ -12,6 +14,7 @@ impl Module {
             return;
         }
         let tree = self.dominator_tree();
+        let effects = self.effects();
         let n_insts = self.insts.len();
         let mut use_block: Vec<Option<usize>> = vec![None; n_insts];
         let mut prepend: Vec<Vec<u32>> = vec![Vec::new(); self.blocks.len()];
@@ -52,15 +55,16 @@ impl Module {
                 let mut touched: Vec<usize> = Vec::new();
                 let mut kept = Vec::with_capacity(self.blocks[a].body.len());
                 for &i in self.blocks[a].body.iter().rev() {
-                    let sinkable = matches!(
-                        self.insts[i as usize].op,
+                    let sinkable = match &self.insts[i as usize].op {
                         Op::Bin(..)
-                            | Op::Cast(..)
-                            | Op::Cmp(..)
-                            | Op::Select(..)
-                            | Op::Extract(..)
-                            | Op::Gep(..)
-                    );
+                        | Op::Cast(..)
+                        | Op::Cmp(..)
+                        | Op::Select(..)
+                        | Op::Extract(..)
+                        | Op::Gep(..) => true,
+                        Op::Call(f, args) => self.is_movable_pure_call(&effects, *f, args),
+                        _ => false,
+                    };
                     if sinkable
                         && let Some(b) = use_block[i as usize]
                         && b != a

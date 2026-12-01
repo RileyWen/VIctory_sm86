@@ -14,11 +14,13 @@
 //!   `GUARD_ELIM` (redundant same/stronger-predicate guarded-`Select` elimination).
 //! - [`float_opt`]: `FLOAT_SIMPLIFY` post-lowering exact float cleanups (dead `-0.0`
 //!   `max_min` elimination and post-`Phi` `legacy_mul` simplification).
-//! - [`sink`]: `SINK` (single-use pure instruction sinking across branch edges).
+//! - [`sink`]: `SINK` (single-use pure instruction and pure-call sinking across branch edges).
+//! - [`licm`]: `LICM` (natural-loop invariant code motion into unique preheaders).
 
 mod bitcast_select;
 mod cfg;
 mod float_opt;
+mod licm;
 mod simplify;
 mod sink;
 #[cfg(test)]
@@ -66,6 +68,10 @@ pub const ALGEBRA: u32 = 2048;
 /// simplifications (`max_min` non-zero constants, `med3` dual-constant clamp,
 /// and `legacy_mul` bounded/non-zero fast paths) enabled on non-RDNA hosts too.
 pub const FLOAT_SIMPLIFY: u32 = 4096;
+/// Phase S3: natural-loop invariant code motion hoisting trap-free pure
+/// instructions and pure calls from unconditionally-executed loop blocks into
+/// their unique preheader.
+pub const LICM: u32 = 8192;
 
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
@@ -78,11 +84,13 @@ pub const MODULE: u32 = DEAD
     | BITCAST
     | GUARD_ELIM
     | ALGEBRA
-    | FLOAT_SIMPLIFY;
+    | FLOAT_SIMPLIFY
+    | LICM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// Default passes for SM86: every pass enabled (`VICTORY_SHADER_OPT=255`
-/// reverts to pre-Phase-K passes; `VICTORY_SHADER_OPT=63` reverts to legacy).
+/// Default passes for SM86: every pass enabled (`VICTORY_SHADER_OPT=8191`
+/// reverts to pre-Phase-S passes; `VICTORY_SHADER_OPT=255` reverts to
+/// pre-Phase-K; `VICTORY_SHADER_OPT=63` reverts to legacy).
 pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
@@ -112,6 +120,8 @@ pub(super) struct Tree {
     pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     pub(super) preds: Vec<Vec<usize>>,
+    /// Immediate dominator per block (`0` for entry, `usize::MAX` if unreachable).
+    pub(super) idom: Vec<usize>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -237,7 +247,8 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         let has_merge = passes & (FOLD | REUSE | FACTS | LOADS | ALGEBRA) != 0;
-        let has_iter = has_merge || passes & (CFG | BITCAST | GUARD_ELIM | FLOAT_SIMPLIFY) != 0;
+        let has_iter =
+            has_merge || passes & (CFG | BITCAST | GUARD_ELIM | FLOAT_SIMPLIFY | LICM) != 0;
         if has_iter {
             // Fixed-point loop:
             // 1. SimplifyCFG merges small single-pred blocks & bypasses empty
@@ -249,7 +260,9 @@ impl Module {
             // 4. `BITCAST` converts `f32 <-> i32` `Select`/`Phi` round-trips.
             // 5. `FLOAT_SIMPLIFY` strips dead `-0.0` `max_min` wrappers and
             //    re-simplifies `legacy_mul` with populated `Phi`/`Select` bounds.
-            // 6. `drop_dead` removes dead values so the next round's `CFG` can
+            // 6. `LICM` hoists loop-invariant pure ops and pure calls into
+            //    unique preheaders so outer blocks can CSE/reuse them.
+            // 7. `drop_dead` removes dead values so the next round's `CFG` can
             //    collapse newly emptied branches/diamonds.
             for _ in 0..4 {
                 let mut changed = false;
@@ -271,6 +284,9 @@ impl Module {
                 if passes & FLOAT_SIMPLIFY != 0 {
                     changed |= self.optimise_floats();
                 }
+                if passes & LICM != 0 {
+                    changed |= self.hoist_loop_invariants();
+                }
                 if passes & DEAD != 0 && (changed || passes & CFG != 0) {
                     changed |= self.drop_dead_body();
                 }
@@ -287,6 +303,20 @@ impl Module {
         }
         if passes & SINK != 0 {
             self.sink_single_use();
+        }
+    }
+
+    /// True if `Op::Call(f, args)` is pure and safe to move across blocks
+    /// ([`SINK`] / [`LICM`]). Keeps `dx.op.createHandleFromBinding` anchored
+    /// in the entry block for DXIL validation and resource-usage analysis.
+    pub(super) fn is_movable_pure_call(&self, effects: &[Effect], f: u32, args: &[V]) -> bool {
+        if self.funcs[f as usize].name == "dx.op.createHandleFromBinding" {
+            return false;
+        }
+        match effects[f as usize] {
+            Effect::Pure => true,
+            Effect::Reads => args.get(1).is_some_and(|&h| self.is_pure_handle(h)),
+            _ => false,
         }
     }
 
@@ -390,6 +420,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 

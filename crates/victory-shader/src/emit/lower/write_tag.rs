@@ -218,23 +218,47 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(c, Bin::And, has_tag, g),
             None => has_tag,
         };
-        let byte_in_shadow = self.s.m.bin(c, Bin::Add, view_off, byte_in_view);
-        let k16 = self.s.m.i32(16);
-        let rel_piece = self.s.m.bin(c, Bin::LShr, byte_in_shadow, k16);
-        let piece = self.s.m.bin(c, Bin::Add, tag_base, rel_piece);
-        let stamp = self.host_word(RootType::Other(crate::emit::shader::USER_FLIGHT_STAMP), 0, 0);
         let tags = self.s.root_uav_handle(crate::emit::shader::SLOT_DIRTY_TAGS);
 
         let outer = self.begin_guarded(Some(should_tag));
+        let bc = self.cur;
+        let byte_in_shadow = self.s.m.bin(bc, Bin::Add, view_off, byte_in_view);
+        let k16 = self.s.m.i32(16);
+        let rel_piece = self.s.m.bin(bc, Bin::LShr, byte_in_shadow, k16);
+        let piece = self.s.m.bin(bc, Bin::Add, tag_base, rel_piece);
+        let stamp = self.host_word(RootType::Other(crate::emit::shader::USER_FLIGHT_STAMP), 0, 0);
+        // For spans of 5..=65536 bytes, a write crosses into `piece + 1` iff
+        // `(byte_in_shadow & 0xFFFF) > (65536 - store_bytes)`. Computing the
+        // 1-bit predicate before the wave-coalesced store lets `byte_in_shadow`
+        // and `tag_base` die immediately, shrinking VGPR pressure across the
+        // branch and avoiding `Add + LShr + Add` on the 99.98% non-crossing path.
+        let small_crosses = if (5..=65536).contains(&store_bytes) {
+            let low_mask = self.s.m.i32(0xFFFF);
+            let low16 = self.s.m.bin(bc, Bin::And, byte_in_shadow, low_mask);
+            let limit = self.s.m.i32(65536 - store_bytes);
+            Some(self.s.m.cmp(bc, pred::IUGT, low16, limit))
+        } else {
+            None
+        };
         self.emit_wave_coalesced_tag(tags, stamp, piece);
-        if store_bytes > 4 {
-            let bc = self.cur;
-            let span = self.s.m.i32(store_bytes - 1);
-            let end_byte = self.s.m.bin(bc, Bin::Add, byte_in_shadow, span);
-            let end_rel = self.s.m.bin(bc, Bin::LShr, end_byte, k16);
-            let end_piece = self.s.m.bin(bc, Bin::Add, tag_base, end_rel);
-            let crosses = self.s.m.cmp(bc, pred::NE, end_piece, piece);
+        if let Some(crosses) = small_crosses {
             let tail = self.begin_guarded(Some(crosses));
+            let one = self.s.m.i32(1);
+            let end_piece = self.s.m.bin(self.cur, Bin::Add, piece, one);
+            if coalesce_tail {
+                self.emit_wave_coalesced_tag(tags, stamp, end_piece);
+            } else {
+                self.emit_dirty_tag_store(tags, stamp, end_piece);
+            }
+            self.end_guarded(tail, &[]);
+        } else if store_bytes > 65536 {
+            let tc = self.cur;
+            let span = self.s.m.i32(store_bytes - 1);
+            let end_byte = self.s.m.bin(tc, Bin::Add, byte_in_shadow, span);
+            let end_rel = self.s.m.bin(tc, Bin::LShr, end_byte, k16);
+            let crosses = self.s.m.cmp(tc, pred::NE, end_rel, rel_piece);
+            let tail = self.begin_guarded(Some(crosses));
+            let end_piece = self.s.m.bin(self.cur, Bin::Add, tag_base, end_rel);
             if coalesce_tail {
                 self.emit_wave_coalesced_tag(tags, stamp, end_piece);
             } else {

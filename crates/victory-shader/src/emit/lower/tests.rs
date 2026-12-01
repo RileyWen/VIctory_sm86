@@ -724,4 +724,188 @@ mod tests {
             "fast_float::ALL ({fast} B) must shrink DXIL vs strict ({strict} B)"
         );
     }
+
+    #[test]
+    fn phase_s1_fast_float_shrinks_f16_rtz_fmad_and_trig_range() {
+        use super::{TEST_FAST_FLOAT, TEST_RDNA};
+        use crate::emit::fast_float;
+        // Compute shader exercising:
+        // - v_mad_f32 v2, v0, v1, v0 (VOP3 opcode 0x141)
+        // - v_cvt_pkrtz_f16_f32 v3, v2, v1 (VOP2 opcode 0x2F)
+        // - v_sin_f32 v4, v2 (VOP1)
+        // - v_cos_f32 v5, v2 (VOP1)
+        let words = [
+            0xD541_0002u32,
+            0x0402_0500,                                      // v_mad_f32 v2, v0, v1, v0
+            (0x2F << 25) | (3 << 17) | (1 << 9) | (256 + 2),  // v_cvt_pkrtz_f16_f32 v3, v2, v1
+            0x7E08_6F02,                                      // v_sin_f32 v4, v2
+            0x7E0A_7102,                                      // v_cos_f32 v5, v2
+            (0x03 << 25) | (6 << 17) | (4 << 9) | (256 + 5), // v_add_f32 v6, v5, v4
+            (0x13 << 25) | (6 << 17) | (3 << 9) | (256 + 6), // v_or_b32 v6, v6, v3
+            0xD834_0000,
+            0x0000_0600, // ds_write_b32 v0, v6
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let compile = |ff_bits: u32| -> Vec<u8> {
+            TEST_RDNA.set(Some(0));
+            TEST_FAST_FLOAT.set(Some(ff_bits));
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 16,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: (1 << 15) | (1 << 11),
+                    threads: [1, 1, 1],
+                }),
+                code: code.clone(),
+            };
+            let p = ir::build(&native.code, false, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let out = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+            .unwrap();
+            TEST_FAST_FLOAT.set(None);
+            TEST_RDNA.set(None);
+            out.dxil
+        };
+        let strict = compile(0);
+        let phase_s = compile(fast_float::F16_RTZ | fast_float::FMAD | fast_float::TRIG_RANGE);
+        assert!(
+            phase_s.len() < strict.len(),
+            "S1 fast-float bits ({} B) must shrink DXIL vs strict ({} B)",
+            phase_s.len(),
+            strict.len()
+        );
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut phase_s.clone())
+                .expect("S1 fast-float DXIL must pass dxil.dll validation");
+        }
+    }
+
+    #[test]
+    fn phase_s2_alignment_helper_and_cbv_vector_coalescing() {
+        use crate::emit::bitcode::{Bin, Module};
+        // Verify `Module::is_aligned_pow2` across Shl, Mul, And, Add, Sub, Select.
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let b = m.new_block();
+        let fn_ty = m.func_ty(i32t, vec![]);
+        let src_fn = m.function("dx.op.threadId.i32", fn_ty, None, false);
+        let tid = m.call(b, src_fn, vec![]);
+        let k1 = m.i32(1);
+        let k4 = m.i32(4);
+        let k16 = m.i32(16);
+        let k32 = m.i32(32);
+        let mask16 = m.i32(!15u32);
+
+        let even = m.bin(b, Bin::Shl, tid, k1);
+        let row16 = m.bin(b, Bin::Shl, tid, k4);
+        let mul16 = m.bin(b, Bin::Mul, tid, k16);
+        let and16 = m.bin(b, Bin::And, tid, mask16);
+        let sum16 = m.bin(b, Bin::Add, row16, k32);
+        let odd = m.bin(b, Bin::Add, even, k1);
+
+        assert!(!m.is_aligned_pow2(tid, 2));
+        assert!(m.is_aligned_pow2(even, 2));
+        assert!(!m.is_aligned_pow2(even, 4));
+        assert!(!m.is_aligned_pow2(odd, 2));
+        assert!(m.is_aligned_pow2(row16, 16));
+        assert!(m.is_aligned_pow2(mul16, 16));
+        assert!(m.is_aligned_pow2(and16, 16));
+        assert!(m.is_aligned_pow2(sum16, 16));
+        assert!(m.is_aligned_pow2(row16, 8));
+        assert!(m.is_aligned_pow2(row16, 2));
+
+        // Verify dynamic s_buffer_load_dwordx4 from a table CBV lowers cleanly
+        // and is smaller when 16B-aligned (`s_lshl_b32 s0, s0, 4`) than unaligned.
+        let make_cbv_prog = |aligned: bool| -> Vec<u8> {
+            let mut words = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+                0xFA00_0000,
+                0xF408_0302, // s_load_dwordx4 s[12:15], s[4:5], 16 (CBV)
+                0xFA00_0010,
+            ];
+            if aligned {
+                // s_lshl_b32 s0, s0, 4 (SOP2: bits 31:30 = 0b10, opcode 0x1E)
+                words.push(0x8000_0000 | (0x1E << 23) | (0 << 16) | ((128 + 4) << 8) | 0);
+            }
+            // s_buffer_load_dwordx4 s[16:19], s[12:15], s0
+            // SMEM opcode 0x0A, sbase=6 (s[12:15]), sdata=16, soffset=s0 (bits 31:25 = 0)
+            words.extend_from_slice(&[
+                0xF428_0406,
+                0x0000_0000,
+                0x7E00_0210, // v_mov_b32 v0, s16
+                0x7E02_0211, // v_mov_b32 v1, s17
+                0x7E04_0212, // v_mov_b32 v2, s18
+                0x7E06_0213, // v_mov_b32 v3, s19
+                0xE07C_0000, // buffer_store_dwordx4 v[0:3], off, s[8:11], 0
+                0x8002_0000,
+                S_ENDPGM,
+            ]);
+            let constants = RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 0, 0)
+            };
+            let uav = UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            let cbv = UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 4,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            lower_with(
+                &words,
+                vec![constants, root(RootType::Table, 4, 1)],
+                vec![uav, cbv],
+            )
+            .unwrap()
+            .dxil
+        };
+        let aligned_dxil = make_cbv_prog(true);
+        let unaligned_dxil = make_cbv_prog(false);
+        assert!(
+            aligned_dxil.len() < unaligned_dxil.len(),
+            "16B-aligned dynamic CBV x4 ({} B) must be smaller than unaligned ({} B)",
+            aligned_dxil.len(),
+            unaligned_dxil.len()
+        );
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut aligned_dxil.clone()).unwrap();
+            v.validate(&mut unaligned_dxil.clone()).unwrap();
+        }
+    }
 }

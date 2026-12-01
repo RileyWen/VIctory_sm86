@@ -1,7 +1,7 @@
 use super::super::{Attr, Bin, Cast, Const, Module, Op, Term, V, pred};
 use super::{
-    ALGEBRA, ALL, BITCAST, CFG, DEAD, FACTS, FLOAT_SIMPLIFY, FOLD, GUARD_ELIM, LOADS, REUSE, SINK,
-    mask, signed,
+    ALGEBRA, ALL, BITCAST, CFG, DEAD, FACTS, FLOAT_SIMPLIFY, FOLD, GUARD_ELIM, LICM, LOADS, REUSE,
+    SINK, mask, signed,
 };
 
 
@@ -1503,5 +1503,159 @@ fn phase_k2_float_opt_strips_dead_signed_zero_max_min_and_post_legacy_mul() {
         m.blocks[b].body.contains(&kept_id),
         "bitcast-observed max_min wrapper must be preserved"
     );
+    m.write();
+}
+
+#[test]
+fn phase_s3_sink_moves_pure_calls_and_pins_binding_handles() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let voidt = m.void();
+    let entry = m.new_block();
+    let taken = m.new_block();
+    let skip = m.new_block();
+
+    let h_ty = m.func_ty(i32t, vec![i32t]);
+    let bind_fn = m.function("dx.op.createHandleFromBinding", h_ty, Some(Attr::ReadNone), false);
+    let cbuf_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let cbuf_fn = m.function("dx.op.cbufferLoadLegacy.i32", cbuf_ty, Some(Attr::ReadOnly), false);
+    let math_fn = m.function("dx.op.binary.i32", cbuf_ty, Some(Attr::ReadNone), false);
+    let raw_fn = m.function("dx.op.rawBufferLoad.f32", cbuf_ty, Some(Attr::ReadOnly), false);
+    let cond_ty = m.func_ty(i1t, vec![i32t]);
+    let cond_fn = m.function("dx.op.loadInput.i1", cond_ty, Some(Attr::ReadNone), false);
+    let st_ty = m.func_ty(voidt, vec![i32t, i32t]);
+    let store_fn = m.function("dx.op.storeOutput.i32", st_ty, None, false);
+
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let k59 = m.i32(59);
+    let k37 = m.i32(37);
+    let k139 = m.i32(139);
+
+    let cond = m.call(entry, cond_fn, vec![k0]);
+    let h_bind = m.call(entry, bind_fn, vec![k0]);
+    m.mark_pure_handle(h_bind);
+    let cb = m.call(entry, cbuf_fn, vec![k59, h_bind, k1]);
+    let meta = m.call(entry, raw_fn, vec![k139, h_bind, k1]);
+    let mx = m.call(entry, math_fn, vec![k37, cb, meta]);
+    m.terminate(entry, Term::CondBr(cond, taken, skip));
+
+    m.call(taken, store_fn, vec![k0, mx]);
+    m.terminate(taken, Term::Ret);
+    m.terminate(skip, Term::Ret);
+
+    let (V::Inst(h_id), V::Inst(cb_id), V::Inst(meta_id), V::Inst(mx_id)) =
+        (h_bind, cb, meta, mx)
+    else {
+        unreachable!()
+    };
+
+    m.optimise(SINK);
+
+    // `createHandleFromBinding` stays anchored in entry block 0.
+    assert!(m.blocks[entry].body.contains(&h_id));
+    // Pure calls (`cbufferLoadLegacy`, pure-handle `rawBufferLoad`, pure math)
+    // sink into `taken` so `skip` never executes them.
+    assert!(!m.blocks[entry].body.contains(&cb_id));
+    assert!(!m.blocks[entry].body.contains(&meta_id));
+    assert!(!m.blocks[entry].body.contains(&mx_id));
+    assert!(m.blocks[taken].body.contains(&cb_id));
+    assert!(m.blocks[taken].body.contains(&meta_id));
+    assert!(m.blocks[taken].body.contains(&mx_id));
+    m.write();
+}
+
+#[test]
+fn phase_s3_licm_hoists_loop_invariants_and_respects_conditionals() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let voidt = m.void();
+    let pre = m.new_block();
+    let header = m.new_block();
+    let cond_b = m.new_block();
+    let latch = m.new_block();
+    let exit = m.new_block();
+
+    let in_ty = m.func_ty(i32t, vec![i32t]);
+    let load_in = m.function("dx.op.loadInput.i32", in_ty, Some(Attr::ReadNone), false);
+    let bind_fn = m.function("dx.op.createHandleFromBinding", in_ty, Some(Attr::ReadNone), false);
+    let cbuf_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let cbuf_fn = m.function("dx.op.cbufferLoadLegacy.i32", cbuf_ty, Some(Attr::ReadOnly), false);
+    let raw_fn = m.function("dx.op.rawBufferLoad.f32", cbuf_ty, Some(Attr::ReadOnly), false);
+    let st_ty = m.func_ty(voidt, vec![i32t, i32t]);
+    let store_fn = m.function("dx.op.storeOutput.i32", st_ty, None, false);
+
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let k8 = m.i32(8);
+    let k59 = m.i32(59);
+    let k139 = m.i32(139);
+
+    let base = m.call(pre, load_in, vec![k0]);
+    let n = m.call(pre, load_in, vec![k1]);
+    let h_pure = m.call(pre, bind_fn, vec![k0]);
+    m.mark_pure_handle(h_pure);
+    let h_mut = m.call(pre, bind_fn, vec![k1]);
+    m.terminate(pre, Term::Br(header));
+
+    // Loop header: induction variable `iv`, invariant chain (`inv_add -> inv_cb -> inv_meta`),
+    // non-pure memory load (`mut_ld`), integer UDiv (`int_div`), and conditional branch.
+    let iv = m.phi(header, i32t);
+    let inv_add = m.bin(header, Bin::Add, base, k1);
+    let inv_cb = m.call(header, cbuf_fn, vec![k59, h_pure, inv_add]);
+    let inv_meta = m.call(header, raw_fn, vec![k139, h_pure, inv_add]);
+    let mut_ld = m.call(header, raw_fn, vec![k139, h_mut, inv_add]);
+    let int_div = m.bin(header, Bin::UDiv, base, n);
+    let is_even = m.cmp(header, pred::EQ, iv, k0);
+    m.terminate(header, Term::CondBr(is_even, cond_b, latch));
+
+    // Conditional block inside loop: must NOT be speculatively hoisted!
+    let cond_inv = m.bin(cond_b, Bin::Mul, base, k8);
+    m.call(cond_b, store_fn, vec![k1, cond_inv]);
+    m.terminate(cond_b, Term::Br(latch));
+
+    // Latch block: uses hoisted values and increments `iv`.
+    let sum1 = m.bin(latch, Bin::Add, inv_cb, inv_meta);
+    let sum2 = m.bin(latch, Bin::Add, sum1, mut_ld);
+    let sum3 = m.bin(latch, Bin::Add, sum2, int_div);
+    let var_val = m.bin(latch, Bin::Add, sum3, iv);
+    m.call(latch, store_fn, vec![k0, var_val]);
+    let next_iv = m.bin(latch, Bin::Add, iv, k1);
+    let keep = m.cmp(latch, pred::IULT, next_iv, n);
+    m.terminate(latch, Term::CondBr(keep, header, exit));
+    m.set_phi(iv, vec![(k0, pre), (next_iv, latch)]);
+
+    m.terminate(exit, Term::Ret);
+
+    let (
+        V::Inst(inv_add_id),
+        V::Inst(inv_cb_id),
+        V::Inst(inv_meta_id),
+        V::Inst(mut_ld_id),
+        V::Inst(int_div_id),
+        V::Inst(cond_inv_id),
+        V::Inst(var_val_id),
+    ) = (inv_add, inv_cb, inv_meta, mut_ld, int_div, cond_inv, var_val)
+    else {
+        unreachable!()
+    };
+
+    m.optimise(LICM);
+
+    // Pure loop-invariant chain (arith + CBV load + pure-handle SRV load) hoisted to `pre`.
+    assert!(m.blocks[pre].body.contains(&inv_add_id));
+    assert!(m.blocks[pre].body.contains(&inv_cb_id));
+    assert!(m.blocks[pre].body.contains(&inv_meta_id));
+    assert!(!m.blocks[header].body.contains(&inv_add_id));
+    assert!(!m.blocks[header].body.contains(&inv_cb_id));
+    assert!(!m.blocks[header].body.contains(&inv_meta_id));
+
+    // Non-pure memory read, potentially trapping integer UDiv, conditional-block op,
+    // and loop-variant op all remain inside the loop.
+    assert!(m.blocks[header].body.contains(&mut_ld_id));
+    assert!(m.blocks[header].body.contains(&int_div_id));
+    assert!(m.blocks[cond_b].body.contains(&cond_inv_id));
+    assert!(m.blocks[latch].body.contains(&var_val_id));
     m.write();
 }

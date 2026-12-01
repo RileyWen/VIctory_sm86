@@ -118,7 +118,7 @@ fn build() -> [u8; 32] {
         if ff != 0 {
             tracing::info!(
                 bits = ff,
-                "VICTORY_FAST_FLOAT={ff}: fast float lowering active (1=MAX_MIN, 2=LEGACY_MUL, 4=MED3, 8=FRACT, 16=TRIG; set =0 for strict RDNA2)"
+                "VICTORY_FAST_FLOAT={ff}: fast float lowering active (1=MAX_MIN, 2=LEGACY_MUL, 4=MED3, 8=FRACT, 16=TRIG, 32=F16_RTZ, 64=FMAD, 128=NORM_MUL, 256=TRIG_RANGE; set =0 for strict RDNA2)"
             );
             bytes.extend_from_slice(b"VICTORY_FAST_FLOAT=");
             bytes.extend_from_slice(&ff.to_le_bytes());

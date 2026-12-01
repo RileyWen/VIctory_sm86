@@ -398,9 +398,24 @@ pub mod fast_float {
     /// `v_sin_f32` / `v_cos_f32`: `x * 2π -> Sin/Cos` without whole-turn range
     /// reduction and quarter/half-turn exact-zero guards (opt-in via bit 16).
     pub const TRIG: u32 = 16;
-    /// Default SM86 fast-float profile: `MAX_MIN | LEGACY_MUL | MED3 | FRACT`.
-    pub const DEFAULT: u32 = MAX_MIN | LEGACY_MUL | MED3 | FRACT;
-    pub const ALL: u32 = MAX_MIN | LEGACY_MUL | MED3 | FRACT | TRIG;
+    /// `f16_toward_zero` (`v_cvt_pkrtz_f16_f32` etc.): single `legacyF32ToF16`
+    /// without the 6-op round-trip RTZ correction (RTX hardware natively RTZs).
+    pub const F16_RTZ: u32 = 32;
+    /// `v_mad_*` / `v_mac_*`: single-cycle `dx.op.tertiary.f32(46)` (`FMad`,
+    /// SM86 `FFMA`) instead of separate `fmul` + `fadd`.
+    pub const FMAD: u32 = 64;
+    /// `format_load` UNORM/SNORM: `UiToFp/SiToFp * (1.0f / top)` (and `FMax(-1.0)`
+    /// for SNORM) instead of the 20+ op integer `norm_quotient` emulation.
+    pub const NORM_MUL: u32 = 128;
+    /// `v_sin_f32` / `v_cos_f32`: keep `x - round_ne(x)` whole-turn reduction for
+    /// large-angle accuracy while dropping the two exact-zero `OEQ+Select` guards.
+    pub const TRIG_RANGE: u32 = 256;
+    /// Default SM86 fast-float profile: every safe fast-float path except raw
+    /// unreduced `TRIG` (`VICTORY_FAST_FLOAT=15` reverts to pre-Phase-S; `=0`
+    /// selects strict RDNA2).
+    pub const DEFAULT: u32 =
+        MAX_MIN | LEGACY_MUL | MED3 | FRACT | F16_RTZ | FMAD | NORM_MUL | TRIG_RANGE;
+    pub const ALL: u32 = DEFAULT | TRIG;
 }
 
 /// `VICTORY_FAST_FLOAT`'s value; [`fast_float::DEFAULT`] when unset or
@@ -1527,7 +1542,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("63")), 63);
         assert_eq!(parse_shader_opt(Some("255")), 255);
-        assert_eq!(parse_shader_opt(Some("8191")), all);
+        assert_eq!(parse_shader_opt(Some("8191")), 8191);
+        assert_eq!(parse_shader_opt(Some("16383")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -1535,12 +1551,12 @@ mod tests {
     #[test]
     fn the_fast_float_switch_parses_or_uses_default() {
         let (all, def) = (super::fast_float::ALL, super::fast_float::DEFAULT);
-        assert_eq!(def, 15);
-        assert_eq!(all, 31);
+        assert_eq!(def, 495);
+        assert_eq!(all, 511);
         assert_eq!(super::parse_fast_float(None), def);
         assert_eq!(super::parse_fast_float(Some("0")), 0);
         assert_eq!(super::parse_fast_float(Some("13")), 13);
-        assert_eq!(super::parse_fast_float(Some("0x1f")), all);
+        assert_eq!(super::parse_fast_float(Some("0x1ff")), all);
         assert_eq!(super::parse_fast_float(Some("0xffffffff")), all);
         assert_eq!(super::parse_fast_float(Some("bad")), def);
     }

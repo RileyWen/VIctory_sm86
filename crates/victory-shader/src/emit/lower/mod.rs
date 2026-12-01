@@ -3835,6 +3835,32 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, zeros, signed, r)
     }
 
+    fn binary_i32(&mut self, code: u32, a: V, b: V) -> V {
+        self.s.op(
+            self.cur,
+            "binary.i32",
+            Attr::ReadNone,
+            self.s.t.i32,
+            code,
+            &[a, b],
+        )
+    }
+
+    /// Native DXIL bitfield extract (`Ibfe = 51` signed, `Ubfe = 52` unsigned):
+    /// operand order is `(width, offset, value)`, masking `width` and `offset`
+    /// to their low 5 bits (`0..31`), bit-exact with RDNA2 `v_bfe_i32`/`v_bfe_u32`.
+    fn ibfe_ubfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        let code = if signed { 51 } else { 52 };
+        self.s.op(
+            self.cur,
+            "tertiary.i32",
+            Attr::ReadNone,
+            self.s.t.i32,
+            code,
+            &[width, off, a],
+        )
+    }
+
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
         self.s.op(
             self.cur,
@@ -3855,6 +3881,9 @@ impl<'a> Lower<'a> {
         let h = self
             .s
             .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        if host_fast_float() & super::fast_float::F16_RTZ != 0 {
+            return h;
+        }
         let back = self
             .s
             .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
@@ -3909,6 +3938,9 @@ impl<'a> Lower<'a> {
     /// field that runs past bit 31 extends from bit 31, as the hardware
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        if self.s.m.const_u32(width).is_some_and(|w| w < 32) {
+            return self.ibfe_ubfe(a, off, width, signed);
+        }
         let c = self.cur;
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),
@@ -4021,14 +4053,20 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
-        if host_fast_float() & super::fast_float::TRIG != 0 {
+        let ff = host_fast_float();
+        if ff & super::fast_float::TRIG != 0 {
             let k = self.s.m.f32(TWO_PI.to_bits());
             let angle = self.s.m.bin(c, Bin::Mul, x, k);
             return self.unary(if cosine { 12 } else { 13 }, angle);
         }
-        let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        if ff & super::fast_float::TRIG_RANGE != 0 {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
+        let zero = self.s.m.f32(0);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
         let k = self.s.m.f32(TWO_PI.to_bits());

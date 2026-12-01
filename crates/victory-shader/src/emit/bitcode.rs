@@ -423,6 +423,77 @@ impl Module {
         }
     }
 
+    /// Evaluates a constant `u32` through trivial un-folded constant integer
+    /// expressions emitted during lowering (e.g. `And(4, 31)` from `s_lshl_b32`
+    /// or `v_lshlrev_b32` shift-amount masking).
+    fn const_u32_eval(&self, v: V, depth: u32) -> Option<u32> {
+        if let Some(k) = self.const_u32(v) {
+            return Some(k);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let x = self.const_u32_eval(a, depth - 1)?;
+                let y = self.const_u32_eval(b, depth - 1)?;
+                Some(match op {
+                    Bin::Add => x.wrapping_add(y),
+                    Bin::Sub => x.wrapping_sub(y),
+                    Bin::Mul => x.wrapping_mul(y),
+                    Bin::And => x & y,
+                    Bin::Or => x | y,
+                    Bin::Xor => x ^ y,
+                    Bin::Shl if y < 32 => x << y,
+                    Bin::LShr if y < 32 => x >> y,
+                    _ => return None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// True if `v` is statically provably a multiple of power-of-two `align`
+    /// (`align >= 2`), modulo `2^32`. Sound for `Add`/`Sub`/`Mul`/`Shl`/`And`/`Or`/`Xor`/`Select`.
+    pub(crate) fn is_aligned_pow2(&self, v: V, align: u32) -> bool {
+        debug_assert!(align >= 2 && align.is_power_of_two());
+        self.is_aligned_pow2_inner(v, align, 8)
+    }
+
+    fn is_aligned_pow2_inner(&self, v: V, align: u32, depth: u32) -> bool {
+        let mask = align - 1;
+        if let Some(k) = self.const_u32_eval(v, 3) {
+            return k & mask == 0;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(i) = v else {
+            return false;
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Shl, _, s) => self
+                .const_u32_eval(s, 3)
+                .is_some_and(|sh| sh < 32 && (1u32 << sh) >= align),
+            Op::Bin(Bin::Mul | Bin::And, a, b) => {
+                self.is_aligned_pow2_inner(a, align, depth - 1)
+                    || self.is_aligned_pow2_inner(b, align, depth - 1)
+            }
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b) => {
+                self.is_aligned_pow2_inner(a, align, depth - 1)
+                    && self.is_aligned_pow2_inner(b, align, depth - 1)
+            }
+            Op::Select(_, t, f) => {
+                self.is_aligned_pow2_inner(t, align, depth - 1)
+                    && self.is_aligned_pow2_inner(f, align, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
     /// Decomposes a byte offset SSA value into `(TagBase, const_byte_offset)` so
     /// intra-block write-tag coalescing recognizes consecutive fields of the same
     /// raw or structured buffer element (`base + k`, `idx * stride + k`, `(idx << s) + k`).
