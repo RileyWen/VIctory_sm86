@@ -316,7 +316,7 @@ fn main() -> Result<()> {
         Command::Warm { jobs, limit, again, used, library, these } => {
             warm::run(jobs, limit, again, used, these)?;
             if library {
-                warm::into_library(jobs)?;
+                warm::into_library(jobs, used)?;
             }
             Ok(())
         }
@@ -325,7 +325,7 @@ fn main() -> Result<()> {
             play::explain_preload();
             translate::precompile(paths, None)?;
             warm::run(None, None, false, false, None)?;
-            warm::into_library(None)
+            warm::into_library(None, false)
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),

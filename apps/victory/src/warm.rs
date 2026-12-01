@@ -38,11 +38,24 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+fn log_active_pipeline_switches() {
+    let flag = |name: &str, default: &str| {
+        std::env::var(name).unwrap_or_else(|_| default.to_owned())
+    };
+    println!(
+        "pipeline switches: VICTORY_DYNAMIC_SAMPLERS={} VICTORY_EARLY_DEPTH={} VICTORY_WRITE_TAG={}",
+        flag("VICTORY_DYNAMIC_SAMPLERS", "1"),
+        flag("VICTORY_EARLY_DEPTH", "0"),
+        flag("VICTORY_WRITE_TAG", "0"),
+    );
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    log_active_pipeline_switches();
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -181,9 +194,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// them and they come quickly; those that ended a process are left out. Not
 /// all the known ones: one process holding the compiler's memory for 88,000
 /// pipelines is what `AT_ONCE` keeps `run` from.
-pub fn into_library(jobs: Option<usize>) -> Result<()> {
+pub fn into_library(jobs: Option<usize>, used_only: bool) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
+    log_active_pipeline_switches();
     known::use_library(cfg.cache_subdir("shaders")?);
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
@@ -194,23 +208,32 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+            !bad.contains(key) && (early.contains(key) || (!used_only && slow.contains(key)))
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
-    println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    let scope = if used_only { "used only" } else { "loading and slow ones" };
+    println!("into the pipeline library: {} pipelines ({scope}), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let saving = AtomicBool::new(false);
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
+            let (count, made, total, dir, saving) = (&count, &made, all.len(), &dir, &saving);
             s.spawn(move || {
                 let _ = known::make(dir, &these, |_, came| {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                    // Checkpoint `host-pipelines.bin` every 250 pipelines so
+                    // interrupting with Ctrl+C preserves progress and resumes
+                    // immediately on the next invocation.
+                    if n.is_multiple_of(250) && !saving.swap(true, Ordering::AcqRel) {
+                        known::keep_library();
+                        saving.store(false, Ordering::Release);
+                    }
                     if n.is_multiple_of(500) {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
                     }
