@@ -493,6 +493,9 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if self.place.is_some() {
+            return false;
+        }
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }

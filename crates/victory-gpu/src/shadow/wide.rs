@@ -75,7 +75,7 @@ pub(crate) fn passes_hot_us() -> u64 {
     if v != u64::MAX {
         return v;
     }
-    let v = std::env::var("VICTORY_PASSES_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let v = std::env::var("VICTORY_PASSES_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1);
     HOT_US.store(v, Ordering::Relaxed);
     v
 }

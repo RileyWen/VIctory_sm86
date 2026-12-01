@@ -16,15 +16,15 @@ pub(crate) fn bump_l1_epoch() {
     L1_EPOCH.fetch_add(1, Ordering::Release);
 }
 
-/// Whether `make_listed_into` checks the lock-free 2-way thread-local L1 cache
+/// Whether `make_listed_into` checks the lock-free 4-way thread-local L1 cache
 /// before taking a `SharedViewPool` shard read lock (`VICTORY_LIST_VIEWS_L1=0`
 /// disables).
 pub(crate) fn list_views_l1() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS_L1")
 }
 
-/// Generic 2-way set-associative thread-local L1 cache (1024 sets × 2 ways =
-/// 2048 entries) holding `Arc<E>` directly so hits are 100% lock-free even when
+/// Generic 4-way set-associative thread-local L1 cache (2048 sets × 4 ways =
+/// 8192 entries) holding `Arc<E>` directly so hits are 100% lock-free even when
 /// `slot_kept_matches` is false or `wants_view` is true.
 pub(crate) struct L1Slot<E> {
     pub(crate) key: ListViewKey,
@@ -56,16 +56,43 @@ impl<E> L1Slot<E> {
 }
 
 struct L1Set<E> {
-    ways: [L1Slot<E>; 2],
-    /// Index (`0` or `1`) of the most recently used way; the other way is evicted.
-    mru: u8,
+    ways: [L1Slot<E>; 4],
+    /// 3-bit tree-PLRU state:
+    /// - bit 0 (`b0`): victim half (`0` => `{0, 1}`, `1` => `{2, 3}`)
+    /// - bit 1 (`b1`): victim in `{0, 1}` (`0` => way `0`, `1` => way `1`)
+    /// - bit 2 (`b2`): victim in `{2, 3}` (`0` => way `2`, `1` => way `3`)
+    plru: u8,
 }
 
 impl<E> L1Set<E> {
     fn empty() -> Self {
         Self {
-            ways: [L1Slot::empty(), L1Slot::empty()],
-            mru: 0,
+            ways: [
+                L1Slot::empty(),
+                L1Slot::empty(),
+                L1Slot::empty(),
+                L1Slot::empty(),
+            ],
+            plru: 0,
+        }
+    }
+
+    #[inline]
+    fn touch(&mut self, way: usize) {
+        self.plru = match way {
+            0 => self.plru | 0b011,
+            1 => (self.plru & !0b010) | 0b001,
+            2 => (self.plru & !0b001) | 0b100,
+            _ => self.plru & !0b101,
+        };
+    }
+
+    #[inline]
+    fn victim(&self) -> usize {
+        if (self.plru & 0b001) == 0 {
+            usize::from((self.plru & 0b010) != 0)
+        } else {
+            2 + usize::from((self.plru & 0b100) != 0)
         }
     }
 }
@@ -76,8 +103,9 @@ pub(crate) struct ThreadViewL1<E = SharedEntry> {
 }
 
 impl<E> ThreadViewL1<E> {
-    /// 1024 sets × 2 ways = 2048 entries per recording thread (~192 KiB).
-    pub(crate) const SETS: usize = 1024;
+    /// 2048 sets × 4 ways = 8192 entries per recording thread (~768 KiB).
+    pub(crate) const SETS: usize = 2048;
+    pub(crate) const WAYS: usize = 4;
 
     pub(crate) fn new() -> Self {
         let mut sets = Vec::with_capacity(Self::SETS);
@@ -101,15 +129,16 @@ impl<E> ThreadViewL1<E> {
         let cur = L1_EPOCH.load(Ordering::Acquire);
         if self.epoch != cur {
             for set in self.sets.iter_mut() {
-                set.ways[0].clear();
-                set.ways[1].clear();
-                set.mru = 0;
+                for slot in &mut set.ways {
+                    slot.clear();
+                }
+                set.plru = 0;
             }
             self.epoch = cur;
         }
     }
 
-    /// Lock-free 2-way lookup validated by `is_valid(entry)`.
+    /// Lock-free 4-way lookup validated by `is_valid(entry)`.
     #[inline]
     pub(crate) fn lookup_with(
         &mut self,
@@ -123,6 +152,10 @@ impl<E> ThreadViewL1<E> {
             Some(0usize)
         } else if set.ways[1].key == key && set.ways[1].entry.is_some() {
             Some(1usize)
+        } else if set.ways[2].key == key && set.ways[2].entry.is_some() {
+            Some(2usize)
+        } else if set.ways[3].key == key && set.ways[3].entry.is_some() {
+            Some(3usize)
         } else {
             None
         }?;
@@ -136,12 +169,13 @@ impl<E> ThreadViewL1<E> {
             slot.listed.ready = (0, 0, false);
             slot.listed.tabled = None;
         }
-        set.mru = matched as u8;
+        set.touch(matched);
         let listed = set.ways[matched].listed;
         Some((set.ways[matched].entry.as_ref().expect("checked Some above"), listed))
     }
 
-    /// Inserts or updates `key` in the 2-way set, replacing the LRU way on miss.
+    /// Inserts or updates `key` in the 4-way set, replacing an empty way or the
+    /// tree-PLRU victim way on miss.
     #[inline]
     pub(crate) fn insert_entry(
         &mut self,
@@ -152,23 +186,19 @@ impl<E> ThreadViewL1<E> {
     ) {
         self.sync_epoch();
         let set = &mut self.sets[Self::set_index(key)];
-        let target_way = if set.ways[0].key == key {
-            0
-        } else if set.ways[1].key == key {
-            1
-        } else if set.ways[0].entry.is_none() {
-            0
-        } else if set.ways[1].entry.is_none() {
-            1
+        let target_way = if let Some(w) = (0..Self::WAYS).find(|&w| set.ways[w].key == key) {
+            w
+        } else if let Some(w) = (0..Self::WAYS).find(|&w| set.ways[w].entry.is_none()) {
+            w
         } else {
-            usize::from(set.mru ^ 1)
+            set.victim()
         };
         let slot = &mut set.ways[target_way];
         slot.key = key;
         slot.entry = Some(entry);
         slot.recording = recording;
         slot.listed = listed;
-        set.mru = target_way as u8;
+        set.touch(target_way);
     }
 
     #[inline]
@@ -243,4 +273,71 @@ impl ThreadListed {
 thread_local! {
     pub(crate) static THREAD_LISTED: std::cell::RefCell<ThreadListed> =
         std::cell::RefCell::new(ThreadListed::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn colliding_keys(count: usize) -> Vec<ListViewKey> {
+        let target = 0usize;
+        let mut out = Vec::with_capacity(count);
+        let mut i = 1u32;
+        while out.len() < count {
+            let k = ListViewKey([1, i, 0]);
+            if ThreadViewL1::<u32>::set_index(k) == target {
+                out.push(k);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn dummy_listed(tag: u32) -> Listed {
+        Listed {
+            kind: None,
+            texture: false,
+            ready: (u64::from(tag), 0, false),
+            tabled: None,
+        }
+    }
+
+    #[test]
+    fn phase_k_four_way_plru_holds_four_and_evicts_oldest_way() {
+        let mut l1: ThreadViewL1<u32> = ThreadViewL1::new();
+        let keys = colliding_keys(6);
+        for (idx, &k) in keys[..4].iter().enumerate() {
+            l1.insert_entry(k, 1, Arc::new(idx as u32), dummy_listed(idx as u32));
+        }
+        // All 4 colliding keys coexist in the 4-way set.
+        for (idx, &k) in keys[..4].iter().enumerate() {
+            let hit = l1.lookup_with(k, 1, |_| true);
+            assert_eq!(hit.map(|(e, _)| **e), Some(idx as u32));
+        }
+        // After looking up 0, 1, 2, 3 in order, tree-PLRU victim is way 0.
+        l1.insert_entry(keys[4], 1, Arc::new(4), dummy_listed(4));
+        assert!(l1.lookup_with(keys[0], 1, |_| true).is_none());
+        assert_eq!(l1.lookup_with(keys[4], 1, |_| true).map(|(e, _)| **e), Some(4));
+        assert_eq!(l1.lookup_with(keys[1], 1, |_| true).map(|(e, _)| **e), Some(1));
+        assert_eq!(l1.lookup_with(keys[2], 1, |_| true).map(|(e, _)| **e), Some(2));
+        assert_eq!(l1.lookup_with(keys[3], 1, |_| true).map(|(e, _)| **e), Some(3));
+
+        // note_listed updates metadata in-place for matching recording.
+        let updated = Listed {
+            kind: None,
+            texture: true,
+            ready: (99, 42, true),
+            tabled: Some((7, true)),
+        };
+        l1.note_listed(1, keys[4], updated);
+        let (_, got) = l1.lookup_with(keys[4], 1, |_| true).unwrap();
+        assert_eq!(got.ready, (99, 42, true));
+        assert_eq!(got.tabled, Some((7, true)));
+
+        // Epoch bump clears all 4 ways cleanly.
+        bump_l1_epoch();
+        for &k in &keys[1..5] {
+            assert!(l1.lookup_with(k, 1, |_| true).is_none());
+        }
+    }
 }

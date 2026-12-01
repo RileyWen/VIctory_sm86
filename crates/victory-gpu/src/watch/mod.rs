@@ -46,6 +46,7 @@ const WHOLE: u16 = u16::MAX;
 mod guard;
 mod journal;
 mod mapping;
+mod regions;
 #[cfg(test)]
 mod tests;
 

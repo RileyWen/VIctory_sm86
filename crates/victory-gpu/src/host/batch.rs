@@ -731,7 +731,17 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         let mut spans = spans;
-        if prefilter && due.is_empty() && spans.len() < 4 {
+        let inline_small = prefilter && due.is_empty() && {
+            if spans.len() < 4 {
+                true
+            } else if spans.len() <= 16 {
+                let total_bytes: usize = spans.iter().map(|s| s.2 - s.1).sum();
+                total_bytes < (128 << 10)
+            } else {
+                false
+            }
+        };
+        if inline_small {
             for (shadow, from, to) in &spans {
                 Self::update(shadow, *from, *to);
             }

@@ -492,11 +492,35 @@ impl TextureQueue {
         // `due_again + due_fresh` slots due at `<= frame` so adaptive backlog
         // budgets and diagnostics are never truncated at `max`.
         if capped && fresh_pri && (due.again.len() + due.fresh.len()) >= max {
-            let true_again = self.due_again.range(..=(frame, u32::MAX)).count() as u64;
-            let true_fresh = self.due_fresh.range(..=(frame, u32::MAX)).count() as u64;
+            let true_again = Self::count_due_le(&self.due_again, frame);
+            let true_fresh = Self::count_due_le(&self.due_fresh, frame);
             c[1] = c[1].max(true_again + true_fresh);
         }
         (due, c)
+    }
+
+    /// Counts entries in `set` with `due <= frame` without walking the large
+    /// already-due prefix under the queue mutex.
+    ///
+    /// - `O(1)` when empty, all entries are due (`last <= frame`), or none are
+    ///   due (`first > frame`).
+    /// - Otherwise subtracts the small future tail `(frame + 1, 0)..` from
+    ///   `set.len()`, remaining 100% exact while avoiding 10k-27k node walks.
+    #[inline]
+    fn count_due_le(set: &std::collections::BTreeSet<(u64, u32)>, frame: u64) -> u64 {
+        let len = set.len();
+        if len == 0 {
+            return 0;
+        }
+        if set.last().is_some_and(|&(d, _)| d <= frame) {
+            return len as u64;
+        }
+        if set.first().is_some_and(|&(d, _)| d > frame) {
+            return 0;
+        }
+        // `frame < u64::MAX` is guaranteed because `last.0 > frame`.
+        let future = set.range((frame + 1, 0)..).count();
+        len.saturating_sub(future) as u64
     }
 }
 
@@ -1489,6 +1513,30 @@ mod tests {
         assert_eq!(due.again.len() + due.fresh.len(), 512);
         assert_eq!(census[0], 1400);
         assert_eq!(census[1], 1200);
+    }
+
+    #[test]
+    fn phase_k_count_due_le_matches_brute_force_all_edge_cases() {
+        let mut set = std::collections::BTreeSet::new();
+        assert_eq!(TextureQueue::count_due_le(&set, 0), 0);
+        assert_eq!(TextureQueue::count_due_le(&set, u64::MAX), 0);
+
+        for s in 0..50u32 {
+            set.insert((10, s));
+        }
+        for s in 50..80u32 {
+            set.insert((20, s));
+        }
+        set.insert((u64::MAX, 99));
+
+        for frame in [0, 9, 10, 11, 19, 20, 21, u64::MAX - 1, u64::MAX] {
+            let expected = set.range(..=(frame, u32::MAX)).count() as u64;
+            assert_eq!(
+                TextureQueue::count_due_le(&set, frame),
+                expected,
+                "mismatch at frame={frame}"
+            );
+        }
     }
 }
 

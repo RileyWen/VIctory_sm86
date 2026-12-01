@@ -707,6 +707,17 @@ pub(super) fn group_disjoint_pieces_into(
     gap: usize,
     groups: &mut Vec<(usize, usize)>,
 ) {
+    regions::with_regions(|cache| {
+        group_disjoint_pieces_with_regions(pieces, gap, cache, groups);
+    });
+}
+
+pub(super) fn group_disjoint_pieces_with_regions(
+    pieces: &[(usize, usize)],
+    gap: usize,
+    cache: Option<&regions::RegionCache>,
+    groups: &mut Vec<(usize, usize)>,
+) {
     groups.clear();
     let mut i = 0;
     while i < pieces.len() {
@@ -716,6 +727,7 @@ pub(super) fn group_disjoint_pieces_into(
         while k < pieces.len()
             && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && cache.is_none_or(|c| c.can_merge(first, pieces[k].0))
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -868,6 +880,7 @@ pub(super) fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usi
         asked.push((first, last));
         return;
     }
+    regions::note_failed_span(first, last);
     if pieces.len() == 1 {
         return;
     }

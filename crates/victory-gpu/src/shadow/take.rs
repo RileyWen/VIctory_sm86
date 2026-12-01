@@ -235,12 +235,25 @@ impl Shadow {
         let (mut title_buf, mut page_runs, mut card_runs, mut diff_masks) = TAKE_SCRATCH.take();
         card_runs.clear();
         let in_place = take_in_place_on() && !crate::host::upcheck::on() && crate::safecopy::on();
+        // Hoist `watch::soft_runs` out of the per-64 KiB-page loop so multi-MB
+        // refreshes query soft views once instead of locking and allocating a
+        // Vec on every page.
+        let soft = if in_place && !whole {
+            crate::watch::soft_runs(from, to - from)
+        } else {
+            Vec::new()
+        };
+        let mut soft_idx = 0usize;
         let mut at = from;
         let (mut s0, mut s1, mut s2, mut s3) = (0u64, 0u64, 0u64, 0u64);
         while at < to {
             let n = (PAGE - at % PAGE).min(to - at);
             let base_off = at - start;
             let mut handled = 0usize;
+            while soft_idx < soft.len() && soft[soft_idx].0 + soft[soft_idx].1 <= at {
+                soft_idx += 1;
+            }
+            let has_soft = soft_idx < soft.len() && soft[soft_idx].0 < at + n;
 
             // Fast single-pass AVX2 compare-and-copy directly from title memory
             // into `self.data` (eliminates intermediate `title_buf` copy +
@@ -249,7 +262,7 @@ impl Shadow {
                 && !whole
                 && at.is_multiple_of(4)
                 && n >= 32
-                && crate::watch::soft_runs(at, n).is_empty()
+                && !has_soft
             {
                 let blocks = n / 32;
                 if diff_masks.len() < blocks {

@@ -371,8 +371,8 @@ struct SharedShard(RwLock<ShardInner>);
 ///
 /// With stride-1 packing on NVIDIA (`raw_views() == 0`) and double-buffered
 /// (`current` + `previous`) chunks:
-/// 16 shards × 2 chunks × 24,576 buffer entries = 786,432 live buffer views
-/// and 16 × 2 × 8,192 = 262,144 live texture views (~24 MiB CPU RAM total).
+/// 16 shards × 2 chunks × 32,768 buffer entries = 1,048,576 live buffer views
+/// and 16 × 2 × 12,288 = 393,216 live texture views (~34 MiB CPU RAM total).
 pub(crate) struct SharedViewPool {
     shards: [SharedShard; Self::SHARDS],
     slots_per_entry: u32,
@@ -380,10 +380,10 @@ pub(crate) struct SharedViewPool {
 
 impl SharedViewPool {
     pub(crate) const SHARDS: usize = 16;
-    pub(crate) const SHARD_BUFFER_PAIRS: u32 = 12288;
-    pub(crate) const SHARD_BUFFER_SINGLE: u32 = 24576;
-    pub(crate) const SHARD_TEXTURE_PAIRS: u32 = 4096;
-    pub(crate) const SHARD_TEXTURE_SINGLE: u32 = 8192;
+    pub(crate) const SHARD_BUFFER_PAIRS: u32 = 16384;
+    pub(crate) const SHARD_BUFFER_SINGLE: u32 = 32768;
+    pub(crate) const SHARD_TEXTURE_PAIRS: u32 = 6144;
+    pub(crate) const SHARD_TEXTURE_SINGLE: u32 = 12288;
     /// Frames a cached texture entry may sit untouched before `sweep_if_stale`
     /// prunes it to release its COM reference for `resource::let_go_idle`.
     const IDLE_TEXTURE_FRAMES: u64 = 120;
