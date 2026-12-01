@@ -607,13 +607,41 @@ impl Module {
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
+            let fold_select_facts = passes & FACTS != 0 && passes & super::GUARD_ELIM != 0;
             for i in body {
-                map_operands(&mut self.insts[i as usize].op, |v| {
-                    let v = resolve(&repl, v);
+                let mut op = std::mem::replace(
+                    &mut self.insts[i as usize].op,
+                    Op::Extract(V::Const(0), 0),
+                );
+                map_operands(&mut op, |v| {
+                    let mut v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
-                    changed |= bit != v;
-                    bit
+                    if bit != v {
+                        changed = true;
+                        v = bit;
+                    }
+                    if fold_select_facts {
+                        for _ in 0..4 {
+                            let V::Inst(s) = v else { break };
+                            let Op::Select(sc, st, sf) = self.insts[s as usize].op else {
+                                break;
+                            };
+                            match facts.bits.get(&sc) {
+                                Some(true) => {
+                                    v = resolve(&repl, st);
+                                    changed = true;
+                                }
+                                Some(false) => {
+                                    v = resolve(&repl, sf);
+                                    changed = true;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                    v
                 });
+                self.insts[i as usize].op = op;
                 if let Op::Cmp(p, x, y) = self.insts[i as usize].op
                     && let Some(&holds) = facts.compares.get(&(p, x, y))
                 {

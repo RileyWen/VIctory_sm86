@@ -106,9 +106,42 @@ impl Module {
         }
     }
 
-    /// Phase K3 (`GUARD_ELIM`): eliminates intra-block guarded `Select(g, t, f)`
-    /// instructions whose every observable consumer is already gated by `g` (or
-    /// a stronger predicate `g & ...`).
+    /// Simplifies a single operand `v` when it is only observable under
+    /// `GuardState::Need(g, want)`. Works across basic blocks because any
+    /// `Select` operand `t`/`f` dominates the `Select`, which dominates `v`'s
+    /// consumer.
+    fn simplify_under_guard(&self, v: V, guard: GuardState, repl: &[Option<V>]) -> V {
+        let mut v = resolve(repl, v);
+        let GuardState::Need(g, want) = guard else {
+            return v;
+        };
+        for _ in 0..4 {
+            let V::Inst(s) = v else { break };
+            let Op::Select(c_s, t_s, f_s) = self.insts[s as usize].op else {
+                break;
+            };
+            if want {
+                if self.guard_implies(g, c_s, 4) {
+                    v = resolve(repl, t_s);
+                } else if self.guard_implies_false(g, c_s, 4) {
+                    v = resolve(repl, f_s);
+                } else {
+                    break;
+                }
+            } else if c_s == g || self.guard_implies(c_s, g, 4) {
+                // Contrapositive: `(c_s => g)` implies `(!g => !c_s)`.
+                v = resolve(repl, f_s);
+            } else {
+                break;
+            }
+        }
+        v
+    }
+
+    /// Phase K3 (`GUARD_ELIM`): eliminates redundant guarded `Select(g, t, f)`
+    /// instructions and performs per-use operand rewriting (including across
+    /// dominating blocks) whenever a consumer is gated by `g`, a stronger
+    /// predicate `g & ...`, or its negation.
     pub(super) fn eliminate_redundant_guards(&mut self) -> bool {
         let reached = self.reached();
         let n_insts = self.insts.len();
@@ -191,16 +224,21 @@ impl Module {
                 let cur = state[i as usize];
                 match self.insts[i as usize].op {
                     Op::Select(c, t, f) => {
-                        // Can we eliminate this Select under `cur`?
+                        // Can we eliminate this Select completely under `cur`?
                         let chosen = match cur {
                             GuardState::Need(g, true) if self.guard_implies(g, c, 4) => Some(t),
                             GuardState::Need(g, true) if self.guard_implies_false(g, c, 4) => {
                                 Some(f)
                             }
-                            GuardState::Need(g, false) if g == c => Some(f),
+                            GuardState::Need(g, false)
+                                if c == g || self.guard_implies(c, g, 4) =>
+                            {
+                                Some(f)
+                            }
                             _ => None,
                         };
                         if let Some(picked) = chosen {
+                            let picked = self.simplify_under_guard(picked, cur, &repl);
                             repl[i as usize] = Some(picked);
                             changed = true;
                             if let V::Inst(u) = picked
@@ -209,12 +247,6 @@ impl Module {
                                 state[u as usize] = self.meet_guard(state[u as usize], cur);
                             }
                             continue;
-                        }
-                        // Otherwise propagate guards to `c`, `t`, `f`.
-                        if let V::Inst(u) = c
-                            && def_block[u as usize] == b
-                        {
-                            state[u as usize] = self.meet_guard(state[u as usize], cur);
                         }
                         let t_guard = match cur {
                             GuardState::Need(g, true) if self.guard_implies(g, c, 4) => {
@@ -226,18 +258,60 @@ impl Module {
                             GuardState::Need(g, false) if g == c => GuardState::Need(c, false),
                             _ => GuardState::Need(c, false),
                         };
-                        if let V::Inst(u) = t
+                        // Per-use simplification of `t` (under `t_guard`) and
+                        // `f` (under `f_guard`) — even across dominating blocks.
+                        let new_c = self.simplify_under_guard(c, cur, &repl);
+                        let new_t = self.simplify_under_guard(t, t_guard, &repl);
+                        let new_f = self.simplify_under_guard(f, f_guard, &repl);
+                        if new_t == new_f {
+                            repl[i as usize] = Some(new_t);
+                            changed = true;
+                            if let V::Inst(u) = new_t
+                                && def_block[u as usize] == b
+                            {
+                                state[u as usize] = self.meet_guard(state[u as usize], cur);
+                            }
+                            continue;
+                        }
+                        if new_c != c || new_t != t || new_f != f {
+                            self.insts[i as usize].op = Op::Select(new_c, new_t, new_f);
+                            changed = true;
+                        }
+                        // Propagate guards to `new_c`, `new_t`, `new_f`.
+                        if let V::Inst(u) = new_c
+                            && def_block[u as usize] == b
+                        {
+                            state[u as usize] = self.meet_guard(state[u as usize], cur);
+                        }
+                        if let V::Inst(u) = new_t
                             && def_block[u as usize] == b
                         {
                             state[u as usize] = self.meet_guard(state[u as usize], t_guard);
                         }
-                        if let V::Inst(u) = f
+                        if let V::Inst(u) = new_f
                             && def_block[u as usize] == b
                         {
                             state[u as usize] = self.meet_guard(state[u as usize], f_guard);
                         }
                     }
                     _ if self.is_speculable_pure(i) => {
+                        // Per-use operand rewriting under `cur`: breaks chained
+                        // `Select` dependencies even when the inner `Select` has
+                        // other consumers (e.g. a false fallback arm).
+                        if matches!(cur, GuardState::Need(..)) {
+                            let mut op = std::mem::replace(
+                                &mut self.insts[i as usize].op,
+                                Op::Extract(V::Const(0), 0),
+                            );
+                            map_operands(&mut op, |v| {
+                                let nv = self.simplify_under_guard(v, cur, &repl);
+                                if nv != v {
+                                    changed = true;
+                                }
+                                nv
+                            });
+                            self.insts[i as usize].op = op;
+                        }
                         // Collect operands (small fixed count) to avoid borrow conflict.
                         let mut ops = [V::Inst(0); 8];
                         let mut len = 0usize;
@@ -393,8 +467,9 @@ impl Module {
         let mut converted_to_f32: Vec<Option<V>> = vec![None; n_insts];
         let mut any_changed = false;
 
-        // Pass A: Convert `i32` `Phi` nodes whose EVERY use is `Bitcast(-> f32)`
-        // and whose EVERY incoming value unpacks to `f32` for free.
+        // Pass A: Convert `i32` `Phi` nodes whose EVERY non-self use is
+        // `Bitcast(-> f32)` whenever converting strictly reduces `Bitcast`
+        // count (or eliminates all output bitcasts with zero inserted casts).
         for b in 0..self.blocks.len() {
             if !reached[b] || self.blocks[b].phis.is_empty() {
                 continue;
@@ -402,10 +477,7 @@ impl Module {
             let phis = self.blocks[b].phis.clone();
             for p in phis {
                 let inst_ty = self.insts[p as usize].ty;
-                if inst_ty != i32_ty
-                    || bc_f32_uses[p as usize] == 0
-                    || bc_f32_uses[p as usize] != total_uses[p as usize]
-                {
+                if inst_ty != i32_ty || bc_f32_uses[p as usize] == 0 {
                     continue;
                 }
                 let Op::Phi(inc) = self.insts[p as usize].op.clone() else {
@@ -414,26 +486,61 @@ impl Module {
                 if inc.is_empty() {
                     continue;
                 }
-                let mut new_inc = Vec::with_capacity(inc.len());
-                let mut all_free = true;
+                let self_uses = inc.iter().filter(|&&(v, _)| v == V::Inst(p)).count() as u32;
+                let ext_uses = total_uses[p as usize].saturating_sub(self_uses);
+                if bc_f32_uses[p as usize] != ext_uses {
+                    continue;
+                }
+                // Cost model: count saved bitcasts (output bitcasts + single-use
+                // input bitcasts) vs newly inserted bitcasts on non-free edges.
+                let mut saved = bc_f32_uses[p as usize];
+                let mut added = 0u32;
+                let mut edge_plans: Vec<(Option<V>, V, usize)> = Vec::with_capacity(inc.len());
                 for &(v, from) in &inc {
                     if v == V::Inst(p) {
-                        new_inc.push((V::Inst(p), from));
-                    } else if let Some((unpacked, _)) =
+                        edge_plans.push((Some(V::Inst(p)), v, from));
+                    } else if let Some((unpacked, src_bc)) =
                         self.unpack_i32_to_f32_free(v, f32_ty, &converted_to_f32)
                     {
-                        new_inc.push((unpacked, from));
+                        if let Some(sk) = src_bc
+                            && total_uses[sk as usize] == 1
+                        {
+                            saved += 1;
+                        }
+                        edge_plans.push((Some(unpacked), v, from));
                     } else {
-                        all_free = false;
-                        break;
+                        added += 1;
+                        edge_plans.push((None, v, from));
                     }
                 }
-                if all_free {
-                    self.insts[p as usize].ty = f32_ty;
-                    self.insts[p as usize].op = Op::Phi(new_inc);
-                    converted_to_f32[p as usize] = Some(V::Inst(p));
-                    any_changed = true;
+                if saved <= added {
+                    continue;
                 }
+                let mut new_inc = Vec::with_capacity(inc.len());
+                for (plan, orig_v, from) in edge_plans {
+                    let val = match plan {
+                        Some(v) => v,
+                        None => {
+                            let bc_id = self.insts.len() as u32;
+                            self.insts.push(Inst {
+                                ty: f32_ty,
+                                op: Op::Cast(Cast::Bitcast, orig_v),
+                            });
+                            self.blocks[from].body.push(bc_id);
+                            if let V::Inst(u) = orig_v
+                                && (u as usize) < n_insts
+                            {
+                                bc_f32_uses[u as usize] = bc_f32_uses[u as usize].saturating_add(1);
+                            }
+                            V::Inst(bc_id)
+                        }
+                    };
+                    new_inc.push((val, from));
+                }
+                self.insts[p as usize].ty = f32_ty;
+                self.insts[p as usize].op = Op::Phi(new_inc);
+                converted_to_f32[p as usize] = Some(V::Inst(p));
+                any_changed = true;
             }
         }
 

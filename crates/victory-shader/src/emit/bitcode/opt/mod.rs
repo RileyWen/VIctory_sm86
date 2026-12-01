@@ -12,10 +12,13 @@
 //!   block merging, and empty diamond elimination).
 //! - [`bitcast_select`]: `BITCAST` (`f32 <-> i32` `Select`/`Phi` round-trip elimination) and
 //!   `GUARD_ELIM` (redundant same/stronger-predicate guarded-`Select` elimination).
+//! - [`float_opt`]: `FLOAT_SIMPLIFY` post-lowering exact float cleanups (dead `-0.0`
+//!   `max_min` elimination and post-`Phi` `legacy_mul` simplification).
 //! - [`sink`]: `SINK` (single-use pure instruction sinking across branch edges).
 
 mod bitcast_select;
 mod cfg;
+mod float_opt;
 mod simplify;
 mod sink;
 #[cfg(test)]
@@ -65,10 +68,19 @@ pub const ALGEBRA: u32 = 2048;
 pub const FLOAT_SIMPLIFY: u32 = 4096;
 
 /// The passes over the module.
-pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | SINK | CFG | BITCAST | GUARD_ELIM | ALGEBRA;
+pub const MODULE: u32 = DEAD
+    | FOLD
+    | REUSE
+    | FACTS
+    | LOADS
+    | SINK
+    | CFG
+    | BITCAST
+    | GUARD_ELIM
+    | ALGEBRA
+    | FLOAT_SIMPLIFY;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE | FLOAT_SIMPLIFY;
+pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// Default passes for SM86: every pass enabled (`VICTORY_SHADER_OPT=255`
 /// reverts to pre-Phase-K passes; `VICTORY_SHADER_OPT=63` reverts to legacy).
 pub const DEFAULT: u32 = ALL;
@@ -225,16 +237,19 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         let has_merge = passes & (FOLD | REUSE | FACTS | LOADS | ALGEBRA) != 0;
-        let has_iter = has_merge || passes & (CFG | BITCAST | GUARD_ELIM) != 0;
+        let has_iter = has_merge || passes & (CFG | BITCAST | GUARD_ELIM | FLOAT_SIMPLIFY) != 0;
         if has_iter {
             // Fixed-point loop:
-            // 1. SimplifyCFG merges single-pred blocks & bypasses empty
-            //    trampolines first so `merge` sees larger straight-line blocks
-            //    for intra-block `LOADS` CSE and `GUARD_ELIM`.
+            // 1. SimplifyCFG merges small single-pred blocks & bypasses empty
+            //    trampolines first so `merge` sees cleaner blocks for
+            //    intra-block `LOADS` CSE and `GUARD_ELIM`.
             // 2. `merge` + `prune` fold constants, CSE, facts, and dead branches.
-            // 3. `GUARD_ELIM` strips redundant same-predicate `Select` chains.
+            // 3. `GUARD_ELIM` strips redundant same/stronger-predicate `Select`
+            //    chains and rewrites per-use operands across blocks.
             // 4. `BITCAST` converts `f32 <-> i32` `Select`/`Phi` round-trips.
-            // 5. `drop_dead` removes dead values so the next round's `CFG` can
+            // 5. `FLOAT_SIMPLIFY` strips dead `-0.0` `max_min` wrappers and
+            //    re-simplifies `legacy_mul` with populated `Phi`/`Select` bounds.
+            // 6. `drop_dead` removes dead values so the next round's `CFG` can
             //    collapse newly emptied branches/diamonds.
             for _ in 0..4 {
                 let mut changed = false;
@@ -252,6 +267,9 @@ impl Module {
                 }
                 if passes & BITCAST != 0 {
                     changed |= self.eliminate_select_phi_bitcasts();
+                }
+                if passes & FLOAT_SIMPLIFY != 0 {
+                    changed |= self.optimise_floats();
                 }
                 if passes & DEAD != 0 && (changed || passes & CFG != 0) {
                     changed |= self.drop_dead_body();
@@ -424,12 +442,40 @@ impl Module {
         let of = |v: V| self.bounded(v, depth);
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
+        // Helper for an `i32` value holding IEEE-754 float bits (e.g. inside
+        // an `i32` `Select`/`Phi` before `BITCAST` retypes it to `f32`).
+        let of_bits = |x: V| -> Option<f32> {
+            if let Some((32, bits)) = self.int_k(x) {
+                let f = f32::from_bits(bits as u32);
+                return f.is_finite().then(|| f.abs().max(1e-30).log2().ceil());
+            }
+            let V::Inst(j) = x else { return None };
+            match &self.insts[j as usize].op {
+                Op::Cast(super::Cast::Bitcast, y)
+                    if matches!(self.types[self.type_of(*y).0 as usize], TypeDef::Float) =>
+                {
+                    self.bounded(*y, depth)
+                }
+                _ => None,
+            }
+        };
         match &self.insts[i as usize].op {
             Op::Cast(super::Cast::UiToFp | super::Cast::SiToFp, _) => Some(32.0),
             Op::Cast(super::Cast::Bitcast, x) => match *x {
-                V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(super::Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => {
-                        of(y)
+                V::Inst(j) => match &self.insts[j as usize].op {
+                    Op::Cast(super::Cast::Bitcast, y) if self.type_of(*y) == self.type_of(v) => {
+                        of(*y)
+                    }
+                    Op::Select(_, a, b) => Some(of_bits(*a)?.max(of_bits(*b)?)),
+                    Op::Phi(inc) if !inc.is_empty() && inc.len() <= 8 => {
+                        let mut hi = f32::NEG_INFINITY;
+                        for &(val, _) in inc {
+                            if val == *x {
+                                return None;
+                            }
+                            hi = hi.max(of_bits(val)?);
+                        }
+                        Some(hi)
                     }
                     _ => None,
                 },
@@ -437,7 +483,25 @@ impl Module {
             },
             Op::Bin(super::Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
             Op::Bin(super::Bin::Add | super::Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
-            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
+            Op::Select(_, a, b) => {
+                // Unwrap `max_min`'s `-0.0/+0.0` Select wrapper: when `zeros`
+                // holds, the result is `±0.0`, which never exceeds `r`'s bound.
+                if let Some(r) = self.unwrap_max_min_select(v) {
+                    return of(r);
+                }
+                Some(of(*a)?.max(of(*b)?))
+            }
+            Op::Phi(inc) if !inc.is_empty() && inc.len() <= 8 => {
+                // Non-cyclic `Phi` (any cycle hits `depth == 0` and returns `None`).
+                let mut hi = f32::NEG_INFINITY;
+                for &(val, _) in inc {
+                    if val == v {
+                        return None;
+                    }
+                    hi = hi.max(of(val)?);
+                }
+                Some(hi)
+            }
             Op::Call(_, args) => {
                 let (_, code) = self.int_k(*args.first()?)?;
                 match (code, &args[1..]) {
@@ -452,12 +516,17 @@ impl Module {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             let other = if code == 35 { 36 } else { 35 };
-                            let (inner, k) = if self.float_k(*b).is_some() {
+                            let (mut inner, k) = if self.float_k(*b).is_some() {
                                 (*a, *b)
                             } else {
                                 (*b, *a)
                             };
                             let k = self.float_k(k).and_then(|_| of(k))?;
+                            // Look through a `max_min` `-0.0/+0.0` Select wrapper
+                            // so `min(max_min(x, 0.0), 1.0)` is recognized as clamped!
+                            if let Some(unwrapped) = self.unwrap_max_min_select(inner) {
+                                inner = unwrapped;
+                            }
                             let V::Inst(j) = inner else { return None };
                             let Op::Call(_, inner) = &self.insts[j as usize].op else {
                                 return None;

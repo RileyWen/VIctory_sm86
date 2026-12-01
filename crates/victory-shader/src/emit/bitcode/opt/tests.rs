@@ -1,5 +1,8 @@
 use super::super::{Attr, Bin, Cast, Const, Module, Op, Term, V, pred};
-use super::{ALGEBRA, ALL, BITCAST, CFG, DEAD, FACTS, FOLD, GUARD_ELIM, LOADS, REUSE, SINK, mask, signed};
+use super::{
+    ALGEBRA, ALL, BITCAST, CFG, DEAD, FACTS, FLOAT_SIMPLIFY, FOLD, GUARD_ELIM, LOADS, REUSE, SINK,
+    mask, signed,
+};
 
 
 /// `main` with one block and a function of each kind of effect.
@@ -1365,5 +1368,140 @@ fn phase_k_algebra_reassociation_self_cancel_bool_select_and_swapped_facts() {
         m.insts[a2_id as usize].op,
         Op::Bin(Bin::Add, base, k) if base == x && m.int_k(k) == Some((32, 8))
     ));
+    m.write();
+}
+
+#[test]
+fn phase_k2_per_use_guard_elim_and_cross_block_facts_fold_shared_selects() {
+    let Kit {
+        mut m,
+        b,
+        reads,
+        writes,
+        ..
+    } = kit();
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let k2 = m.i32(2);
+    let x = m.call(b, reads, vec![k0, k0]);
+    let y = m.call(b, reads, vec![k1, k1]);
+    let old = m.call(b, reads, vec![k2, k2]);
+    let g1 = m.cmp(b, pred::NE, x, k0);
+    let c2 = m.cmp(b, pred::IUGT, y, k1);
+    let g2 = m.bin(b, Bin::And, g1, c2);
+    // `v1` is used BOTH in `u` (under `g2 => g1`) AND in `v2`'s false arm!
+    // Per-use GUARD_ELIM must rewrite `u = add(v1, 1)` -> `add(x, 1)` while
+    // keeping `v1` intact for `v2`'s false arm.
+    let v1 = m.select(b, g1, x, old);
+    let u = m.bin(b, Bin::Add, v1, k1);
+    let v2 = m.select(b, g2, u, v1);
+    let (then_b, else_b) = (m.new_block(), m.new_block());
+    m.call(b, writes, vec![v2, k0]);
+    m.terminate(b, Term::CondBr(g1, then_b, else_b));
+    // Inside `then_b`, `FACTS` knows `g1 == true`, so cross-block use of `v1`
+    // folds directly to `x`!
+    m.call(then_b, writes, vec![v1, k1]);
+    m.terminate(then_b, Term::Ret);
+    m.call(else_b, writes, vec![v1, k2]);
+    m.terminate(else_b, Term::Ret);
+
+    let cases: [&[u32]; 4] = [&[0, 0, 7], &[1, 0, 7], &[1, 5, 7], &[0, 5, 7]];
+    let wants: Vec<_> = cases.iter().map(|i| run(&m, i)).collect();
+    let V::Inst(u_id) = u else { unreachable!() };
+
+    m.optimise(GUARD_ELIM | FACTS | FOLD | DEAD);
+    for (inp, want) in cases.iter().zip(&wants) {
+        assert_eq!(&run(&m, inp), want);
+    }
+    assert!(
+        matches!(m.insts[u_id as usize].op, Op::Bin(Bin::Add, a, _) if a == x),
+        "per-use GUARD_ELIM must rewrite u's operand from v1 to x"
+    );
+    assert_eq!(stores(&m, then_b), [[x, k1]], "cross-block FACTS folds v1 -> x");
+    assert_eq!(stores(&m, else_b), [[old, k2]], "cross-block FACTS folds v1 -> old");
+    m.write();
+}
+
+#[test]
+fn phase_k2_float_opt_strips_dead_signed_zero_max_min_and_post_legacy_mul() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let f32t = m.float();
+    let voidt = m.void();
+    let b = m.new_block();
+    let in_ty = m.func_ty(f32t, vec![i32t]);
+    let load_f = m.function("dx.op.loadInput.f32", in_ty, Some(Attr::ReadNone), false);
+    let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin_f = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+    let out_ty = m.func_ty(voidt, vec![i32t, f32t]);
+    let store_f = m.function("dx.op.storeOutput.f32", out_ty, None, false);
+    let out_i_ty = m.func_ty(voidt, vec![i32t, i32t]);
+    let store_i = m.function("dx.op.storeOutput.i32", out_i_ty, None, false);
+
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let f0 = m.f32(0);
+    let f1 = m.f32(1.0f32.to_bits());
+    let fmax_code = m.i32(35);
+    let fmin_code = m.i32(36);
+    let mag = m.i32(0x7FFF_FFFF);
+
+    let x = m.call(b, load_f, vec![k0]);
+    // Build `max_min(true, x, 0.0)` wrapper followed by `FMin(_, 1.0)` (clamp to [0, 1]).
+    let r1 = m.call(b, bin_f, vec![fmax_code, x, f0]);
+    let ix = m.cast(b, Cast::Bitcast, x, i32t);
+    let i0 = m.cast(b, Cast::Bitcast, f0, i32t);
+    let either = m.bin(b, Bin::Or, ix, i0);
+    let masked = m.bin(b, Bin::And, either, mag);
+    let zeros = m.cmp(b, pred::EQ, masked, k0);
+    let sign = m.bin(b, Bin::And, ix, i0);
+    let signed = m.cast(b, Cast::Bitcast, sign, f32t);
+    let wrapped = m.select(b, zeros, signed, r1);
+    let clamped = m.call(b, bin_f, vec![fmin_code, wrapped, f1]);
+
+    // Case 1: `wrapped` fed into `Add(_, 1.0)` -> sign of ±0.0 is dead!
+    // And `legacy_mul(clamped, clamped_plus_1)` has BOTH operands bounded -> collapses to `Mul`!
+    let plus1 = m.bin(b, Bin::Add, clamped, f1);
+    let mul = m.bin(b, Bin::Mul, clamped, plus1);
+    let az = m.cmp(b, pred::OEQ, clamped, f0);
+    let bz = m.cmp(b, pred::OEQ, plus1, f0);
+    let z = m.bin(b, Bin::Or, az, bz);
+    let leg = m.select(b, z, f0, mul);
+    // Feed `leg` to `FpToSi` (destroys sign of ±0.0) so `wrapped` is NOT sign-sensitive!
+    let as_int = m.cast(b, Cast::FpToSi, leg, i32t);
+    m.call(b, store_i, vec![k0, as_int]);
+
+    // Case 2: Second `max_min` whose result IS bitcast to `i32` (sign-sensitive -> MUST STAY!).
+    let y = m.call(b, load_f, vec![k1]);
+    let r2 = m.call(b, bin_f, vec![fmax_code, y, f0]);
+    let iy = m.cast(b, Cast::Bitcast, y, i32t);
+    let e2 = m.bin(b, Bin::Or, iy, i0);
+    let m2 = m.bin(b, Bin::And, e2, mag);
+    let z2 = m.cmp(b, pred::EQ, m2, k0);
+    let s2 = m.bin(b, Bin::And, iy, i0);
+    let sg2 = m.cast(b, Cast::Bitcast, s2, f32t);
+    let wrapped_kept = m.select(b, z2, sg2, r2);
+    let raw_bits = m.cast(b, Cast::Bitcast, wrapped_kept, i32t);
+    m.call(b, store_i, vec![k1, raw_bits]);
+    let _ = store_f;
+    m.terminate(b, Term::Ret);
+
+    let V::Inst(wrapped_id) = wrapped else { unreachable!() };
+    let V::Inst(leg_id) = leg else { unreachable!() };
+    let V::Inst(kept_id) = wrapped_kept else { unreachable!() };
+
+    m.optimise(FLOAT_SIMPLIFY | FOLD | DEAD);
+    assert!(
+        !m.blocks[b].body.contains(&wrapped_id),
+        "dead signed-zero max_min wrapper must be stripped"
+    );
+    assert!(
+        !m.blocks[b].body.contains(&leg_id),
+        "bounded clamp legacy_mul must collapse to plain Mul"
+    );
+    assert!(
+        m.blocks[b].body.contains(&kept_id),
+        "bitcast-observed max_min wrapper must be preserved"
+    );
     m.write();
 }
