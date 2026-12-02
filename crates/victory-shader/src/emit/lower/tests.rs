@@ -737,10 +737,16 @@ mod tests {
         let words = [
             0xD541_0002u32,
             0x0402_0500,                                      // v_mad_f32 v2, v0, v1, v0
-            0x7E08_6F02,                                      // v_sin_f32 v4, v2 (bounded <= 1.0)
-            0x7E0A_7102,                                      // v_cos_f32 v5, v2 (bounded <= 1.0)
-            (0x2F << 25) | (3 << 17) | (5 << 9) | (256 + 4),  // v_cvt_pkrtz_f16_f32 v3, v4, v5 (1-op fast path!)
-            (0x2F << 25) | (7 << 17) | (2 << 9) | (256 + 1),  // v_cvt_pkrtz_f16_f32 v7, v1, v2 (dynamic NaN-safe path!)
+            0xD541_0002u32,
+            0x040A_0502,                                      // v_mad_f32 v2, v2, v1, v2
+            0xD503_8004u32,
+            0x0001_0102u32,                                   // v_add_f32 v4, v2, 0.0 clamp (bounded <= 1.0)
+            0xD503_8005u32,
+            0x0001_0101u32,                                   // v_add_f32 v5, v1, 0.0 clamp (bounded <= 1.0)
+            0x7E08_6B04,                                      // v_sin_f32 v4, v4 (bounded <= 1.0)
+            0x7E0A_6D05,                                      // v_cos_f32 v5, v5 (bounded <= 1.0)
+            (0x2F << 25) | (3 << 17) | (5 << 9) | (256 + 4),  // v_cvt_pkrtz_f16_f32 v3, v4, v5 (2-op Tier-1 RTZ!)
+            (0x2F << 25) | (7 << 17) | (4 << 9) | (256 + 5),  // v_cvt_pkrtz_f16_f32 v7, v5, v4 (2-op Tier-1 RTZ!)
             (0x03 << 25) | (6 << 17) | (4 << 9) | (256 + 5),  // v_add_f32 v6, v5, v4
             (0x13 << 25) | (6 << 17) | (3 << 9) | (256 + 6),  // v_or_b32 v6, v6, v3
             (0x13 << 25) | (6 << 17) | (7 << 9) | (256 + 6),  // v_or_b32 v6, v6, v7

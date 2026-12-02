@@ -12,7 +12,8 @@ param(
     [ValidateSet('1', '2', '3', '4', '5', '6')][string]$Mode = '1',
     [string]$GameDir = '',
     [switch]$Check,
-    [switch]$NoBackup
+    [switch]$NoBackup,
+    [hashtable]$More = @{}
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -117,15 +118,19 @@ $ErrorActionPreference = 'Continue'
 # VIctory_sm86 reads these but play-VIctory_sm86.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
 # (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. TITLE_NO_TUNE=1: leave them out.
 $cpus = [Environment]::ProcessorCount
-$more = @{ VICTORY_PLACED_ORDER = '1' }
-if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
-elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
+$extra = @{ VICTORY_PLACED_ORDER = '1' }
+if ($cpus -ge 24) { $extra.VICTORY_THIN_THREADS = '12'; $extra.VICTORY_UNDER_THREADS = '8'; $extra.VICTORY_LAND_THREADS = '8' }
+elseif ($cpus -ge 16) { $extra.VICTORY_THIN_THREADS = '12'; $extra.VICTORY_UNDER_THREADS = '8'; $extra.VICTORY_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
-if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
-if ($env:TITLE_NO_TUNE -eq '1') { $more = @{}; Write-Host 'TITLE_NO_TUNE=1: VIctory_sm86 defaults (no pool or placed-order tuning).' }
-else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
-if ($env:VICTORY_WRITE_TAG) { $more.VICTORY_WRITE_TAG = $env:VICTORY_WRITE_TAG; Write-Host "VICTORY_WRITE_TAG=$($env:VICTORY_WRITE_TAG)" }
-$opts.More = $more
+if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $extra.VICTORY_LAND_THREADS = '12'; $extra.VICTORY_PIPELINE_WORKERS = '4' }
+if ($env:TITLE_NO_TUNE -eq '1') { $extra = @{}; Write-Host 'TITLE_NO_TUNE=1: VIctory_sm86 defaults (no pool or placed-order tuning).' }
+else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($extra.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
+if ($env:VICTORY_WRITE_TAG) { $extra.VICTORY_WRITE_TAG = $env:VICTORY_WRITE_TAG; Write-Host "VICTORY_WRITE_TAG=$($env:VICTORY_WRITE_TAG)" }
+if ($More.Count -gt 0) {
+    foreach ($k in $More.Keys) { $extra[$k] = $More[$k] }
+    Write-Host ("More overrides: {0}" -f (($More.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+}
+$opts.More = $extra
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
 # TITLE_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x.
 $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name

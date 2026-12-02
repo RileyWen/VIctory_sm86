@@ -3907,51 +3907,44 @@ impl<'a> Lower<'a> {
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero: under
-    /// [`fast_float::F16_RTZ`], selects the tightest SM86-exact sequence using
-    /// static `bounded()` range proofs:
-    /// - Provably `|f| <= 2^15` (`bounded <= 15.0`, finite & non-NaN, e.g.
-    ///   saturated/UNORM/SNORM/trig): **1 op** (`legacyF32ToF16(f)` directly).
+    /// [`fast_float::F16_RTZ`], uses static `bounded()` range proofs to
+    /// eliminate the slow `legacyF16ToF32` XU round-trip stall while keeping
+    /// true SM86 RTZ rounding (truncating the low 13 f32 mantissa bits with
+    /// `& 0xFFFF_E000` before `legacyF32ToF16` so NVIDIA's `CVT.RN.F16.F32`
+    /// never rounds normal values away from zero, e.g. pushing unit normals
+    /// `nx²+ny² > 1.0` into `sqrt(neg) = NaN`):
+    /// - Provably `|f| <= 2^15` (`bounded <= 15.0`, finite & non-NaN): **2 ops**
+    ///   (`(f & 0xFFFF_E000) -> legacyF32ToF16`, zero XU round-trip).
     /// - Provably finite (`bounded.is_some()`, never NaN, may exceed `65504.0`):
-    ///   **3 ops** (`FMax(-65504)` + `FMin(65504)` + `legacyF32ToF16`).
-    /// - Dynamic unknown (may overflow OR be `NaN`): **5 ops** (clamp +
-    ///   `fcmp uno` + `select` preserving `NaN` so `FMax` never turns `NaN` into
-    ///   `-65504.0` / `0xFBFF`, still beating the 7-op round-trip).
+    ///   **4 ops** (`FMax(-65504)` + `FMin(65504)` + `& 0xFFFF_E000` + `legacyF32ToF16`).
+    /// - Dynamic unknown (may overflow, be `±Inf`, or be `NaN`): delegates to
+    ///   `f16_toward_zero_exact` (7 DXIL / 5 SASS ops, smaller than an integer
+    ///   `±Inf`/`sNaN`/overflow guard and 100% bit-exact across all `2^32` f32 values).
     fn f16_toward_zero(&mut self, f: V) -> V {
-        if host_fast_float() & super::fast_float::F16_RTZ != 0 {
+        if host_fast_float() & super::fast_float::F16_RTZ != 0
+            && let Some(bound) = self.s.m.bounded(f, 12)
+        {
             let c = self.cur;
-            if let Some(bound) = self.s.m.bounded(f, 12) {
-                if bound <= 15.0 {
-                    return self.s.op(
-                        c,
-                        "legacyF32ToF16",
-                        Attr::ReadNone,
-                        self.s.t.i32,
-                        130,
-                        &[f],
-                    );
-                }
+            let src = if bound <= 15.0 {
+                f
+            } else {
                 let neg_max = self.s.m.f32((-65504.0f32).to_bits());
                 let pos_max = self.s.m.f32(65504.0f32.to_bits());
                 let lo = self.binary(35, f, neg_max);
-                let clamped = self.binary(36, lo, pos_max);
-                return self.s.op(
-                    c,
-                    "legacyF32ToF16",
-                    Attr::ReadNone,
-                    self.s.t.i32,
-                    130,
-                    &[clamped],
-                );
-            }
-            let neg_max = self.s.m.f32((-65504.0f32).to_bits());
-            let pos_max = self.s.m.f32(65504.0f32.to_bits());
-            let lo = self.binary(35, f, neg_max);
-            let clamped = self.binary(36, lo, pos_max);
-            let is_nan = self.s.m.cmp(c, pred::UNO, f, f);
-            let safe = self.s.m.select(c, is_nan, f, clamped);
-            return self
-                .s
-                .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[safe]);
+                self.binary(36, lo, pos_max)
+            };
+            let rtz_mask = self.s.m.i32(0xFFFF_E000);
+            let bits = self.as_int(src);
+            let trunc_bits = self.s.m.bin(c, Bin::And, bits, rtz_mask);
+            let trunc = self.as_float(trunc_bits);
+            return self.s.op(
+                c,
+                "legacyF32ToF16",
+                Attr::ReadNone,
+                self.s.t.i32,
+                130,
+                &[trunc],
+            );
         }
         self.f16_toward_zero_exact(f)
     }

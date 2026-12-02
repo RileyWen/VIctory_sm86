@@ -2393,19 +2393,23 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
 }
 
 /// Phase S fix regression (RTX 3080 SM 6.6 hardware test): under both
-/// `fast_float::DEFAULT` (exact RTZ) and opt-in `F16_RTZ`, `v_cvt_pkrtz_f16_f32`
-/// must clamp finite bright HDR values `> 65504.0` to `±65504.0` (`0x7BFF`/`0xFBFF`)
-/// AND preserve `NaN` (never turning `NaN` into `-65504.0` / `0xFBFF`).
+/// `strict_exact` and `fast_float::DEFAULT` (`F16_RTZ=32` bitmask true-RTZ),
+/// `v_cvt_pkrtz_f16_f32` must:
+/// - round normal f16 values strictly toward zero (`0.99999994 -> 0x3BFF`,
+///   `0.70727539 -> 0x39A8`, never rounding UP past unit length `1.0`),
+/// - clamp finite overflow `> 65504.0` to `±65504.0` (`0x7BFF`/`0xFBFF`),
+/// - preserve `±Inf` (`0x7C00`/`0xFC00`) and both `qNaN` & `sNaN` payloads,
+/// across both the dynamic Tier-3 path and the `bounded <= 15.0` Tier-1 path.
 #[test]
 fn phase_s_f16_rtz_clamps_overflow_without_inf() {
     use super::fast_float;
     use super::lower::{TEST_FAST_FLOAT, TEST_RDNA};
 
-    // VOP2 0x2F: v_cvt_pkrtz_f16_f32 v0, v1, v2
+    // Dynamic Tier-3: VOP2 0x2F: v_cvt_pkrtz_f16_f32 v0, v1, v2
     let inst = (0x2Fu32 << 25) | (0 << 17) | (2 << 9) | (256 + 1);
-    for (label, ff, inf_lo, inf_hi) in [
-        ("strict_exact", 0u32, 0x7C00u16, 0xFC00u16),
-        ("default_f16_rtz", fast_float::DEFAULT, 0x7BFFu16, 0xFBFFu16),
+    for (label, ff) in [
+        ("strict_exact", 0u32),
+        ("default_f16_rtz", fast_float::DEFAULT),
     ] {
         TEST_RDNA.set(Some(0));
         TEST_FAST_FLOAT.set(Some(ff));
@@ -2413,19 +2417,20 @@ fn phase_s_f16_rtz_clamps_overflow_without_inf() {
         TEST_FAST_FLOAT.set(None);
         TEST_RDNA.set(None);
 
-        let cases: &[(f32, f32, Option<u16>, Option<u16>)] = &[
-            (70000.0, -70000.0, Some(0x7BFF), Some(0xFBFF)),
-            (65520.0, 65504.0, Some(0x7BFF), Some(0x7BFF)),
-            (1.5, -0.5, Some(0x3E00), Some(0xB800)),
-            (0.0, -0.0, Some(0x0000), Some(0x8000)),
-            (f32::INFINITY, f32::NEG_INFINITY, Some(inf_lo), Some(inf_hi)),
-            // NaN must remain NaN (exponent 0x7C00, non-zero mantissa), NEVER -65504.0 (0xFBFF).
-            (f32::NAN, 1.0, None, Some(0x3C00)),
+        let cases: &[(u32, u32, Option<u16>, Option<u16>)] = &[
+            (70000.0f32.to_bits(), (-70000.0f32).to_bits(), Some(0x7BFF), Some(0xFBFF)),
+            (65520.0f32.to_bits(), 65504.0f32.to_bits(), Some(0x7BFF), Some(0x7BFF)),
+            // True RTZ: RNE would round 0.99999994 -> 1.0 (0x3C00) and 0.70727539 -> 0x39A9!
+            (0x3F7F_FFFF, 0xBF7F_FFFF, Some(0x3BFF), Some(0xBBFF)),
+            (0x3F35_1000, 0xBF35_1000, Some(0x39A8), Some(0xB9A8)),
+            (1.5f32.to_bits(), (-0.5f32).to_bits(), Some(0x3E00), Some(0xB800)),
+            (0.0f32.to_bits(), (-0.0f32).to_bits(), Some(0x0000), Some(0x8000)),
+            (f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(), Some(0x7C00), Some(0xFC00)),
+            // Both qNaN and sNaN must remain f16 NaN (never +Inf or -65504.0).
+            (0x7FC0_0000, 1.0f32.to_bits(), None, Some(0x3C00)),
+            (0x7F80_0001, (-1.0f32).to_bits(), None, Some(0xBC00)),
         ];
-        let inputs: Vec<[u32; 4]> = cases
-            .iter()
-            .map(|&(a, b, _, _)| [a.to_bits(), b.to_bits(), 0, 0])
-            .collect();
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|&(a, b, _, _)| [a, b, 0, 0]).collect();
         run_cases(&shader, &inputs, |backend, i, _, got| {
             let lo = (got & 0xFFFF) as u16;
             let hi = (got >> 16) as u16;
@@ -2433,21 +2438,56 @@ fn phase_s_f16_rtz_clamps_overflow_without_inf() {
             match want_lo {
                 Some(w) => assert_eq!(
                     lo, w,
-                    "{backend} ({label}): lo of v_cvt_pkrtz_f16_f32({a}, {b}) = {lo:#06x}, want {w:#06x}"
+                    "{backend} ({label}): lo of v_cvt_pkrtz_f16_f32({a:#010x}, {b:#010x}) = {lo:#06x}, want {w:#06x}"
                 ),
                 None => assert!(
                     (lo & 0x7C00) == 0x7C00 && (lo & 0x03FF) != 0,
-                    "{backend} ({label}): lo of v_cvt_pkrtz_f16_f32({a}, {b}) = {lo:#06x}, want f16 NaN"
+                    "{backend} ({label}): lo of v_cvt_pkrtz_f16_f32({a:#010x}, {b:#010x}) = {lo:#06x}, want f16 NaN"
                 ),
             }
             if let Some(w) = want_hi {
                 assert_eq!(
                     hi, w,
-                    "{backend} ({label}): hi of v_cvt_pkrtz_f16_f32({a}, {b}) = {hi:#06x}, want {w:#06x}"
+                    "{backend} ({label}): hi of v_cvt_pkrtz_f16_f32({a:#010x}, {b:#010x}) = {hi:#06x}, want {w:#06x}"
                 );
             }
         });
     }
+
+    // Bounded Tier-1 (`bounded <= 15.0` via VOP3 clamp/saturate on v_add_f32):
+    // verifies the 2-op `(f & 0xFFFF_E000) -> legacyF32ToF16` fast path rounds
+    // 0.99999994 -> 0x3BFF and 0.70727539 -> 0x39A8 on SM86 hardware.
+    let bounded_words = [
+        // VOP3 v_add_f32 v1, v1, 0.0 clamp (VOP2 0x03 -> VOP3 0x103: 0xD503_8001, src0=v1 (0x101), src1=0x80 (+0.0))
+        0xD503_8001u32,
+        0x0001_0101u32,
+        // VOP3 v_add_f32 v2, v2, 0.0 clamp
+        0xD503_8002u32,
+        0x0001_0102u32,
+        // VOP2 0x2F: v_cvt_pkrtz_f16_f32 v0, v1, v2
+        (0x2Fu32 << 25) | (0 << 17) | (2 << 9) | (256 + 1),
+    ];
+    TEST_RDNA.set(Some(0));
+    TEST_FAST_FLOAT.set(Some(fast_float::DEFAULT));
+    let bounded_shader = build_valu_cs(&bounded_words);
+    TEST_FAST_FLOAT.set(None);
+    TEST_RDNA.set(None);
+
+    let bounded_cases: &[(u32, u32, u16, u16)] = &[
+        (0x3F7F_FFFF, 0x3F35_1000, 0x3BFF, 0x39A8),
+        (0x3F80_0000, 0x0000_0000, 0x3C00, 0x0000),
+    ];
+    let bounded_inputs: Vec<[u32; 4]> = bounded_cases
+        .iter()
+        .map(|&(a, b, _, _)| [a, b, 0, 0])
+        .collect();
+    run_cases(&bounded_shader, &bounded_inputs, |backend, i, _, got| {
+        let lo = (got & 0xFFFF) as u16;
+        let hi = (got >> 16) as u16;
+        let (_, _, wlo, whi) = bounded_cases[i];
+        assert_eq!(lo, wlo, "{backend} bounded Tier-1 lo mismatch");
+        assert_eq!(hi, whi, "{backend} bounded Tier-1 hi mismatch");
+    });
 }
 
 /// Phase S fix regression (RTX 3080 SM 6.6 hardware test): under

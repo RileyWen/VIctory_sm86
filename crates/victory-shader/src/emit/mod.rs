@@ -400,9 +400,10 @@ pub mod fast_float {
     /// `v_sin_f32` / `v_cos_f32`: `x * 2π -> Sin/Cos` without whole-turn range
     /// reduction and quarter/half-turn exact-zero guards (opt-in via bit 16).
     pub const TRIG: u32 = 16;
-    /// `f16_toward_zero` (`v_cvt_pkrtz_f16_f32` etc.): clamp to `[-65504, 65504]`
-    /// and emit a single `legacyF32ToF16` (3 ops vs 7, prevents `+Inf` overflow
-    /// on NVIDIA hardware).
+    /// `f16_toward_zero` (`v_cvt_pkrtz_f16_f32`): bitmask-truncated true RTZ
+    /// (`& 0xFFFF_E000` + `legacyF32ToF16`) with finite overflow clamping to
+    /// `±65504.0` and verbatim `±Inf`/`NaN` preservation (2 ops on bounded
+    /// inputs, zero `legacyF16ToF32` XU round-trip stall).
     pub const F16_RTZ: u32 = 32;
     /// `v_mad_*` / `v_mac_*`: single-cycle `dx.op.tertiary.f32(46)` (`FMad`,
     /// SM86 `FFMA`) instead of separate `fmul` + `fadd`.
