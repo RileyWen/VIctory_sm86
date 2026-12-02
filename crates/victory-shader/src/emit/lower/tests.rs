@@ -730,24 +730,25 @@ mod tests {
         use super::{TEST_FAST_FLOAT, TEST_RDNA};
         use crate::emit::fast_float;
         // Compute shader exercising:
-        // - v_mad_f32 v2, v0, v1, v0 (VOP3 opcode 0x141)
-        // - v_cvt_pkrtz_f16_f32 v3, v2, v1 (VOP2 opcode 0x2F)
-        // - v_sin_f32 v4, v2 (VOP1)
-        // - v_cos_f32 v5, v2 (VOP1)
+        // - v_madak_f32 v2, -2.0, v0, 3.0 (exact pow2 factor + bounded addend -> FMad)
+        // - v_mad_f32 v2, v4, v4, v5 (same-sign non-negative x*x + nonneg -> FMad)
+        // - v_cvt_pkrtz_f16_f32 v3, v4, v5 (VOP2 opcode 0x2F, 2-op Tier-1 RTZ)
+        // - v_sin_f32 v4, v4 / v_cos_f32 v5, v5 (VOP1, TRIG_RANGE)
         let words = [
-            0xD541_0002u32,
-            0x0402_0500,                                      // v_mad_f32 v2, v0, v1, v0
-            0xD541_0002u32,
-            0x040A_0502,                                      // v_mad_f32 v2, v2, v1, v2
+            (0x21u32 << 25) | (2 << 17) | (0 << 9) | 245,     // v_madak_f32 v2, -2.0, v0, 3.0
+            3.0f32.to_bits(),
             0xD503_8004u32,
-            0x0001_0102u32,                                   // v_add_f32 v4, v2, 0.0 clamp (bounded <= 1.0)
+            0x0001_0102u32,                                   // v_add_f32 v4, v2, 0.0 clamp (bounded [0, 1])
             0xD503_8005u32,
-            0x0001_0101u32,                                   // v_add_f32 v5, v1, 0.0 clamp (bounded <= 1.0)
+            0x0001_0101u32,                                   // v_add_f32 v5, v1, 0.0 clamp (bounded [0, 1])
+            0xD541_0002u32,
+            (256 + 4) | ((256 + 4) << 9) | ((256 + 5) << 18), // v_mad_f32 v2, v4, v4, v5 (nonneg FMad!)
             0x7E08_6B04,                                      // v_sin_f32 v4, v4 (bounded <= 1.0)
             0x7E0A_6D05,                                      // v_cos_f32 v5, v5 (bounded <= 1.0)
             (0x2F << 25) | (3 << 17) | (5 << 9) | (256 + 4),  // v_cvt_pkrtz_f16_f32 v3, v4, v5 (2-op Tier-1 RTZ!)
             (0x2F << 25) | (7 << 17) | (4 << 9) | (256 + 5),  // v_cvt_pkrtz_f16_f32 v7, v5, v4 (2-op Tier-1 RTZ!)
             (0x03 << 25) | (6 << 17) | (4 << 9) | (256 + 5),  // v_add_f32 v6, v5, v4
+            (0x03 << 25) | (6 << 17) | (2 << 9) | (256 + 6),  // v_add_f32 v6, v6, v2
             (0x13 << 25) | (6 << 17) | (3 << 9) | (256 + 6),  // v_or_b32 v6, v6, v3
             (0x13 << 25) | (6 << 17) | (7 << 9) | (256 + 6),  // v_or_b32 v6, v6, v7
             0xD834_0000,

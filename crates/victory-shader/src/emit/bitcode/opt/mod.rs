@@ -590,6 +590,114 @@ impl Module {
         }
     }
 
+    /// Whether `v` is a finite non-zero exact power of two `±2^n` (`-24 <= n <= 24`).
+    /// Multiplying any normal `f32` by such a constant only adjusts the exponent
+    /// with zero significand rounding, so `FMad(a, k, c)` is bit-identical to
+    /// unfused `round(a * k) + c` whenever `c` is bounded.
+    pub(crate) fn is_exact_pow2(&self, v: V) -> bool {
+        let Some(k) = self.float_k(v) else {
+            return false;
+        };
+        if !k.is_finite() || k == 0.0 {
+            return false;
+        }
+        let bits = k.to_bits();
+        let exp = (bits >> 23) & 0xFF;
+        let frac = bits & 0x007F_FFFF;
+        frac == 0 && (103..=151).contains(&exp)
+    }
+
+    /// Whether `a` and `b` denote the exact same SSA float value, looking
+    /// through duplicate `Bitcast(x)` instructions emitted when two operands
+    /// read the same integer-typed VGPR (never looks through `Sub`/`FAbs`).
+    fn same_float_val(&self, a: V, b: V) -> bool {
+        if a == b {
+            return true;
+        }
+        let unwrap = |v: V| -> V {
+            if let V::Inst(i) = v
+                && let Op::Cast(super::Cast::Bitcast, x) = self.insts[i as usize].op
+            {
+                return x;
+            }
+            v
+        };
+        unwrap(a) == unwrap(b)
+    }
+
+    /// Whether `v` is provably non-negative (`>= 0.0` or `NaN`, never strictly
+    /// `< 0.0`), so adding another non-negative term cannot cancel across zero.
+    pub(crate) fn is_nonneg(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k >= 0.0;
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let nn = |x: V| self.is_nonneg(x, depth);
+        match &self.insts[i as usize].op {
+            Op::Cast(super::Cast::UiToFp, _) => true,
+            Op::Cast(super::Cast::Bitcast, x) => match *x {
+                V::Inst(j) => match &self.insts[j as usize].op {
+                    Op::Cast(super::Cast::Bitcast, y) if self.type_of(*y) == self.type_of(v) => {
+                        nn(*y)
+                    }
+                    Op::Bin(super::Bin::And, a, b) => {
+                        self.int_k(*a)
+                            .is_some_and(|(w, k)| w == 32 && (k as u32) & 0x8000_0000 == 0)
+                            || self
+                                .int_k(*b)
+                                .is_some_and(|(w, k)| w == 32 && (k as u32) & 0x8000_0000 == 0)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            Op::Bin(super::Bin::Mul, a, b) => self.same_float_val(*a, *b) || (nn(*a) && nn(*b)),
+            Op::Bin(super::Bin::Add, a, b) => nn(*a) && nn(*b),
+            Op::Select(_, a, b) => nn(*a) && nn(*b),
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|&x| self.int_k(x)) else {
+                    return false;
+                };
+                match (code, &args[1..]) {
+                    // FAbs(6), Saturate(7), Exp(21), Frc(22), Sqrt(24), Rsqrt(25).
+                    (6 | 7 | 21 | 22 | 24 | 25, [_]) => true,
+                    // FMax(35): non-negative if either side is a non-negative constant
+                    // (never NaN) or both sides are provably non-negative/NaN.
+                    (35, [a, b]) => {
+                        self.float_k(*a).is_some_and(|k| k >= 0.0)
+                            || self.float_k(*b).is_some_and(|k| k >= 0.0)
+                            || (nn(*a) && nn(*b))
+                    }
+                    // FMin(36): both sides non-negative/NaN.
+                    (36, [a, b]) => nn(*a) && nn(*b),
+                    // FMad(46): non-negative product + non-negative addend.
+                    (46, [a, b, c]) => (self.same_float_val(*a, *b) || (nn(*a) && nn(*b))) && nn(*c),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether lowering an unfused RDNA2 `v_mad_*` / `v_mac_*` (`round(a*b) + c`)
+    /// to SM86 fused `FMad` (`FFMA`) is provably free of cancellation-to-negative-
+    /// epsilon (`a*b - round(a*b) = -1e-8 -> sqrt/rsq/log2 = NaN`) and exact-zero
+    /// bypass (`1.0 - a*b = +2e-8 -> rcp = 5e7` instead of `+Inf`):
+    /// 1. Exact power-of-two factor `±2^n` (`-24 <= n <= 24`) with bounded addend
+    ///    `c`: zero intermediate significand rounding, bit-identical to unfused.
+    /// 2. Same-sign non-negative sum (`a*b >= 0` and `c >= 0`, e.g. `x*x + y*y`
+    ///    vector length-squared chains): monotonic, cannot cancel across zero.
+    pub(crate) fn fmad_safe_unfused(&self, a: V, b: V, c: V) -> bool {
+        if (self.is_exact_pow2(a) || self.is_exact_pow2(b)) && self.bounded(c, 12).is_some() {
+            return true;
+        }
+        (self.same_float_val(a, b) || (self.is_nonneg(a, 8) && self.is_nonneg(b, 8)))
+            && self.is_nonneg(c, 8)
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     pub(super) fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {

@@ -406,7 +406,10 @@ pub mod fast_float {
     /// inputs, zero `legacyF16ToF32` XU round-trip stall).
     pub const F16_RTZ: u32 = 32;
     /// `v_mad_*` / `v_mac_*`: single-cycle `dx.op.tertiary.f32(46)` (`FMad`,
-    /// SM86 `FFMA`) instead of separate `fmul` + `fadd`.
+    /// SM86 `FFMA`) whenever provably cancellation-free (exact power-of-two
+    /// factor with bounded addend, or same-sign non-negative accumulation like
+    /// `x*x + y*y`); keeps unfused `fmul` + `fadd` on opposite/unknown-sign
+    /// operands so `v_mad_f32(-x, x, x*x)` never produces `-1e-8 -> sqrt NaN`.
     pub const FMAD: u32 = 64;
     /// `format_load` UNORM/SNORM: `UiToFp/SiToFp * (1.0f / top)` (and `FMax(-1.0)`
     /// for SNORM) instead of the 20+ op integer `norm_quotient` emulation.

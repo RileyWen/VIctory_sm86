@@ -630,7 +630,8 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let ff = host_fast_float();
-                let use_fmad = ff & crate::emit::fast_float::FMAD != 0;
+                let use_fmad = (ff & crate::emit::fast_float::FMAD != 0)
+                    && self.s.m.fmad_safe_unfused(a, bb, acc);
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" if use_fmad => self.fmad(a, bb, acc),
@@ -644,7 +645,8 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let use_fmad = host_fast_float() & crate::emit::fast_float::FMAD != 0;
+                let use_fmad = (host_fast_float() & crate::emit::fast_float::FMAD != 0)
+                    && self.s.m.fmad_safe_unfused(a, bb, cc);
                 let r = if name == "v_mad_legacy_f32" {
                     self.legacy_mad(a, bb, cc, use_fmad)
                 } else if use_fmad {

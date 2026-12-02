@@ -2584,3 +2584,113 @@ fn phase_s_trig_range_preserves_exact_quarter_and_half_turn_zeros() {
         );
     });
 }
+
+/// Phase S fix regression (RTX 3080 SM 6.6 hardware test): under
+/// `fast_float::DEFAULT` (`FMAD=64` active), unfused RDNA2 `v_mad_f32` /
+/// `v_mac_f32` / `v_mad_legacy_f32` on sign-cancelling operands must stay
+/// unfused so `-x * x + round(x * x)` returns exact `+0.0` (never `-3.576e-9`,
+/// which turns downstream `sqrt`/`rsq`/`log2` into `NaN`), while provably
+/// cancellation-free forms (`v_madak_f32(-2.0, x, 3.0)` exact power-of-two and
+/// `v_mac_f32(x, x, y*y)` same-sign non-negative sum) still fuse to SM86 `FFMA`
+/// and produce exact results.
+#[test]
+fn phase_s_fmad_prevents_cancellation_negative_epsilon_while_fusing_safe_mads() {
+    use super::fast_float;
+    use super::lower::{TEST_FAST_FLOAT, TEST_RDNA};
+
+    let vop3 = |op: u32, dst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [
+            (0x35u32 << 26) | (op << 16) | dst,
+            s0 | (s1 << 9) | (s2 << 18),
+        ]
+    };
+    let (v1, v2, v3) = (257u32, 258, 259);
+    // Sign-cancelling cases: must stay unfused and return exact +0.0.
+    let mad_cancel = vop3(0x141, 0, v1, v2, v3).to_vec();
+    let mad_leg_cancel = vop3(0x140, 0, v1, v2, v3).to_vec();
+    let mac_cancel = vec![0x7E00_0200 | v3, (0x1Fu32 << 25) | (0 << 17) | (2 << 9) | v1];
+    // Safe power-of-2 smoothstep: v_madak_f32 v0, -2.0 (245), v1, 3.0f32.
+    let madak_pow2 = vec![(0x21u32 << 25) | (0 << 17) | (1 << 9) | 245, 3.0f32.to_bits()];
+    // Safe same-sign sum of squares: v_mul_f32 v0, v2, v2; v_mac_f32 v0, v1, v1.
+    let mac_nonneg = vec![
+        (0x08u32 << 25) | (0 << 17) | (2 << 9) | v2,
+        (0x1Fu32 << 25) | (0 << 17) | (1 << 9) | v1,
+    ];
+
+    let compile = |body: &[u32], bits: u32| {
+        TEST_RDNA.set(Some(0));
+        TEST_FAST_FLOAT.set(Some(bits));
+        let sh = build_valu_cs(body);
+        TEST_FAST_FLOAT.set(None);
+        TEST_RDNA.set(None);
+        sh
+    };
+
+    // Safe patterns must actually fuse (DXIL differs from strict FMAD=0).
+    let madak_strict = compile(&madak_pow2, 13);
+    let madak_fast = compile(&madak_pow2, fast_float::DEFAULT);
+    assert_ne!(
+        madak_strict.dxil, madak_fast.dxil,
+        "power-of-two v_madak_f32(-2.0, x, 3.0) must fuse into FMad under DEFAULT"
+    );
+    let nonneg_strict = compile(&mac_nonneg, 13);
+    let nonneg_fast = compile(&mac_nonneg, fast_float::DEFAULT);
+    assert_ne!(
+        nonneg_strict.dxil, nonneg_fast.dxil,
+        "same-sign v_mac_f32(x, x, y*y) must fuse into FMad under DEFAULT"
+    );
+
+    // Hardware check: sign-cancelling MAD/MAC/MAD_LEGACY must return exact +0.0.
+    let cancel_cases: &[(f32, f32, f32)] = &[
+        (-0.3, 0.3, 0.3f32 * 0.3f32),
+        (0.7, -0.7, 0.7f32 * 0.7f32),
+        (1.3, -1.3, 1.3f32 * 1.3f32),
+        (-0.6, 0.6, 0.6f32 * 0.6f32),
+    ];
+    let cancel_in: Vec<[u32; 4]> = cancel_cases
+        .iter()
+        .map(|&(a, b, c)| [a.to_bits(), b.to_bits(), c.to_bits(), 0])
+        .collect();
+    for (label, body) in [
+        ("v_mad_f32", &mad_cancel),
+        ("v_mad_legacy_f32", &mad_leg_cancel),
+        ("v_mac_f32", &mac_cancel),
+    ] {
+        let sh = compile(body, fast_float::DEFAULT);
+        run_cases(&sh, &cancel_in, |backend, i, _, got| {
+            let f = f32::from_bits(got);
+            assert!(
+                got == 0,
+                "{backend} ({label}) case {i}: got {f} ({got:#010x}), want +0.0 (unfused)"
+            );
+        });
+    }
+
+    // Hardware check: fused safe patterns match exact expected values.
+    let safe_in: Vec<[u32; 4]> = [
+        [0.0f32.to_bits(), 0.0f32.to_bits(), 0, 0],
+        [0.5f32.to_bits(), 0.5f32.to_bits(), 0, 0],
+        [1.0f32.to_bits(), 0.3f32.to_bits(), 0, 0],
+        [(-0.7f32).to_bits(), 1.3f32.to_bits(), 0, 0],
+    ]
+    .to_vec();
+    run_cases(&madak_fast, &safe_in, |backend, i, inp, got| {
+        let x = f32::from_bits(inp[0]);
+        let want = (-2.0f32 * x) + 3.0f32;
+        assert_eq!(
+            got,
+            want.to_bits(),
+            "{backend} (v_madak_f32) case {i}: got {} ({got:#010x}), want {want}",
+            f32::from_bits(got)
+        );
+    });
+    run_cases(&nonneg_fast, &safe_in, |backend, i, inp, got| {
+        let (x, y) = (f32::from_bits(inp[0]), f32::from_bits(inp[1]));
+        let want = x.mul_add(x, y * y);
+        let f = f32::from_bits(got);
+        assert!(
+            f >= 0.0 && (f - want).abs() <= 1e-6,
+            "{backend} (v_mac_f32 nonneg) case {i}: got {f} ({got:#010x}), want {want}"
+        );
+    });
+}
