@@ -278,6 +278,12 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
     }
+
+    /// Collects this list's dynamic descriptor slots into `out` for batched
+    /// release across a whole landing wave.
+    pub(crate) fn take_tables_done(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        self._state.take_tables_done(out);
+    }
 }
 
 /// A host list that has run and waits to be used again, the bytes of

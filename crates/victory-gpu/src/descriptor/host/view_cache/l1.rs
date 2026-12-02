@@ -99,29 +99,50 @@ impl<E> L1Set<E> {
 
 pub(crate) struct ThreadViewL1<E = SharedEntry> {
     epoch: u64,
+    mask: usize,
     sets: Box<[L1Set<E>]>,
 }
 
 impl<E> ThreadViewL1<E> {
-    /// 2048 sets × 4 ways = 8192 entries per recording thread (~768 KiB).
-    pub(crate) const SETS: usize = 2048;
+    /// Default 4096 sets × 4 ways = 16,384 entries per recording thread (~1.5 MiB)
+    /// when `VICTORY_VIEW_CACHE_LARGE` is enabled, or 2048 sets × 4 ways = 8,192
+    /// entries when `VICTORY_VIEW_CACHE_LARGE=0`.
+    pub(crate) const LEGACY_SETS: usize = 2048;
+    pub(crate) const LARGE_SETS: usize = 4096;
     pub(crate) const WAYS: usize = 4;
 
     pub(crate) fn new() -> Self {
-        let mut sets = Vec::with_capacity(Self::SETS);
-        for _ in 0..Self::SETS {
+        let num_sets = if view_cache_large() {
+            Self::LARGE_SETS
+        } else {
+            Self::LEGACY_SETS
+        };
+        let mut sets = Vec::with_capacity(num_sets);
+        for _ in 0..num_sets {
             sets.push(L1Set::empty());
         }
         Self {
             epoch: 0,
+            mask: num_sets - 1,
             sets: sets.into_boxed_slice(),
         }
     }
 
     #[inline]
-    pub(crate) fn set_index(key: ListViewKey) -> usize {
+    pub(crate) fn set_index_with_mask(key: ListViewKey, mask: usize) -> usize {
         let mixed = key.0[1].wrapping_mul(0x9E37_79B1) ^ key.0[2].rotate_left(13);
-        (mixed as usize) & (Self::SETS - 1)
+        (mixed as usize) & mask
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_index(key: ListViewKey) -> usize {
+        let mask = if view_cache_large() {
+            Self::LARGE_SETS - 1
+        } else {
+            Self::LEGACY_SETS - 1
+        };
+        Self::set_index_with_mask(key, mask)
     }
 
     #[inline]
@@ -147,7 +168,7 @@ impl<E> ThreadViewL1<E> {
         is_valid: impl Fn(&E) -> bool,
     ) -> Option<(&Arc<E>, Listed)> {
         self.sync_epoch();
-        let set = &mut self.sets[Self::set_index(key)];
+        let set = &mut self.sets[Self::set_index_with_mask(key, self.mask)];
         let matched = if set.ways[0].key == key && set.ways[0].entry.is_some() {
             Some(0usize)
         } else if set.ways[1].key == key && set.ways[1].entry.is_some() {
@@ -185,7 +206,7 @@ impl<E> ThreadViewL1<E> {
         listed: Listed,
     ) {
         self.sync_epoch();
-        let set = &mut self.sets[Self::set_index(key)];
+        let set = &mut self.sets[Self::set_index_with_mask(key, self.mask)];
         let target_way = if let Some(w) = (0..Self::WAYS).find(|&w| set.ways[w].key == key) {
             w
         } else if let Some(w) = (0..Self::WAYS).find(|&w| set.ways[w].entry.is_none()) {
@@ -203,7 +224,7 @@ impl<E> ThreadViewL1<E> {
 
     #[inline]
     pub(crate) fn note_listed(&mut self, recording: u64, key: ListViewKey, listed: Listed) {
-        let set = &mut self.sets[Self::set_index(key)];
+        let set = &mut self.sets[Self::set_index_with_mask(key, self.mask)];
         for slot in &mut set.ways {
             if slot.key == key && slot.recording == recording {
                 slot.listed = listed;

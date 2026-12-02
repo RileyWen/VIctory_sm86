@@ -215,16 +215,22 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
         mark_shadow_stale(shadow);
     }
     let replaced_needs_global = replaced_shadow.is_some() && !fine_buffer_invalidation();
-    if encloses || replaced_needs_global {
-        bump_buffer_views_gen();
-    } else {
-        // Also invalidate if this newly registered buffer overlaps an existing
-        // loose window whose descriptor may be cached in `ListViews`.
+    let loose_overlaps = if !encloses && !replaced_needs_global {
         let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if !loose.is_empty()
+        !loose.is_empty()
             && loose
                 .range((start.saturating_sub(WINDOW), 0)..(end, 0))
                 .any(|(&(ls, llen), _)| ls.saturating_add(llen) > start)
+    } else {
+        false
+    };
+    if replaced_needs_global {
+        bump_buffer_views_gen();
+    } else if encloses || loose_overlaps {
+        // Phase N1-A: invalidate only cached buffer views whose address span
+        // overlaps `[start, end)` instead of nuking all 16 shards and L1 caches.
+        if !(fine_buffer_invalidation()
+            && crate::descriptor::host::invalidate_buffer_range(start, end))
         {
             bump_buffer_views_gen();
         }

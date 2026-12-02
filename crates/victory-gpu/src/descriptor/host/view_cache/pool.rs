@@ -335,6 +335,13 @@ pub(crate) struct SharedEntry {
     pub(crate) kept_raw: usize,
     pub(crate) view: View,
     pub(crate) stale: Option<Arc<AtomicBool>>,
+    /// Per-entry invalidation flag set when a newly registered sub-buffer
+    /// overlaps `buf_span`, allowing lock-free L1 eviction without bumping
+    /// `BUFFER_VIEWS_GEN` or `L1_EPOCH`.
+    pub(crate) entry_stale: AtomicBool,
+    /// Title virtual address range `[start, end)` covered by a buffer view
+    /// (`(0, 0)` for non-buffer / unaddressed views).
+    pub(crate) buf_span: (u64, u64),
     pub(crate) last_frame: AtomicU64,
     pub(crate) generation: u64,
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
@@ -344,9 +351,11 @@ pub(crate) struct SharedEntry {
 impl SharedEntry {
     #[inline]
     pub(crate) fn is_stale(&self) -> bool {
-        self.stale
-            .as_ref()
-            .is_some_and(|s| s.load(Ordering::Acquire))
+        self.entry_stale.load(Ordering::Acquire)
+            || self
+                .stale
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Acquire))
     }
 
     #[inline]
@@ -384,13 +393,19 @@ impl SharedViewPool {
     pub(crate) const SHARD_BUFFER_SINGLE: u32 = 32768;
     pub(crate) const SHARD_TEXTURE_PAIRS: u32 = 6144;
     pub(crate) const SHARD_TEXTURE_SINGLE: u32 = 12288;
+    /// Expanded capacities under `VICTORY_VIEW_CACHE_LARGE` (default on):
+    /// 2x entries per chunk (~68 MiB CPU RAM total) to eliminate cap rotations.
+    pub(crate) const SHARD_BUFFER_PAIRS_LARGE: u32 = 32768;
+    pub(crate) const SHARD_BUFFER_SINGLE_LARGE: u32 = 65536;
+    pub(crate) const SHARD_TEXTURE_PAIRS_LARGE: u32 = 12288;
+    pub(crate) const SHARD_TEXTURE_SINGLE_LARGE: u32 = 24576;
     /// Frames a cached texture entry may sit untouched before `sweep_if_stale`
     /// prunes it to release its COM reference for `resource::let_go_idle`.
     const IDLE_TEXTURE_FRAMES: u64 = 120;
     /// Frames a cached buffer entry may sit untouched in L2 before
-    /// `sweep_if_stale` prunes it so `shadow::let_go_idle` can reclaim idle
-    /// loose windows without global `buf(gen)` flushes.
-    const IDLE_BUFFER_FRAMES: u64 = 240;
+    /// `sweep_if_stale` prunes it. Tightened to 45 frames so ~5,000/frame
+    /// transient `placed_buf` views do not bloat shard HashMaps out of L3.
+    const IDLE_BUFFER_FRAMES: u64 = 45;
 
     #[inline]
     pub(crate) fn shard_index(key: ListViewKey) -> usize {
@@ -402,16 +417,19 @@ impl SharedViewPool {
         let bgen = crate::shadow::buffer_views_gen();
         let tgen = crate::resource::host_views_gen();
         let raw_twins = raw_twins_enabled();
+        let large = view_cache_large();
         let slots_per_entry = if raw_twins { 2 } else { 1 };
-        let buf_cap = if raw_twins {
-            Self::SHARD_BUFFER_PAIRS
-        } else {
-            Self::SHARD_BUFFER_SINGLE
+        let buf_cap = match (raw_twins, large) {
+            (true, true) => Self::SHARD_BUFFER_PAIRS_LARGE,
+            (true, false) => Self::SHARD_BUFFER_PAIRS,
+            (false, true) => Self::SHARD_BUFFER_SINGLE_LARGE,
+            (false, false) => Self::SHARD_BUFFER_SINGLE,
         };
-        let tex_cap = if raw_twins {
-            Self::SHARD_TEXTURE_PAIRS
-        } else {
-            Self::SHARD_TEXTURE_SINGLE
+        let tex_cap = match (raw_twins, large) {
+            (true, true) => Self::SHARD_TEXTURE_PAIRS_LARGE,
+            (true, false) => Self::SHARD_TEXTURE_PAIRS,
+            (false, true) => Self::SHARD_TEXTURE_SINGLE_LARGE,
+            (false, false) => Self::SHARD_TEXTURE_SINGLE,
         };
         let shards = std::array::from_fn(|_| {
             SharedShard(RwLock::new(ShardInner {
@@ -424,11 +442,71 @@ impl SharedViewPool {
             slots_per_entry,
         }
     }
+}
 
+static GLOBAL_POOL: OnceLock<SharedViewPool> = OnceLock::new();
+
+impl SharedViewPool {
     pub(crate) fn global() -> &'static Self {
-        static POOL: OnceLock<SharedViewPool> = OnceLock::new();
-        POOL.get_or_init(Self::new)
+        GLOBAL_POOL.get_or_init(Self::new)
     }
+
+    #[inline]
+    pub(crate) fn try_global() -> Option<&'static Self> {
+        GLOBAL_POOL.get()
+    }
+
+    /// Prunes ONLY cached buffer views overlapping `[start, end)` across all
+    /// shards and marks each pruned entry's `entry_stale` flag so per-thread
+    /// L1 caches drop it lock-free without bumping `BUFFER_VIEWS_GEN` or
+    /// `L1_EPOCH`.
+    pub(crate) fn invalidate_buffer_range(&self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        for shard in &self.shards {
+            let mut guard = shard.0.write().unwrap_or_else(|e| e.into_inner());
+            if guard.buffers.map.is_empty() {
+                continue;
+            }
+            guard.buffers.map.retain(|_, (_, e)| {
+                let (lo, hi) = e.buf_span;
+                let overlaps = (lo == 0 && hi == 0) || (hi > start && lo < end);
+                if overlaps {
+                    e.entry_stale.store(true, Ordering::Release);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+}
+
+/// Title virtual address span `[start, end)` covered by a buffer view for
+/// range-scoped invalidation (`(0, 0)` for non-buffer / unaddressed views).
+fn buffer_view_span(view: &View) -> (u64, u64) {
+    match view {
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+            let len = (u64::from(resource[4]) | (u64::from(resource[5]) << 32)).max(1);
+            (addr, addr.saturating_add(len))
+        }
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            match crate::resource::buffer_bytes(*r as crate::object::This) {
+                Some((data, len)) => {
+                    let addr = data as u64;
+                    (addr, addr.saturating_add(len.max(1)))
+                }
+                None => (0, 0),
+            }
+        }
+        View::Constant(addr, size) => (*addr, addr.saturating_add(u64::from(*size).max(1))),
+        _ => (0, 0),
+    }
+}
+
+impl SharedViewPool {
 
     #[allow(dead_code)]
     pub(super) fn get_view(&self, key: ListViewKey) -> Option<View> {
@@ -533,6 +611,13 @@ impl SharedViewPool {
         // Step 2 (unlocked): create the D3D12 descriptor (plus raw twin ONLY
         // when `raw_views() != 0`) into our exclusively reserved write-once slot.
         LIST_VIEW_STATS[1].fetch_add(1, Ordering::Relaxed);
+        let miss_bucket = match (is_tex, matches!(view, View::Placed(..))) {
+            (false, true) => 7,
+            (false, false) => 8,
+            (true, true) => 9,
+            (true, false) => 10,
+        };
+        LIST_VIEW_STATS[miss_bucket].fetch_add(1, Ordering::Relaxed);
         let stride = chunk.heap.slots_per_entry();
         let at = slot_idx * stride;
         let twin = stride == 2 && twinned(&view);
@@ -549,6 +634,7 @@ impl SharedViewPool {
         let tag_info = view_tag_info(&view);
         let kind = crate::draw::view_kind(&view);
 
+        let buf_span = if is_tex { (0, 0) } else { buffer_view_span(&view) };
         let entry = Arc::new(SharedEntry {
             chunk: Arc::clone(&chunk),
             slot_main,
@@ -560,6 +646,8 @@ impl SharedViewPool {
             kept_raw,
             view,
             stale,
+            entry_stale: AtomicBool::new(false),
+            buf_span,
             last_frame: AtomicU64::new(cur_frame),
             generation: cur_gen,
             kind,
@@ -608,6 +696,7 @@ impl SharedViewPool {
         let t_changed = LAST_TGEN.load(Ordering::Relaxed) != tgen;
         let stale_tex_changed = LAST_STALE_TEX.load(Ordering::Relaxed) != stale_tex_ev;
         let stale_buf_changed = LAST_STALE_BUF.load(Ordering::Relaxed) != stale_buf_ev;
+        let pressured = crate::residency::pressured();
         let idle_due = cur_frame.saturating_sub(LAST_IDLE_SWEEP_FRAME.load(Ordering::Relaxed)) >= 30;
 
         if !b_changed && !t_changed && !stale_tex_changed && !stale_buf_changed && !idle_due {
@@ -629,17 +718,17 @@ impl SharedViewPool {
             LAST_IDLE_SWEEP_FRAME.store(cur_frame, Ordering::Relaxed);
         }
 
-        // Only bump `L1_EPOCH` on global generation flips or periodic `idle_due`
-        // (every 30 frames) to release COM refs of cold entries — NEVER on
-        // individual stale prunes (`L1Entry` checks `entry.is_stale()` lock-free!).
+        // Only bump `L1_EPOCH` on global generation flips, under memory pressure,
+        // or when an idle sweep pruned a substantial batch (>= 1024 entries),
+        // avoiding periodic full-L1 wipes when only a handful of cold entries age out.
         let mut should_bump_l1 = false;
+        let mut total_dropped_idle = 0usize;
         for shard in &self.shards {
             let mut guard = shard.0.write().unwrap_or_else(|e| e.into_inner());
             if b_changed && guard.buffers.sync_gen(bgen) {
                 LIST_VIEW_STATS[2].fetch_add(1, Ordering::Relaxed);
                 should_bump_l1 = true;
             } else if (stale_buf_changed || idle_due) && !guard.buffers.map.is_empty() {
-                let mut dropped_idle = false;
                 guard.buffers.map.retain(|_, (_, e)| {
                     if e.is_stale() {
                         return false;
@@ -647,21 +736,17 @@ impl SharedViewPool {
                     if idle_due {
                         let used = e.last_frame.load(Ordering::Relaxed);
                         if cur_frame.saturating_sub(used) > Self::IDLE_BUFFER_FRAMES {
-                            dropped_idle = true;
+                            total_dropped_idle += 1;
                             return false;
                         }
                     }
                     true
                 });
-                if dropped_idle {
-                    should_bump_l1 = true;
-                }
             }
             if t_changed && guard.textures.sync_gen(tgen) {
                 LIST_VIEW_STATS[3].fetch_add(1, Ordering::Relaxed);
                 should_bump_l1 = true;
             } else if (stale_tex_changed || idle_due) && !guard.textures.map.is_empty() {
-                let mut dropped_idle = false;
                 guard.textures.map.retain(|_, (_, e)| {
                     if e.is_stale() {
                         return false;
@@ -669,18 +754,17 @@ impl SharedViewPool {
                     if idle_due {
                         let used = e.last_frame.load(Ordering::Relaxed);
                         if cur_frame.saturating_sub(used) > Self::IDLE_TEXTURE_FRAMES {
-                            dropped_idle = true;
+                            total_dropped_idle += 1;
                             return false;
                         }
                     }
                     true
                 });
-                if dropped_idle {
-                    should_bump_l1 = true;
-                }
             }
         }
-        if should_bump_l1 {
+        if should_bump_l1
+            || (total_dropped_idle > 0 && (pressured || total_dropped_idle >= 2048))
+        {
             bump_l1_epoch();
         }
     }

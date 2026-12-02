@@ -747,15 +747,23 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
+    type AskSlots = Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>>;
     thread_local! {
         static ASK_SCRATCH: std::cell::Cell<(
             Vec<(usize, usize)>,
             Vec<(usize, usize)>,
             Vec<(usize, usize)>,
             Vec<(usize, u16)>,
-        )> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+            AskSlots,
+        )> = const {
+            std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()))
+        };
     }
-    let (mut pieces, mut groups, mut ahead, mut written) = ASK_SCRATCH.take();
+    let fast_batch = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_FAST_BATCH").is_none_or(|v| v != "0"))
+    };
+    let (mut pieces, mut groups, mut ahead, mut written, mut slots_buf) = ASK_SCRATCH.take();
     pieces.clear();
     pieces.extend(
         ranges
@@ -764,7 +772,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))),
     );
     if pieces.is_empty() {
-        ASK_SCRATCH.set((pieces, groups, ahead, written));
+        ASK_SCRATCH.set((pieces, groups, ahead, written, slots_buf));
         return;
     }
     pieces.sort_unstable();
@@ -774,24 +782,48 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ahead.clear();
     written.clear();
     let _all = Asking::hold_all();
-    if wide_watch() && groups.len() >= 2 {
+    let use_wide = wide_watch() && {
+        if !fast_batch {
+            groups.len() >= 2
+        } else if groups.len() >= 3 {
+            true
+        } else if groups.len() == 2 {
+            // Avoid waking the `wide` pool for tiny 2-group queries (< 2 MiB total).
+            let total_pages: usize = pieces.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
+            total_pages >= 512
+        } else {
+            false
+        }
+    };
+    if use_wide {
+        let group_count = groups.len();
+        if slots_buf.len() < group_count {
+            slots_buf.resize_with(group_count, || Mutex::new((Vec::new(), Vec::new())));
+        }
         let shared = std::sync::Arc::new((std::mem::take(&mut pieces), std::mem::take(&mut groups)));
-        let group_count = shared.1.len();
-        let slots: std::sync::Arc<Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>>> =
-            std::sync::Arc::new((0..group_count).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect());
+        let slots = std::sync::Arc::new(std::mem::take(&mut slots_buf));
         let shared_w = shared.clone();
         let slots_w = slots.clone();
         crate::shadow::wide_each_one(group_count, move |g| {
             let (s, e) = shared_w.1[g];
-            let (mut a, mut w) = (Vec::new(), Vec::new());
-            ask_run_all(&shared_w.0[s..e], &mut a, &mut w);
             let mut slot = slots_w[g].lock().unwrap_or_else(|e| e.into_inner());
-            *slot = (a, w);
+            let (ref mut a, ref mut w) = *slot;
+            a.clear();
+            w.clear();
+            ask_run_all(&shared_w.0[s..e], a, w);
         });
-        for slot in slots.iter() {
+        for slot in slots.iter().take(group_count) {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             ahead.append(&mut guard.0);
             written.append(&mut guard.1);
+        }
+        // Reclaim full vector capacities now that `wide_each_one` has joined.
+        if let Ok((p, g)) = std::sync::Arc::try_unwrap(shared) {
+            pieces = p;
+            groups = g;
+        }
+        if let Ok(s) = std::sync::Arc::try_unwrap(slots) {
+            slots_buf = s;
         }
     } else {
         for &(s, e) in &groups {
@@ -816,7 +848,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     ahead.clear();
     written.clear();
-    ASK_SCRATCH.set((pieces, groups, ahead, written));
+    ASK_SCRATCH.set((pieces, groups, ahead, written, slots_buf));
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,

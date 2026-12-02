@@ -1562,31 +1562,107 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+/// Whether `texture::unchanged` and `texture::fingerprint` read committed
+/// non-soft title memory in place under a non-blocking `title_memory_reading_now`
+/// guard instead of copying through the kernel (`VICTORY_TEXTURE_INPLACE_HASH=0`
+/// restores kernel copies).
+fn inplace_hash() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_INPLACE_HASH").is_none_or(|v| v != "0"))
+}
+
+const FINGERPRINT_WINDOW: usize = 16 << 10;
+
+/// Computes the exact same non-zero 64-bit fingerprint as [`fingerprint`]
+/// directly from an already-accessible byte slice, avoiding redundant kernel
+/// reads when the bytes are already in hand.
+pub(crate) fn fingerprint_of_slice(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let mut print = 0u128;
+    let mut take = |from: usize, n: usize| {
+        print = print.rotate_left(37) ^ digest(&bytes[from..from + n]).0;
+    };
+    if len <= 3 * FINGERPRINT_WINDOW {
+        take(0, len);
+    } else {
+        take(0, FINGERPRINT_WINDOW);
+        take((len / 2) & !0xfff, FINGERPRINT_WINDOW);
+        take(len - FINGERPRINT_WINDOW, FINGERPRINT_WINDOW);
+    }
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
+}
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
-/// (a texture streams in whole mips; the small ones lie first). Read
-/// through the kernel, so pages not there count as zeros.
+/// (a texture streams in whole mips; the small ones lie first). Reads in place
+/// under a non-blocking remap guard when the windows are mapped, falling back
+/// to kernel reads (where missing pages count as zeros).
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
-    const WINDOW: usize = 16 << 10;
+    let len = len as usize;
+    if len == 0 {
+        return fingerprint_of_slice(&[]);
+    }
+    if inplace_hash()
+        && !through_copy()
+        && let Some(_mapped) = crate::watch::title_memory_reading_now()
+    {
+        let start = at as usize;
+        let window_ready = |from: usize, bytes: usize| {
+            let addr = start.wrapping_add(from);
+            all_there(addr as *const u8, bytes) && crate::watch::soft_runs(addr, bytes).is_empty()
+        };
+        if len <= 3 * FINGERPRINT_WINDOW {
+            if window_ready(0, len) {
+                // SAFETY: `_mapped` holds title memory stable and `window_ready`
+                // confirmed all bytes are mapped non-soft memory.
+                let slice = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+                return fingerprint_of_slice(slice);
+            }
+        } else {
+            let mid = (len / 2) & !0xfff;
+            let end = len - FINGERPRINT_WINDOW;
+            if window_ready(0, FINGERPRINT_WINDOW)
+                && window_ready(mid, FINGERPRINT_WINDOW)
+                && window_ready(end, FINGERPRINT_WINDOW)
+            {
+                let mut print = 0u128;
+                for from in [0, mid, end] {
+                    // SAFETY: `_mapped` holds title memory stable and each
+                    // window was verified mapped non-soft memory above.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(start.wrapping_add(from) as *const u8, FINGERPRINT_WINDOW)
+                    };
+                    print = print.rotate_left(37) ^ digest(slice).0;
+                }
+                let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+                return u64::from_le_bytes(first) | 1;
+            }
+        }
+    }
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let len = len as usize;
     let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
+        if read.len() < 3 * FINGERPRINT_WINDOW {
+            read.resize(3 * FINGERPRINT_WINDOW, 0);
+        }
         let mut take = |from: usize, bytes: usize| {
-            read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            let src = (at as usize).wrapping_add(from) as *const u8;
+            if !crate::host::read_into(src, &mut read[..bytes]) {
+                read[..bytes].fill(0);
+                crate::host::copy_mapped(read.as_mut_ptr(), src, bytes, false);
+            }
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
-        if len <= 3 * WINDOW {
+        if len <= 3 * FINGERPRINT_WINDOW {
             take(0, len);
         } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
+            take(0, FINGERPRINT_WINDOW);
+            take((len / 2) & !0xfff, FINGERPRINT_WINDOW);
+            take(len - FINGERPRINT_WINDOW, FINGERPRINT_WINDOW);
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
@@ -1614,39 +1690,63 @@ fn staged_from(resource: This) -> u32 {
         .map_or(u32::MAX, |s| s.first)
 }
 
+/// Like [`unchanged`], but when the host copy matches title memory also
+/// returns `(at, span_len, fingerprint)` computed from the exact same slice so
+/// `heap_textures` skips a redundant second kernel read for `RECHECK_FRAMES`.
+pub(crate) fn unchanged_with_fingerprint(resource: This, first: u32) -> Option<(u64, u64, u64)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    let copy = crate::resource::made_copy(resource)?;
+    let (from, held) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let layout = &layout.planes[0].layout;
+    let read_from_mip = crate::resource::read_from(layout, first);
+    if from > read_from_mip.max(copy.base) {
+        return None;
+    }
+    let size = layout.bytes_from(from) as usize;
+    let span_len = layout.bytes_from(read_from_mip) as usize;
+    let finish = |bytes: &[u8]| -> Option<(u64, u64, u64)> {
+        if digest(bytes) != held {
+            return None;
+        }
+        let fp = if span_len <= bytes.len() {
+            fingerprint_of_slice(&bytes[..span_len])
+        } else {
+            0
+        };
+        Some((memory as u64, span_len as u64, fp))
+    };
+    if inplace_hash()
+        && !through_copy()
+        && size > 0
+        && let Some(_mapped) = crate::watch::title_memory_reading_now()
+        && all_there(memory, size)
+        && crate::watch::soft_runs(memory as usize, size).is_empty()
+    {
+        // SAFETY: `_mapped` holds title memory stable and `all_there` + empty
+        // `soft_runs` guarantee `[memory, memory + size)` is readable in place.
+        let slice = unsafe { std::slice::from_raw_parts(memory, size) };
+        return finish(slice);
+    }
+    with_read(size, |read| {
+        if crate::host::read_there(memory, read) == 0 {
+            return None;
+        }
+        finish(read)
+    })
+}
+
 /// Whether the levels from `first` on of `resource`'s host copy were filled
 /// from the bytes title memory holds now: an upload would bring nothing new.
 /// (Of 787 repeated uploads of a frame that streams 398 were equal in every
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
 /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
-        return false;
-    }
-    let Some(copy) = crate::resource::made_copy(resource) else {
-        return false;
-    };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
-    };
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
-        return false;
-    };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
-        return false;
-    };
-    let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return false;
-    }
-    let size = layout.bytes_from(from) as usize;
-    with_read(size, |read| {
-        if crate::host::read_there(memory, read) == 0 {
-            return false;
-        }
-        digest(read) == held
-    })
+    unchanged_with_fingerprint(resource, first).is_some()
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -2518,5 +2618,21 @@ mod allocation_costs {
         b[0..128].fill(0x22);
         b[128..256].fill(0x11);
         assert_ne!(digest(&a), digest(&b), "swapping 128B blocks must change digest");
+    }
+
+    #[test]
+    fn phase_m1_fingerprint_of_slice_matches_fingerprint_across_sizes() {
+        use super::{fingerprint, fingerprint_of_slice};
+        // Test empty, small (<48 KiB), boundary (=48 KiB), and large (>48 KiB) buffers.
+        for &len in &[0usize, 17, 4096, 48 << 10, (48 << 10) + 1, 256 << 10] {
+            let mut buf = vec![0u8; len];
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37) ^ (i >> 5) ^ 0x5a) & 0xff) as u8;
+            }
+            let expected = fingerprint_of_slice(&buf);
+            assert_ne!(expected, 0, "fingerprint must never be 0 for len={len}");
+            let actual = fingerprint(buf.as_ptr() as u64, len as u64);
+            assert_eq!(actual, expected, "fingerprint mismatch for len={len}");
+        }
     }
 }

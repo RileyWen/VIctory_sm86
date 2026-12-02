@@ -55,7 +55,8 @@ pub(crate) use texture_queue::{
 };
 use texture_queue::*;
 pub(crate) use view_cache::{
-    ListViewMode, Listed, list_view_mode, list_views_stats_line, note_listed, sweep_shared_views,
+    ListViewMode, Listed, invalidate_buffer_range, list_view_mode, list_views_stats_line,
+    note_listed, sweep_shared_views,
 };
 use view_cache::*;
 #[cfg(feature = "diagnostics")]

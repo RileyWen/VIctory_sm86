@@ -334,6 +334,14 @@ fn outcome(which: usize) {
     HEAP_TEXTURE_SLOTS[which].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether `heap_textures` short-circuits non-texture/empty slots before
+/// residency/mirror checks and scales `due_limit` to the pass time budget
+/// (`VICTORY_TEXTURE_FAST_FILTER=0` restores legacy behavior).
+fn fast_filter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FAST_FILTER").is_none_or(|v| v != "0"))
+}
+
 /// Whether the pass over textures picked by index tells the queue what came
 /// of its slots a batch at a time ([`Tells`]), and takes what the queue
 /// knows of a slot looked at again with the slots due
@@ -1154,12 +1162,24 @@ impl State {
                 host.texture_slots_flip();
             });
         }
-        // Cap non-bake scans to 512 in steady state, rising to 1024 during
-        // active scene/cutscene backlogs so adaptive catch-up has plenty of
-        // fresh/again slots while keeping lock holds short.
+        // Cap non-bake scans based on the pass's time budget so `TextureQueue`
+        // does not extract and sort 1024-4096 slots when a pass only consumes
+        // ~35-100 slots before its time cap expires.
         let prev_backlog = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
         let due_limit = if baking {
             1 << 16
+        } else if fast_filter() {
+            let budget_ms = match PASS_BUDGET.get() {
+                Some((ms, _, _)) => ms,
+                None if frame_pass => {
+                    texspk_pass_ms().map_or(16, |base| {
+                        effective_texspk_cap_ms(base, texspk_backlog_ms(), prev_backlog)
+                    })
+                }
+                None => 16,
+            };
+            let max_cap = if prev_backlog >= TEXSPK_BACKLOG_THRESHOLD { 512 } else { 384 };
+            ((budget_ms as usize).max(1) * 32).clamp(128, max_cap)
         } else if frame_pass {
             if prev_backlog >= TEXSPK_BACKLOG_THRESHOLD { 1024 } else { 512 }
         } else {
@@ -1371,7 +1391,37 @@ impl State {
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
-            if let Some(View::Placed(false, resource, desc)) = &held {
+            // Phase M1-2: short-circuit empty and non-texture slots immediately,
+            // skipping `mapped_bytes`, residency admission, `placed_texture`, and
+            // redundant `host.mirror()` calls on already-null slots.
+            if fast_filter() {
+                let is_tex = match &held {
+                    Some(View::Placed(false, resource, _)) => resource[0] != 1,
+                    Some(View::Shader(object, _)) => crate::resource::buffer_bytes(*object as This).is_none(),
+                    _ => false,
+                };
+                if !is_tex {
+                    if let Some(handle) = heap.handle(index) {
+                        let need_mirror = match &held {
+                            None => !host.shows_none(index),
+                            Some(_) => !host.texture_slot_made_from(index, handle),
+                        };
+                        if need_mirror {
+                            HEAP_TEXTURE_NOTHING[3].fetch_add(1, Ordering::Relaxed);
+                            shown(0, || {
+                                let _ = host.mirror(index, handle, true);
+                            });
+                        }
+                    }
+                    outcome(slot_outcome::NOTHING);
+                    HEAP_TEXTURE_NOTHING[1].fetch_add(1, Ordering::Relaxed);
+                    tells.tell(index, write, Told::Done(None));
+                    continue;
+                }
+            }
+            if let Some(View::Placed(false, resource, desc)) = &held
+                && resource[0] != 1
+            {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
@@ -1536,8 +1586,12 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
-            if same {
+            let same_fp = if !tabled {
+                timed(2, || crate::texture::unchanged_with_fingerprint(resource, first))
+            } else {
+                None
+            };
+            if let Some((same_at, same_len, precomputed_fp)) = same_fp {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
@@ -1562,8 +1616,15 @@ impl State {
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = rest(2, || {
-                    let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                    if again.is_some() || !heap_recheck() {
+                        return None;
+                    }
+                    if precomputed_fp != 0 {
+                        Some((same_at, same_len, precomputed_fp))
+                    } else {
+                        crate::texture::title_span(resource, first)
+                            .map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                    }
                 });
                 tells.tell(index, write, match memory {
                     Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),

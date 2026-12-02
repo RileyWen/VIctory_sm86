@@ -298,6 +298,8 @@ pub(super) struct Batch {
     pub(super) front_at: ByCopy<usize>,
     pub(super) front_spans: Vec<(usize, usize, usize)>,
     pub(super) front_given: Vec<u32>,
+    pub(super) front_due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    pub(super) front_dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 thread_local! {
@@ -496,6 +498,8 @@ impl Batch {
         self.front_at.clear();
         self.front_spans.clear();
         self.front_given.clear();
+        self.front_due.clear();
+        self.front_dirty.clear();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -633,11 +637,16 @@ impl Batch {
         if self.spans.is_empty() {
             self.copy_spans(runs);
         }
-        let mut due = Vec::new();
+        self.front_due.clear();
         self.touches.clear();
+        let mut part_cursor = 0usize;
         for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
+            while parts.get(part_cursor).is_some_and(|&p| p < n) {
+                part_cursor += 1;
+            }
+            if parts.get(part_cursor) == Some(&n) {
                 self.touches.push(Touch::Part);
+                part_cursor += 1;
             }
             let d = list.deferred();
             for step in &d.copies {
@@ -648,7 +657,7 @@ impl Batch {
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
                         if self.texture_due(staging) {
-                            due.push(staging.clone());
+                            self.front_due.push(staging.clone());
                         }
                     }
                     _ => {}
@@ -661,7 +670,7 @@ impl Batch {
                 for upload in &d.prelude_uploads {
                     let staging = upload.staging();
                     if self.texture_due(&staging) {
-                        due.push(staging);
+                        self.front_due.push(staging);
                     }
                 }
             }
@@ -671,6 +680,8 @@ impl Batch {
             front_at,
             front_spans,
             front_given,
+            front_due,
+            front_dirty,
             spans: copy_spans,
             spans_at,
             ahead,
@@ -687,7 +698,7 @@ impl Batch {
         // Filter out clean copies under ONE shared `JOURNAL` read lock using
         // borrowed `&Shadow` references (zero `Arc` clones for the ~88% clean
         // copies, zero `wide` worker wakeups on all-clean flushes).
-        let mut dirty_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+        front_dirty.clear();
         let mut skipped = 0usize;
         let prefilter = {
             static ON: OnceLock<bool> = OnceLock::new();
@@ -704,7 +715,7 @@ impl Batch {
                     if shadow.nothing_new_with(j, from, to - from) {
                         skipped += 1;
                     } else {
-                        dirty_spans.push((shadow.clone(), from, to));
+                        front_dirty.push((shadow.clone(), from, to));
                     }
                 }
             });
@@ -717,35 +728,40 @@ impl Batch {
                     continue;
                 };
                 ahead.insert(key, (from, to));
-                dirty_spans.push((copy_spans[idx].0.clone(), from, to));
+                front_dirty.push((copy_spans[idx].0.clone(), from, to));
             }
         }
-        let spans = dirty_spans;
-        if spans.is_empty() && due.is_empty() {
+        if front_dirty.is_empty() && front_due.is_empty() {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
         }
-        let ask_ahead_needed = spans.len() > 1 && !crate::watch::is_kept();
+        let ask_ahead_needed = front_dirty.len() > 1 && !crate::watch::is_kept();
         if ask_ahead_needed {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let ranges: Vec<(usize, usize)> = front_dirty
+                .iter()
+                .filter(|r| r.0.asked_ahead())
+                .map(|r| (r.1, r.2))
+                .collect();
             crate::watch::ask_ahead(&ranges);
         }
-        let mut spans = spans;
-        let inline_small = prefilter && due.is_empty() && {
-            if spans.len() < 4 {
+        let inline_small = prefilter && front_due.is_empty() && {
+            if front_dirty.len() < 4 {
                 true
-            } else if spans.len() <= 16 {
-                let total_bytes: usize = spans.iter().map(|s| s.2 - s.1).sum();
+            } else if front_dirty.len() <= 16 {
+                let total_bytes: usize = front_dirty.iter().map(|s| s.2 - s.1).sum();
                 total_bytes < (128 << 10)
             } else {
                 false
             }
         };
         if inline_small {
-            for (shadow, from, to) in &spans {
+            for (shadow, from, to) in front_dirty.iter() {
                 Self::update(shadow, *from, *to);
             }
+            front_dirty.clear();
         } else {
+            let mut spans = std::mem::take(front_dirty);
+            let mut due = std::mem::take(front_due);
             FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
             if prefilter && spans.len() >= 4 {
                 // LPT scheduling: start largest dirty buffer refreshes first so

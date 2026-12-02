@@ -210,6 +210,54 @@ pub(super) fn apply_queue_op(textures: &mut TextureQueue, op: QueueOp) {
     }
 }
 
+/// Collapses redundant per-slot deferred queue mutations before replaying them
+/// under `TextureQueue`'s lock, preserving exact `seen` and `TableRemove`
+/// semantics while eliminating repeated `BTreeSet` churn on hot slots.
+pub(super) fn coalesce_queue_ops(ops: Vec<QueueOp>) -> Vec<QueueOp> {
+    if ops.len() < 16 {
+        return ops;
+    }
+    let mut keep = vec![true; ops.len()];
+    let mut last_by_slot: std::collections::HashMap<u32, usize, std::hash::BuildHasherDefault<SlotHash>> =
+        std::collections::HashMap::with_capacity_and_hasher(ops.len(), Default::default());
+    for (i, &op) in ops.iter().enumerate() {
+        let index = match op {
+            QueueOp::Written { index, .. } | QueueOp::Remove(index) | QueueOp::TableRemove { index, .. } => index,
+        };
+        if let Some(&prev_i) = last_by_slot.get(&index) {
+            match (ops[prev_i], op) {
+                // Overwriting write or removal supersedes any prior Written/Remove.
+                (QueueOp::Written { .. } | QueueOp::Remove(_), QueueOp::Written { seen: false, .. }) => {
+                    keep[prev_i] = false;
+                    last_by_slot.insert(index, i);
+                }
+                (QueueOp::Written { .. }, QueueOp::Remove(_)) => {
+                    keep[prev_i] = false;
+                    last_by_slot.insert(index, i);
+                }
+                // Duplicate Remove is a no-op.
+                (QueueOp::Remove(_), QueueOp::Remove(_)) => {
+                    keep[i] = false;
+                }
+                // `seen: true` after a queued `Written` is a no-op (keeps existing).
+                (QueueOp::Written { .. }, QueueOp::Written { seen: true, .. }) => {
+                    keep[i] = false;
+                }
+                // Leave `TableRemove` transitions intact so `TABLED_WRITES` counters match.
+                _ => {
+                    last_by_slot.insert(index, i);
+                }
+            }
+        } else {
+            last_by_slot.insert(index, i);
+        }
+    }
+    ops.into_iter()
+        .zip(keep)
+        .filter_map(|(op, k)| k.then_some(op))
+        .collect()
+}
+
 pub(super) fn apply_queue_ops(textures: &mut TextureQueue, ops: impl IntoIterator<Item = QueueOp>) {
     for op in ops {
         apply_queue_op(textures, op);
@@ -809,7 +857,7 @@ impl HostHeap {
             self.pending_queue_nonempty.store(false, std::sync::atomic::Ordering::Release);
             std::mem::take(&mut *pending)
         };
-        apply_queue_ops(textures, ops);
+        apply_queue_ops(textures, coalesce_queue_ops(ops));
     }
 
     #[inline]
@@ -1537,6 +1585,39 @@ mod tests {
                 "mismatch at frame={frame}"
             );
         }
+    }
+
+    #[test]
+    fn phase_m1_coalesce_queue_ops_matches_uncoalesced_replay() {
+        let mut ops = Vec::new();
+        for i in 0..8u32 {
+            ops.push(QueueOp::Written { index: i, frame: 1, due: 1, seen: false });
+            ops.push(QueueOp::Written { index: i, frame: 2, due: 2, seen: true });
+            ops.push(QueueOp::Written { index: i, frame: 3, due: 3, seen: false });
+        }
+        ops.push(QueueOp::Remove(0));
+        ops.push(QueueOp::Remove(0));
+        ops.push(QueueOp::Remove(1));
+        ops.push(QueueOp::Written { index: 1, frame: 4, due: 4, seen: false });
+        ops.push(QueueOp::TableRemove { index: 2, reread: false });
+        ops.push(QueueOp::Written { index: 3, frame: 5, due: 9, seen: true });
+
+        let coalesced = coalesce_queue_ops(ops.clone());
+        assert!(coalesced.len() < ops.len(), "should collapse redundant ops");
+
+        let mut q_raw = TextureQueue::default();
+        let mut q_opt = TextureQueue::default();
+        apply_queue_ops(&mut q_raw, ops);
+        apply_queue_ops(&mut q_opt, coalesced);
+
+        assert_eq!(q_raw.slots.len(), q_opt.slots.len());
+        for (&idx, w_raw) in &q_raw.slots {
+            let w_opt = q_opt.slots.get(&idx).expect("missing slot after coalesce");
+            assert_eq!(w_raw.due, w_opt.due, "due mismatch slot={idx}");
+            assert_eq!(w_raw.written, w_opt.written, "written mismatch slot={idx}");
+            assert_eq!(w_raw.looks, w_opt.looks, "looks mismatch slot={idx}");
+        }
+        assert_eq!(q_raw.due_and_census(10).1, q_opt.due_and_census(10).1);
     }
 }
 

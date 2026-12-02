@@ -37,6 +37,14 @@ unsafe impl Send for CardWork {}
 
 pub(super) static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
+/// Whether `relay_land` batches `release_tables` across all landed flights
+/// under a single `SHADER_HEAPS` + `HostHeap` lock cycle
+/// (`VICTORY_LAND_BATCH_RELEASE=0` restores per-list release).
+fn land_batch_release() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BATCH_RELEASE").is_none_or(|v| v != "0"))
+}
+
 /// The compare of a declared range of a copy in the card's memory with
 /// its bytes from before, one group per 64 KiB piece (cut at multiples of
 /// 64 KiB of title memory, as `Shadow::card_piece` cuts them): `differs`
@@ -1260,8 +1268,10 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
+        let batch_release = land_batch_release();
         let mut last = 0;
         let mut landed = Vec::new();
+        let mut all_dynamic: Vec<(usize, u64, u32, u32)> = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
@@ -1276,8 +1286,14 @@ impl Host {
                     if let Some(own) = flight.own {
                         own.landed();
                     }
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
+                    if batch_release {
+                        for detached in &mut flight.lists {
+                            detached.take_tables_done(&mut all_dynamic);
+                        }
+                    } else {
+                        for detached in &mut flight.lists {
+                            detached.release_tables();
+                        }
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -1291,6 +1307,10 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        if !all_dynamic.is_empty() {
+            crate::descriptor::release_dynamic_batch(&all_dynamic);
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);

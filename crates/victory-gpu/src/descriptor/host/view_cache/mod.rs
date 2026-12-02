@@ -61,17 +61,57 @@ impl std::hash::Hash for ListViewKey {
     }
 }
 
-/// `[hits, misses, buf_gen_flushes, tex_gen_flushes, buf_cap_rotates, tex_cap_rotates, l1_hits]`
+/// `[hits, misses, buf_gen_flushes, tex_gen_flushes, buf_cap_rotates, tex_cap_rotates, l1_hits,
+///   miss_buf_placed, miss_buf_obj, miss_tex_placed, miss_tex_obj]`
 /// since the last stats line.
-pub(super) static LIST_VIEW_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(super) static LIST_VIEW_STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Whether expanded `SharedViewPool` shard capacities and `ThreadViewL1`
+/// set count are enabled (`VICTORY_VIEW_CACHE_LARGE=1` opt-in; default `0`
+/// keeps L1 + shard HashMaps compact for 12 MiB L3 CPUs such as i7-8700).
+#[inline]
+pub(super) fn view_cache_large() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_CACHE_LARGE").is_some_and(|v| v == "1"))
+}
+
+/// Invalidates only cached buffer views overlapping `[start, end)` in
+/// [`SharedViewPool`] (and any thread-local L1 caches via per-entry
+/// `entry_stale`), avoiding global `BUFFER_VIEWS_GEN` / `L1_EPOCH` wipes
+/// when a newly registered buffer overlaps an enclosing buffer or loose window.
+/// Returns `true` if handled in place, or `false` if legacy per-thread caches
+/// are active and the caller should fall back to `bump_buffer_views_gen()`.
+pub(crate) fn invalidate_buffer_range(start: u64, end: u64) -> bool {
+    if !list_views() {
+        return true;
+    }
+    if !(list_views_persist() && shared_list_views()) {
+        return false;
+    }
+    if let Some(pool) = SharedViewPool::try_global() {
+        pool.invalidate_buffer_range(start, end);
+    }
+    true
+}
 
 /// Logs and resets `ListViews` / `SharedViewPool` cache hit/miss/flush stats per frame.
 pub(crate) fn list_views_stats_line(frames: f64) {
     if !list_views() {
         return;
     }
-    let [hits, misses, bgen, tgen, bcap, tcap, l1_hits] =
-        [0, 1, 2, 3, 4, 5, 6].map(|i| LIST_VIEW_STATS[i].swap(0, Ordering::Relaxed));
+    let [
+        hits,
+        misses,
+        bgen,
+        tgen,
+        bcap,
+        tcap,
+        l1_hits,
+        m_bp,
+        m_bo,
+        m_tp,
+        m_to,
+    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|i| LIST_VIEW_STATS[i].swap(0, Ordering::Relaxed));
     let twins_copied = TWINS_COPIED.swap(0, Ordering::Relaxed);
     let total = hits + misses;
     if total == 0 && twins_copied == 0 {
@@ -88,12 +128,16 @@ pub(crate) fn list_views_stats_line(frames: f64) {
         0.0
     };
     tracing::info!(
-        "ListViews cache per frame (persist={}, shared={}): {:.0} hits ({:.0} L1, {l1_pct:.1}%), {:.0} misses ({pct:.1}% hit rate), {:.1} buffer flushes ({:.1} gen, {:.1} cap), {:.1} texture flushes ({:.1} gen, {:.1} cap), {:.0} raw twins copied",
+        "ListViews cache per frame (persist={}, shared={}): {:.0} hits ({:.0} L1, {l1_pct:.1}%), {:.0} misses ({pct:.1}% hit rate; placed_buf={:.0}, obj_buf={:.0}, placed_tex={:.0}, obj_tex={:.0}), {:.1} buffer flushes ({:.1} gen, {:.1} cap), {:.1} texture flushes ({:.1} gen, {:.1} cap), {:.0} raw twins copied",
         u8::from(list_views_persist()),
         u8::from(shared_list_views()),
         hits as f64 / frames,
         l1_hits as f64 / frames,
         misses as f64 / frames,
+        m_bp as f64 / frames,
+        m_bo as f64 / frames,
+        m_tp as f64 / frames,
+        m_to as f64 / frames,
         (bgen + bcap) as f64 / frames,
         bgen as f64 / frames,
         bcap as f64 / frames,

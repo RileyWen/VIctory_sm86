@@ -177,12 +177,22 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            // Cache the `[u32; 3]` records once in a thread-local buffer so
+            // the descriptor copy loop below does not re-read title memory.
+            thread_local! {
+                static WORDS_SCRATCH: std::cell::Cell<Vec<[u32; 3]>> = const { std::cell::Cell::new(Vec::new()) };
+            }
+            let mut words_buf = WORDS_SCRATCH.take();
+            words_buf.clear();
+            words_buf.reserve(n as usize);
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    words_buf.push(w);
+                    h.add(w);
                 }
                 (table, n, h.0)
             };
@@ -200,6 +210,7 @@ impl State {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
+                    WORDS_SCRATCH.set(words_buf);
                     SELECTED_SCRATCH.set(selected);
                     made.push((slot, first * 32));
                     continue;
@@ -237,6 +248,7 @@ impl State {
                         known.ready.push((reader, depth));
                     }
                 }
+                WORDS_SCRATCH.set(words_buf);
                 SELECTED_SCRATCH.set(selected);
                 made.push((slot, first * 32));
                 continue;
@@ -244,6 +256,7 @@ impl State {
             let Some(first) = host.dynamic_or_recover(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
+                WORDS_SCRATCH.set(words_buf);
                 SELECTED_SCRATCH.set(selected);
                 made.push((slot, u32::MAX));
                 continue;
@@ -282,9 +295,11 @@ impl State {
                 // A view this list has made before: its descriptor copied in
                 // one batch at table end, and nothing more if nothing changed
                 // in the list since.
+                let cached_words = words_buf[k as usize];
                 if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                    && crate::descriptor::is_view_record(cached_words)
                 {
+                    let words = cached_words;
                     let used_kind = group.entry(k).map(|u| u.kind);
                     let in_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
                     let tested = TESTED_DEPTH.get();
@@ -342,7 +357,7 @@ impl State {
                     }
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                match crate::descriptor::view_from_words(cached_words) {
                     Some(View::Constant(address, size)) => {
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at_into(index, &buffer, gpu, size, &mut batch);
@@ -388,6 +403,7 @@ impl State {
             }
             host.flush_table_batch(&mut batch);
             batch.give_back();
+            WORDS_SCRATCH.set(words_buf);
             SELECTED_SCRATCH.set(selected);
             made.push((slot, first * 32));
         }

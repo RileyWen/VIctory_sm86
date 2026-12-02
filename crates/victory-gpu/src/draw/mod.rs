@@ -359,6 +359,27 @@ impl State {
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
+
+    /// Like [`State::tables_done`], but appends this list's dynamic slot ranges
+    /// into `out` so a landing batch can release many lists under a single
+    /// `SHADER_HEAPS` + `HostHeap` lock cycle.
+    pub(crate) fn take_tables_done(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        if self.tables_gone && self.dynamic.is_empty() {
+            return;
+        }
+        if self.tables_gone {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+        }
+        if !self.dynamic.is_empty() {
+            out.append(&mut self.dynamic);
+        }
+        self.fresh_tables.clear();
+        self.recording = 0;
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = true;
+    }
 }
 
 /// An experiment on the title's scissor rectangles (`VICTORY_SCISSOR_TEST=full`):
