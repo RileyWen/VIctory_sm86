@@ -55,8 +55,8 @@ pub(crate) use texture_queue::{
 };
 use texture_queue::*;
 pub(crate) use view_cache::{
-    ListViewMode, Listed, invalidate_buffer_range, list_view_mode, list_views_stats_line,
-    note_listed, sweep_shared_views,
+    ListViewMode, Listed, ReadableInfo, invalidate_buffer_range, list_view_mode,
+    list_views_stats_line, note_listed, sweep_shared_views,
 };
 use view_cache::*;
 #[cfg(feature = "diagnostics")]
@@ -1339,8 +1339,9 @@ impl HostHeap {
     }
 
     /// As [`HostHeap::make_listed`], queueing descriptor copies and retired
-    /// resources into `batch`, and optionally cloning the cached [`View`]
-    /// within the same thread-local lookup when `need_view` returns true.
+    /// resources into `batch`, and optionally returning pre-resolved
+    /// [`ReadableInfo`] within the same thread-local lookup when `need_view`
+    /// returns true (avoiding `View::clone()` and global shadow/resource locks).
     pub(crate) fn make_listed_into(
         &self,
         recording: u64,
@@ -1348,7 +1349,7 @@ impl HostHeap {
         index: u32,
         need_view: impl FnOnce(Listed) -> bool,
         batch: &mut TableBatch,
-    ) -> Option<(Listed, Option<View>)> {
+    ) -> Option<(Listed, Option<ReadableInfo>)> {
         if self.sampler {
             return None;
         }
@@ -1387,7 +1388,7 @@ impl HostHeap {
                         batch.twin_srcs.push(entry.slot_twin);
                         self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                     } else {
-                        self.clear_twin(index);
+                        self.clear_twin_into(index, batch);
                     }
                     self.write_stride(index, entry.stride_word);
                     self.write_tag_base(index, entry.tag_info);
@@ -1396,9 +1397,9 @@ impl HostHeap {
                     {
                         batch.retired.push(old);
                     }
-                    let view = need_view.take().expect("need_view once")(listed)
-                        .then(|| entry.view.clone());
-                    Some((listed, view))
+                    let info = need_view.take().expect("need_view once")(listed)
+                        .then(|| entry.readable.clone());
+                    Some((listed, info))
                 });
                 if let Some(hit) = l1_res {
                     return Some(hit);
@@ -1429,7 +1430,7 @@ impl HostHeap {
                 batch.twin_srcs.push(entry.slot_twin);
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
-                self.clear_twin(index);
+                self.clear_twin_into(index, batch);
             }
             self.write_stride(index, entry.stride_word);
             self.write_tag_base(index, entry.tag_info);
@@ -1438,14 +1439,14 @@ impl HostHeap {
             {
                 batch.retired.push(old);
             }
-            let view = need_view.take().expect("need_view once")(listed)
-                .then(|| entry.view.clone());
+            let info = need_view.take().expect("need_view once")(listed)
+                .then(|| entry.readable.clone());
             if use_l1 {
                 THREAD_VIEW_L1.with(|cell| {
                     cell.borrow_mut().insert_entry(key, recording, entry, listed);
                 });
             }
-            return Some((listed, view));
+            return Some((listed, info));
         }
         let persist = mode == ListViewMode::PerThreadPersist;
         LIST_VIEWS.with(|views| {
@@ -1577,8 +1578,8 @@ impl HostHeap {
             if let Some(old) = self.replace_kept_ref(index, made.kept.as_ref()) {
                 batch.retired.push(old);
             }
-            let view = need_view(made.listed).then(|| made.view.clone());
-            Some((made.listed, view))
+            let info = need_view(made.listed).then(|| ReadableInfo::resolve(&made.view));
+            Some((made.listed, info))
         })
     }
 
@@ -1659,11 +1660,50 @@ impl HostHeap {
         }
     }
 
-    /// As [`HostHeap::make_null`], deferring replaced COM resource retirement
-    /// into `batch`.
+    /// As [`HostHeap::make_null`], queueing the null descriptor copy, twin
+    /// clear, and replaced COM resource retirement into `batch`.
     pub(crate) fn make_null_into(&self, index: u32, batch: &mut TableBatch) {
+        if !self.sampler
+            && let Some(src) = null_descriptor_handle(1)
+        {
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            batch.dsts.push(self.cpu(index));
+            batch.srcs.push(src);
+            self.write_stride(index, 0);
+            self.write_tag_base(index, [0, 0]);
+            self.clear_twin_into(index, batch);
+            if !self.slot_kept_matches(index, 0)
+                && let Some(old) = self.replace_kept(index, None)
+            {
+                batch.retired.push(old);
+            }
+            return;
+        }
         if let Some(old) = self.make_null_inner(index) {
             batch.retired.push(old);
+        }
+    }
+
+    /// As [`HostHeap::clear_twin`], queueing the null raw-twin copy into `batch`.
+    #[inline]
+    fn clear_twin_into(&self, index: u32, batch: &mut TableBatch) {
+        if let Some(made) = self.twins.get(index as usize)
+            && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(src) = null_descriptor_handle(0) {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get((self.raw + index) as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                batch.twin_dsts.push(self.cpu(self.raw + index));
+                batch.twin_srcs.push(src);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -1917,10 +1957,81 @@ impl HostHeap {
         }
     }
 
-    /// As [`HostHeap::constant_at`], deferring replaced COM resource retirement
-    /// into `batch` (or `retired` vec).
-    pub(crate) fn constant_at_into(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, batch: &mut TableBatch) {
-        if let Some(old) = self.constant_at_inner(index, buffer, None, gpu, size) {
+    /// Writes a CBV directly into dynamic slot `index` (`index >= self.count`)
+    /// with zero staging heap and zero `CopyDescriptors` double-copy: dynamic
+    /// slots belong exclusively to the open recording list until submission,
+    /// so no GPU reader can observe a torn descriptor write. Falls back to
+    /// [`HostHeap::constant_at_inner`] for title-visible slots (`index < self.count`).
+    pub(crate) fn constant_at_batched(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: Option<u64>,
+        gpu: u64,
+        size: u32,
+        batch: &mut TableBatch,
+    ) {
+        if self.sampler || index < self.count {
+            if let Some(old) = self.constant_at_inner(index, buffer, buffer_gpu, gpu, size) {
+                batch.retired.push(old);
+            }
+            return;
+        }
+        let Some(host) = host() else {
+            return;
+        };
+        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let bytes = constant_bytes(size);
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: bytes,
+        };
+        // SAFETY: dynamic slot `index >= self.count` exclusively owned by this
+        // unsubmitted recording list; valid GPU address.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(index as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        if (index as usize) < self.twins.len() && bytes > 0 {
+            // SAFETY: live buffer holding `[gpu, gpu + bytes)`.
+            let base = buffer_gpu.unwrap_or_else(|| unsafe { buffer.GetGPUVirtualAddress() });
+            let first = (gpu - base) / 4;
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: first,
+                        NumElements: bytes / 4,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: dynamic raw-twin slot exclusively owned by this recording list.
+            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), self.cpu(self.raw + index)) };
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get((self.raw + index) as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.clear_twin_into(index, batch);
+        }
+        self.write_stride(index, 0);
+        self.write_tag_base(index, [0, 0]);
+        let new_raw = if holds {
+            use windows::core::Interface;
+            Interface::as_raw(buffer) as usize
+        } else {
+            0
+        };
+        if !self.slot_kept_matches(index, new_raw)
+            && let Some(old) = self.replace_kept_ref(index, holds.then_some(buffer))
+        {
             batch.retired.push(old);
         }
     }
@@ -2103,6 +2214,19 @@ impl HostHeap {
         out
     }
 
+    /// Fast lock-free check whether host slot `index` already mirrors the
+    /// validated title record `words` (and has not been rewritten or cleared).
+    #[inline]
+    pub(crate) fn quick_matches(&self, index: u32, words: [u32; 3]) -> bool {
+        if words[0] != VIEW_TAG || !quick_mirror() {
+            return false;
+        }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        self.quick
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
@@ -2122,11 +2246,36 @@ impl HostHeap {
             }
             return None;
         }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        self.mirror_words(index, handle, words, for_draw)
+    }
+
+    /// Like [`HostHeap::mirror`], consuming already-validated `words` read from
+    /// `handle` so callers avoid double-read TOCTOU races.
+    pub(crate) fn mirror_words(
+        &self,
+        index: u32,
+        handle: u64,
+        words: [u32; 3],
+        for_draw: bool,
+    ) -> Option<View> {
+        if index >= self.count {
+            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+                tracing::warn!(
+                    index,
+                    count = self.count,
+                    for_draw,
+                    "title slot past the host heap"
+                );
+            }
+            return None;
+        }
         if let Some(pool) = &self.sampler_pool {
             pool.note_title_write(index);
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = words;
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         // Made from this record, and nothing has changed it: most of the

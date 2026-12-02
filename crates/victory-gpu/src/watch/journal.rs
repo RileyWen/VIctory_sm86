@@ -347,6 +347,10 @@ thread_local! {
 }
 
 /// The pages of `[first, last)` the kernel says were written since it was
+/// Phase A X-ray: `[0]=ask_once_calls, [1]=ask_once_groups, [2]=gww_calls, [3]=gww_ns, [4]=gww_dirty_4k`.
+pub(crate) static XRAY_KERNEL: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 pub(super) fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
@@ -358,7 +362,6 @@ pub(super) fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u1
         found.resize(count, 0);
     }
     let mut granularity = 0;
-    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the answer buffer holds `count` entries.
     let failed = unsafe {
@@ -371,10 +374,16 @@ pub(super) fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u1
             &mut granularity,
         )
     } != 0;
+    let elapsed_ns = started.elapsed().as_nanos() as u64;
+    XRAY_KERNEL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    XRAY_KERNEL[3].fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+    if !failed {
+        XRAY_KERNEL[4].fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     {
         tally(10, u64::from(failed));
-        tally(11, started.elapsed().as_nanos() as u64);
+        tally(11, elapsed_ns);
     }
     if failed {
         FOUND.set(found);
@@ -385,8 +394,8 @@ pub(super) fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u1
         tally(12, count as u64);
         use crate::copystat::{C, add};
         add(C::Watches, 1);
-        add(C::WatchUs, started.elapsed().as_micros() as u64);
-        slow(started.elapsed().as_micros() as u64);
+        add(C::WatchUs, elapsed_ns / 1000);
+        slow(elapsed_ns / 1000);
         tally(0, 1);
         tally(1, ((last - first) * (PAGE >> 10)) as u64);
     }
@@ -702,6 +711,7 @@ pub(super) fn group_disjoint_pieces_with_gap(pieces: &[(usize, usize)], gap: usi
     groups
 }
 
+#[cfg(test)]
 pub(super) fn group_disjoint_pieces_into(
     pieces: &[(usize, usize)],
     gap: usize,
@@ -712,6 +722,10 @@ pub(super) fn group_disjoint_pieces_into(
     });
 }
 
+/// Maximum span (256 MiB) for coalescing disjoint pieces across gaps > `AHEAD_GAP`
+/// inside the same verified contiguous `MEM_PRIVATE + MEM_COMMIT` region.
+pub(super) const WIDE_REGION_MAX: usize = (256 << 20) / PAGE;
+
 pub(super) fn group_disjoint_pieces_with_regions(
     pieces: &[(usize, usize)],
     gap: usize,
@@ -719,18 +733,27 @@ pub(super) fn group_disjoint_pieces_with_regions(
     groups: &mut Vec<(usize, usize)>,
 ) {
     groups.clear();
+    let wide_on = regions::watch_region_wide_on();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + gap
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-            && cache.is_none_or(|c| c.can_merge(first, pieces[k].0))
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
+        while k < pieces.len() {
+            let span_end = last.max(pieces[k].1);
+            let within_gap = pieces[k].0 <= last + gap && span_end - first <= AHEAD_MAX;
+            let same_verified = wide_on
+                && span_end - first <= WIDE_REGION_MAX
+                && cache.is_some_and(|c| {
+                    c.same_verified_region(first, pieces[k].0)
+                        && c.same_verified_region(first, span_end.saturating_sub(1))
+                });
+            if same_verified || (within_gap && cache.is_none_or(|c| c.can_merge(first, pieces[k].0))) {
+                last = span_end;
+                k += 1;
+            } else {
+                break;
+            }
         }
         groups.push((i, k));
         i = k;
@@ -746,6 +769,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    XRAY_KERNEL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ask_once_end();
     type AskSlots = Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>>;
     thread_local! {
@@ -777,7 +801,17 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
-    group_disjoint_pieces_into(&pieces, ahead_gap(), &mut groups);
+    regions::with_regions(|cache| {
+        if let Some(c) = cache {
+            pieces.retain(|&(s, e)| !c.is_unwatchable_span(s, e));
+        }
+        group_disjoint_pieces_with_regions(&pieces, ahead_gap(), cache, &mut groups);
+    });
+    if pieces.is_empty() {
+        ASK_SCRATCH.set((pieces, groups, ahead, written, slots_buf));
+        return;
+    }
+    XRAY_KERNEL[1].fetch_add(groups.len() as u64, std::sync::atomic::Ordering::Relaxed);
 
     ahead.clear();
     written.clear();
@@ -908,14 +942,16 @@ pub(super) fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usi
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if let Some(pages) = kernel_written(first, last) {
+        regions::note_watched_span(first, last);
         written.extend(pages);
         asked.push((first, last));
         return;
     }
-    regions::note_failed_span(first, last);
     if pieces.len() == 1 {
+        regions::note_unwatchable_span(first, last);
         return;
     }
+    regions::note_failed_span(first, last);
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run_all(a, asked, written);
     ask_run_all(b, asked, written);
@@ -989,11 +1025,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand: the kernel would refuse.)
-    let refused = guarded && light() && PROTECTED.any(first, last);
+    // (View memory read-only by our hand, or cached unwatchable region: the kernel would refuse.)
+    let refused = guarded && ((light() && PROTECTED.any(first, last)) || regions::is_unwatchable_span(first, last));
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
+            if !refused {
+                regions::note_unwatchable_span(first, last);
+            }
             guards_asked = true;
             if !guarded {
                 return None;

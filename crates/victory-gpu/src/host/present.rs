@@ -180,6 +180,7 @@ pub(super) fn frame_times_line(intervals: &mut Vec<f32>) {
 pub(super) struct Meter {
     pub(super) since: std::time::Instant,
     pub(super) frames: u32,
+    pub(super) five_s_frames: u64,
     #[cfg(feature = "diagnostics")]
     pub(super) copy_stats_frames: u64,
     pub(super) drawn: u64,
@@ -198,6 +199,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            five_s_frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -223,6 +225,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.five_s_frames += 1;
         crate::descriptor::host::sweep_shared_views();
         #[cfg(feature = "diagnostics")]
         {
@@ -269,10 +272,23 @@ impl Meter {
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
         two_queues::line(frames);
-        #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        {
+            let submits = XRAY_SUBMITS[0].swap(0, Ordering::Relaxed) as f64 / frames;
+            let submit_lists = XRAY_SUBMITS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+            let ask_calls = crate::watch::XRAY_KERNEL[0].swap(0, Ordering::Relaxed) as f64 / frames;
+            let ask_groups = crate::watch::XRAY_KERNEL[1].swap(0, Ordering::Relaxed) as f64 / frames;
+            let gww_calls = crate::watch::XRAY_KERNEL[2].swap(0, Ordering::Relaxed) as f64 / frames;
+            let gww_ms = crate::watch::XRAY_KERNEL[3].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            let gww_dirty = crate::watch::XRAY_KERNEL[4].swap(0, Ordering::Relaxed) as f64 / frames;
+            let vp_calls = crate::watch::XRAY_PROTECT[0].swap(0, Ordering::Relaxed) as f64 / frames;
+            let vp_ms = crate::watch::XRAY_PROTECT[1].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            tracing::info!(
+                "UMA kernel per frame: submits={submits:.1} ({submit_lists:.1} lists), ask_once={ask_calls:.1} ({ask_groups:.1} groups), GetWriteWatch={gww_calls:.1} ({gww_ms:.2} ms, {gww_dirty:.0} dirty 4K), VirtualProtect={vp_calls:.1} ({vp_ms:.2} ms)"
+            );
+        }
         fresh_open_line(frames);
         crate::descriptor::host::list_views_stats_line(frames);
         write_tag::log_stats(frames);
@@ -349,6 +365,10 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let five_s_frames = std::mem::take(&mut self.five_s_frames).max(1) as f64;
+            if crate::shadow::xray_uma() {
+                crate::shadow::xray_top_buffers_line(five_s_frames);
+            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

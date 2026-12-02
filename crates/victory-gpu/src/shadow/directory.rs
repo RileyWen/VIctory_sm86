@@ -233,6 +233,8 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             && crate::descriptor::host::invalidate_buffer_range(start, end))
         {
             bump_buffer_views_gen();
+        } else {
+            STALE_BUFFER_EVENTS.fetch_add(1, Ordering::Release);
         }
     }
 }

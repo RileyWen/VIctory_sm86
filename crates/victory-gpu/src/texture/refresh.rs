@@ -228,13 +228,32 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
+            // Blind re-hash cadence for guarded textures that saw no write fault
+            // (`VICTORY_TEXTURE_BLIND_HASH_EVERY`; default 32 frames; dynamic
+            // blind-written textures are still caught in the initial hot window
+            // and promoted to per-frame checks via `hot_textures()`).
+            // When `VICTORY_TEX_PUBLISHED_SKIP=1` (default ON), textures whose
+            // entire range is `PUBLISHED` (every alias view hardware read-only
+            // guarded, no `MANY_VIEWS` overflow or `BESIDE` writes) skip blind
+            // hashing altogether (Zero-Read, zero stale latency).
+            static HASH_EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let hash_every = *HASH_EVERY.get_or_init(|| {
+                std::env::var("VICTORY_TEXTURE_BLIND_HASH_EVERY")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(8)
+                    .max(1)
+            });
+            static PUB_SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let pub_skip = *PUB_SKIP.get_or_init(|| {
+                std::env::var_os("VICTORY_TEX_PUBLISHED_SKIP").is_some_and(|v| v == "1")
+            });
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(hash_every);
             // A texture starts with a short probe window (`initial_hot_frames`,
             // default 4): dynamic textures written blindly are caught immediately
             // and promoted to the full `HOT_FRAMES` (64), while static streamed
@@ -243,7 +262,11 @@ impl Staging {
                 last.hot_until = frame + initial_hot_frames();
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            if !exact
+                && unwritten
+                && !hot
+                && (!turn || (pub_skip && crate::watch::range_published(start, start + size)))
+            {
                 return 0;
             }
             blind = unwritten;

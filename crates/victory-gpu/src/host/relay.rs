@@ -737,23 +737,104 @@ pub(crate) fn joins() -> (usize, usize) {
 pub(super) fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
+    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(96).max(1)));
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
-        return (if on { 8 } else { 1 }, lists);
+        return (if on { 16 } else { 1 }, lists);
     }
     (parts, lists)
+}
+
+/// Whether `joinable` allows a following submission containing `Step::Copy`
+/// to coalesce when every copy destination is disjoint from all ranges touched
+/// by `ahead` and lies outside shader descriptor heaps (`VICTORY_JOIN_COPY_DISJOINT=1`
+/// opt-in; default off until physical-page disjointness is proven across alias VAs).
+fn join_copy_disjoint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPY_DISJOINT").is_some_and(|v| v == "1"))
+}
+
+/// Why [`joinable_check`] refused to coalesce `next` into `ahead`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinDeny {
+    /// `next` contains `Step::Run`, a shader-heap `Step::Copy`, or a `Step::Copy`
+    /// whose destination overlaps ranges touched by `ahead`.
+    CopyOrRun,
+    /// `next` reads title memory that `ahead`'s shaders, bottom-of-pipe writes,
+    /// or read-backs may write.
+    BlockedBy,
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
-        return false;
+pub(crate) fn joinable_check<'a>(
+    ahead: impl Iterator<Item = &'a HostList>,
+    next: &[&HostList],
+) -> Result<(), JoinDeny> {
+    let allow_disjoint_copy = join_copy_disjoint();
+    let mut copy_dsts: Vec<(usize, usize)> = Vec::new();
+    for l in next {
+        let deferred = l.deferred();
+        for step in &deferred.copies {
+            match *step {
+                Step::Run(_) => return Err(JoinDeny::CopyOrRun),
+                Step::Copy(dst, _, len) => {
+                    if !allow_disjoint_copy || crate::descriptor::in_shader_heap(dst, len) {
+                        return Err(JoinDeny::CopyOrRun);
+                    }
+                    if len > 0 {
+                        copy_dsts.push((dst, dst.saturating_add(len)));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    if !copy_dsts.is_empty() {
+        let mut copy_joined = Vec::new();
+        join_ranges(&mut copy_joined, copy_dsts);
+        for list in &ahead {
+            let deferred = list.deferred();
+            for step in &deferred.copies {
+                let conflict = match step {
+                    &Step::Refresh(_, at, len)
+                    | &Step::GpuWrite(_, at, len)
+                    | &Step::Fill(_, at, len, _) => touches(&copy_joined, at, at.saturating_add(len)),
+                    &Step::Copy(d, s, len) => {
+                        touches(&copy_joined, d, d.saturating_add(len))
+                            || touches(&copy_joined, s, s.saturating_add(len))
+                    }
+                    Step::Placed(p) => {
+                        touches(&copy_joined, p.dst, p.dst.saturating_add(p.len))
+                            || touches(&copy_joined, p.src, p.src.saturating_add(p.len))
+                    }
+                    Step::Texture(st) => {
+                        let (at, len) = st.memory();
+                        touches(&copy_joined, at, at.saturating_add(len))
+                    }
+                    &Step::Plane((at, len), _) => touches(&copy_joined, at, at.saturating_add(len)),
+                    Step::Run(_) | Step::Host(..) => true,
+                };
+                if conflict {
+                    return Err(JoinDeny::CopyOrRun);
+                }
+            }
+            if deferred
+                .writes
+                .iter()
+                .any(|&(at, _, bytes)| touches(&copy_joined, at, at.saturating_add(bytes)))
+                || deferred.backs.iter().any(|&(_, at, [row, rows, pitch])| {
+                    let len = rows.saturating_sub(1) * pitch + row;
+                    touches(&copy_joined, at, at.saturating_add(len))
+                })
+            {
+                return Err(JoinDeny::CopyOrRun);
+            }
+        }
+    }
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
     for list in &ahead {
         let deferred = list.deferred();
@@ -762,7 +843,11 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    if blocked_by(&joined, next, false).is_none() {
+        Ok(())
+    } else {
+        Err(JoinDeny::BlockedBy)
+    }
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.

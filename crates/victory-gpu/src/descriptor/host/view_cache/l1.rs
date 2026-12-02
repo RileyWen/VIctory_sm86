@@ -223,14 +223,15 @@ impl<E> ThreadViewL1<E> {
     }
 
     #[inline]
-    pub(crate) fn note_listed(&mut self, recording: u64, key: ListViewKey, listed: Listed) {
+    pub(crate) fn note_listed(&mut self, recording: u64, key: ListViewKey, listed: Listed) -> bool {
         let set = &mut self.sets[Self::set_index_with_mask(key, self.mask)];
         for slot in &mut set.ways {
             if slot.key == key && slot.recording == recording {
                 slot.listed = listed;
-                return;
+                return true;
             }
         }
+        false
     }
 }
 

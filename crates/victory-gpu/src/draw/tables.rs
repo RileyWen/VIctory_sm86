@@ -1,5 +1,10 @@
 use super::*;
 
+/// Phase D X-ray: nanoseconds & counts inside `State::tables()`.
+/// `[0]=direct_entry, [1]=hash_read, [2]=fresh_hit, [3]=miss_loop, [4]=flush_batch, [5]=cbv_slots(cnt)/listed_slots(ns)`.
+pub(crate) static TABLES_SPLIT_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static TABLES_SPLIT_CNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -107,6 +112,9 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let xray = crate::list::thin::xray_thin();
+        let mut local_ns = [0u64; 6];
+        let mut local_cnt = [0u64; 6];
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -123,10 +131,21 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+        if !plan.direct.is_empty() {
+            let t0 = xray.then(std::time::Instant::now);
+            let mut direct_ran = 0u64;
+            for &(g, e) in &plan.direct {
+                let group = &plan.groups[g];
+                if !selected_slot(&fresh, group.slot) {
+                    self.table_entry(list, &group.entries[e], compute);
+                    direct_ran += 1;
+                }
+            }
+            if let Some(t0) = t0
+                && direct_ran > 0
+            {
+                local_ns[0] += t0.elapsed().as_nanos() as u64;
+                local_cnt[0] += direct_ran;
             }
         }
         let mut made = Few::default();
@@ -185,6 +204,7 @@ impl State {
             let mut words_buf = WORDS_SCRATCH.take();
             words_buf.clear();
             words_buf.reserve(n as usize);
+            let t_hash = xray.then(std::time::Instant::now);
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -196,9 +216,22 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            if let Some(t_hash) = t_hash {
+                local_ns[1] += t_hash.elapsed().as_nanos() as u64;
+                local_cnt[1] += 1;
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let current_gens = view_validity_token();
+            if self
+                .fresh_tables
+                .get(&key)
+                .is_some_and(|known| known.gens != current_gens)
+            {
+                self.fresh_tables.remove(&key);
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                let t_hit = xray.then(std::time::Instant::now);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -213,30 +246,57 @@ impl State {
                     WORDS_SCRATCH.set(words_buf);
                     SELECTED_SCRATCH.set(selected);
                     made.push((slot, first * 32));
+                    if let Some(t_hit) = t_hit {
+                        local_ns[2] += t_hit.elapsed().as_nanos() as u64;
+                        local_cnt[2] += 1;
+                    }
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                    let k = (u.table_offset_dwords / 8) as usize;
+                    if let Some(Some((_, info))) = known.slots.get(k) {
+                        readable_fast(list, u.kind, info);
+                    } else if let Some(view) = words_buf
+                        .get(k)
+                        .copied()
+                        .and_then(crate::descriptor::view_from_words)
+                    {
+                        let info = crate::descriptor::host::ReadableInfo::resolve(&view);
+                        readable_fast(list, u.kind, &info);
+                        if let Some(slot_cache) = known.slots.get_mut(k) {
+                            *slot_cache = Some((view_kind(&view), info));
+                        }
                     }
                 }
                 for &k in &selected {
                     if group.entry(k).is_some() {
                         continue;
                     }
-                    let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
-                        && let Some(kind) = view_kind(&view)
+                    let ki = k as usize;
+                    if let Some(Some((kind, info))) = known.slots.get(ki) {
+                        if let Some(kind) = *kind {
+                            readable_fast(list, kind, info);
+                        }
+                    } else if let Some(view) = words_buf
+                        .get(ki)
+                        .copied()
+                        .and_then(crate::descriptor::view_from_words)
                     {
-                        readable(list, kind, &view);
+                        let kind = view_kind(&view);
+                        let info = crate::descriptor::host::ReadableInfo::resolve(&view);
+                        if let Some(kind) = kind {
+                            readable_fast(list, kind, &info);
+                        }
+                        if let Some(slot_cache) = known.slots.get_mut(ki) {
+                            *slot_cache = Some((kind, info));
+                        }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                if once {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     let epoch = list.epoch();
@@ -251,6 +311,10 @@ impl State {
                 WORDS_SCRATCH.set(words_buf);
                 SELECTED_SCRATCH.set(selected);
                 made.push((slot, first * 32));
+                if let Some(t_hit) = t_hit {
+                    local_ns[2] += t_hit.elapsed().as_nanos() as u64;
+                    local_cnt[2] += 1;
+                }
                 continue;
             }
             let Some(first) = host.dynamic_or_recover(n) else {
@@ -261,7 +325,8 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            let mut fresh_slots: Vec<Option<(Option<ResourceType>, crate::descriptor::host::ReadableInfo)>> =
+                vec![None; n as usize];
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -279,6 +344,7 @@ impl State {
                     }
                 }
             }
+            let t_miss = xray.then(std::time::Instant::now);
             let list_views = crate::descriptor::host::list_view_mode()
                 != crate::descriptor::host::ListViewMode::Off;
             if self.recording == 0 {
@@ -288,22 +354,54 @@ impl State {
             let recording = self.recording;
             let mut batch = crate::descriptor::host::TableBatch::take();
             let mut list_epoch = list.epoch();
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            thread_local! {
+                static CBV_DEFERS: std::cell::Cell<Vec<(usize, usize, usize, (usize, u32))>> =
+                    const { std::cell::Cell::new(Vec::new()) };
+            }
+            let mut cbv_defers = CBV_DEFERS.take();
+            cbv_defers.clear();
+            let (mut cbv_cnt, mut listed_cnt) = (0u64, 0u64);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let cached_words = words_buf[k as usize];
+                // Phase D Cut #1: O(1) CBV fast-path BEFORE `make_listed_into`.
+                // Previously `is_view_record` matched CBVs too, sending ~25k-40k
+                // CBVs/frame through ThreadViewL1 miss -> SharedViewPool RwLock ->
+                // 2x HashMap misses -> double `view_at()` decode!
+                if let Some((address, size)) = crate::descriptor::constant_from_words(cached_words) {
+                    cbv_cnt += 1;
+                    if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+                        host.constant_at_batched(index, &buffer, None, gpu, size, &mut batch);
+                        continue;
+                    }
+                    let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) else {
+                        host.make_null_into(index, &mut batch);
+                        continue;
+                    };
+                    cbv_defers.push((to as usize, address as usize, size as usize, (heap_ptr, index)));
+                    host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, &mut batch);
+                    continue;
+                }
+                // Fast null skip when slot does not even hold `VIEW_TAG`.
+                if !crate::descriptor::is_view_record(cached_words) {
+                    host.make_null_into(index, &mut batch);
+                    if group.entry(k).is_some() {
+                        once!(slot, "a table entry without a view");
+                    }
+                    continue;
+                }
                 // A view this list has made before: its descriptor copied in
                 // one batch at table end, and nothing more if nothing changed
                 // in the list since.
-                let cached_words = words_buf[k as usize];
-                if list_views
-                    && crate::descriptor::is_view_record(cached_words)
-                {
+                if list_views {
                     let words = cached_words;
                     let used_kind = group.entry(k).map(|u| u.kind);
                     let in_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
                     let tested = TESTED_DEPTH.get();
-                    if let Some((mut listed, maybe_view)) = host.make_listed_into(
+                    if let Some((mut listed, maybe_info)) = host.make_listed_into(
                         recording,
                         words,
                         index,
@@ -315,6 +413,7 @@ impl State {
                         },
                         &mut batch,
                     ) {
+                        listed_cnt += 1;
                         let kind = used_kind.or_else(|| in_selected.then_some(listed.kind).flatten());
                         let was = (listed.ready, listed.tabled);
                         if let Some(kind) = kind {
@@ -322,16 +421,17 @@ impl State {
                                 if listed.ready.2 {
                                     TESTED_DEPTH.set((tested.0, true));
                                 }
-                            } else if let Some(view) = maybe_view {
+                            } else if let Some(info) = maybe_info {
                                 let _ = crate::residency::take_staging_deferred();
                                 TESTED_DEPTH.set((tested.0, false));
-                                readable(list, kind, &view);
+                                readable_fast(list, kind, &info);
                                 list_epoch = list.epoch();
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                 if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
                                     listed.ready = (list_epoch, tested.0, depth);
                                 }
+                                fresh_slots[k as usize] = Some((listed.kind, info));
                             }
                         }
                         // (Told once per record and recording; with
@@ -359,31 +459,29 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view_from_words(cached_words) {
                     Some(View::Constant(address, size)) => {
+                        cbv_cnt += 1;
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
-                            host.constant_at_into(index, &buffer, gpu, size, &mut batch);
+                            host.constant_at_batched(index, &buffer, None, gpu, size, &mut batch);
                             continue;
                         }
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) else {
                             host.make_null_into(index, &mut batch);
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at_into(index, &buffer, gpu, size, &mut batch);
+                        cbv_defers.push((to as usize, address as usize, size as usize, (heap_ptr, index)));
+                        host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, &mut batch);
                     }
                     Some(view) => {
                         host.make_at_into(index, &view, &mut batch);
+                        let vkind = view_kind(&view);
                         let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                            selected.binary_search(&k).ok().and_then(|_| vkind)
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            let info = crate::descriptor::host::ReadableInfo::resolve(&view);
+                            readable_fast(list, kind, &info);
+                            fresh_slots[k as usize] = Some((vkind, info));
                         }
-                        // The title's slot is a table's: out of the queue
-                        // of textures picked by index if the draw read it
-                        // (its texture is up to date now), and made in
-                        // place as the texture pass would have made it,
-                        // for a shader that picks it by index all the same.
                         if let Some(title) = title_first
                             && crate::descriptor::host::is_texture_view(&view)
                         {
@@ -401,11 +499,48 @@ impl State {
                     }
                 }
             }
+            self.fresh_tables.insert(
+                key,
+                FreshTable {
+                    first,
+                    gens: current_gens,
+                    epoch: 0,
+                    ready: Vec::new(),
+                    slots: fresh_slots,
+                },
+            );
+            if !cbv_defers.is_empty() {
+                list.defer_constants_batch(&cbv_defers);
+            }
+            CBV_DEFERS.set(cbv_defers);
+            if let Some(t_miss) = t_miss {
+                local_ns[3] += t_miss.elapsed().as_nanos() as u64;
+                local_cnt[3] += 1;
+                local_cnt[5] += cbv_cnt;
+                local_ns[5] += listed_cnt;
+            }
+            let t_fl = xray.then(std::time::Instant::now);
             host.flush_table_batch(&mut batch);
             batch.give_back();
+            if let Some(t_fl) = t_fl {
+                local_ns[4] += t_fl.elapsed().as_nanos() as u64;
+                local_cnt[4] += 1;
+            }
             WORDS_SCRATCH.set(words_buf);
             SELECTED_SCRATCH.set(selected);
             made.push((slot, first * 32));
+        }
+        if xray {
+            for i in 0..5 {
+                if local_cnt[i] > 0 {
+                    TABLES_SPLIT_NS[i].fetch_add(local_ns[i], Ordering::Relaxed);
+                    TABLES_SPLIT_CNT[i].fetch_add(local_cnt[i], Ordering::Relaxed);
+                }
+            }
+            if local_cnt[5] > 0 || local_ns[5] > 0 {
+                TABLES_SPLIT_CNT[5].fetch_add(local_cnt[5], Ordering::Relaxed);
+                TABLES_SPLIT_NS[5].fetch_add(local_ns[5], Ordering::Relaxed);
+            }
         }
         made
     }

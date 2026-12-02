@@ -322,6 +322,65 @@ impl<H, E> SharedPartition<H, E> {
     }
 }
 
+/// Pre-resolved `readable()` metadata stored on [`SharedEntry`] and
+/// `FreshTable` so repeat draws across `list.epoch()` bumps avoid
+/// `View::clone()`, `descriptor::view()`, `shadow::find()`, and
+/// `resource::host_copy()` / `alias_of()` global lookups.
+#[derive(Clone, Default)]
+pub(crate) enum ReadableInfo {
+    #[default]
+    None,
+    Buffer {
+        shadow: Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+    },
+    TextureSrv {
+        resource: usize,
+        title_written: bool,
+        first_mip: u32,
+    },
+    TextureUav {
+        resource: usize,
+    },
+}
+
+impl ReadableInfo {
+    /// Resolves `readable()` metadata for `view` once at descriptor creation.
+    ///
+    /// Note: texture alias sources are intentionally NOT cached as raw pointers
+    /// here — `readable_fast` re-acquires `resource::alias_of()` (`Held`) at use
+    /// time so the aliased source stays alive across `texture::alias()`, and
+    /// `title_written` is kept independent so a failed `texture::alias()` still
+    /// falls back to `texture::upload_from()`.
+    pub(crate) fn resolve(view: &View) -> Self {
+        let placed = crate::descriptor::host::placed_texture(view);
+        let v = placed.as_ref().unwrap_or(view);
+        if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(v) {
+            return Self::Buffer { shadow, address, len };
+        }
+        match v {
+            View::Shader(resource, desc) => {
+                let title_written = crate::resource::host_copy(*resource as crate::object::This)
+                    .is_some_and(|t| t.flags() & 0x7 == 0);
+                let first_mip = match (&placed, desc) {
+                    (Some(_), Some(d)) => crate::resource::first_mip(d),
+                    _ => 0,
+                };
+                Self::TextureSrv {
+                    resource: *resource,
+                    title_written,
+                    first_mip,
+                }
+            }
+            View::Unordered(resource, _, _) => Self::TextureUav {
+                resource: *resource,
+            },
+            _ => Self::None,
+        }
+    }
+}
+
 /// Immutable descriptor entry shared via `Arc<SharedEntry>` across
 /// [`SharedViewPool`] shards and per-thread lock-free [`ThreadViewL1`] caches.
 pub(crate) struct SharedEntry {
@@ -334,6 +393,7 @@ pub(crate) struct SharedEntry {
     pub(crate) kept: Kept,
     pub(crate) kept_raw: usize,
     pub(crate) view: View,
+    pub(crate) readable: ReadableInfo,
     pub(crate) stale: Option<Arc<AtomicBool>>,
     /// Per-entry invalidation flag set when a newly registered sub-buffer
     /// overlaps `buf_span`, allowing lock-free L1 eviction without bumping
@@ -635,6 +695,7 @@ impl SharedViewPool {
         let kind = crate::draw::view_kind(&view);
 
         let buf_span = if is_tex { (0, 0) } else { buffer_view_span(&view) };
+        let readable = ReadableInfo::resolve(&view);
         let entry = Arc::new(SharedEntry {
             chunk: Arc::clone(&chunk),
             slot_main,
@@ -645,6 +706,7 @@ impl SharedViewPool {
             kept,
             kept_raw,
             view,
+            readable,
             stale,
             entry_stale: AtomicBool::new(false),
             buf_span,

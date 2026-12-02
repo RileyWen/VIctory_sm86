@@ -225,6 +225,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     MAPPING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    regions::invalidate_range(at, len);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -236,6 +237,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     MAPPING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    regions::invalidate_range(at, len);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -261,6 +263,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     MAPPING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    regions::invalidate_range(at, len);
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
@@ -452,6 +455,7 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    regions::invalidate_range(at, len);
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
 }

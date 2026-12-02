@@ -39,6 +39,7 @@ mod tables;
 pub(crate) use heap_buffers::{
     BufferSweep, HEAP_BUFFER_MICROS, HEAP_BUFFER_PASSES,
 };
+pub(crate) use tables::{TABLES_SPLIT_CNT, TABLES_SPLIT_NS};
 #[cfg(feature = "diagnostics")]
 pub(crate) use heap_buffers::{HEAP_SPLIT, HEAP_VIEWS_ELSEWHERE};
 use heap_buffers::heap_buffer_pass;
@@ -78,6 +79,10 @@ pub(crate) struct IndexView {
     size: u32,
     format: u32,
 }
+
+/// Phase A X-ray: `[0]=total_bind_ns, [1]=early_tex_ns, [2]=tables_ns, [3]=heap_bufs_ns, [4]=bind_calls`.
+pub(crate) static DRAW_BIND_SPLIT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
@@ -321,6 +326,9 @@ pub(crate) struct State {
     /// Reset whenever `set_targets` or `reset` runs, and invalidated whenever
     /// any state/barrier/twin change advances `list.epoch()`.
     targets_ready: (usize, u64, bool),
+    /// Direct-mapped 256-slot dedup cache for `plan.direct` SRV entries already
+    /// mirrored and made readable within the current `list.epoch()`.
+    direct_ready: DirectReadyCache,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
 }
@@ -354,6 +362,7 @@ impl State {
             self.dynamic.clear();
         }
         self.fresh_tables.clear();
+        self.direct_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -375,6 +384,7 @@ impl State {
             out.append(&mut self.dynamic);
         }
         self.fresh_tables.clear();
+        self.direct_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1150,10 +1160,39 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    /// Phase A X-ray: `[0]=total_bind_ns, [1]=early_tex_ns, [2]=tables_ns, [3]=heap_bufs_ns, [4]=bind_calls`.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        struct BindXray {
+            t0: Option<std::time::Instant>,
+            early_ns: u64,
+            tables_ns: u64,
+            heap_bufs_ns: u64,
+        }
+        impl Drop for BindXray {
+            fn drop(&mut self) {
+                let Some(t0) = self.t0 else { return };
+                let total = t0.elapsed().as_nanos() as u64;
+                DRAW_BIND_SPLIT[0].fetch_add(total, Ordering::Relaxed);
+                DRAW_BIND_SPLIT[1].fetch_add(self.early_ns, Ordering::Relaxed);
+                DRAW_BIND_SPLIT[2].fetch_add(self.tables_ns, Ordering::Relaxed);
+                DRAW_BIND_SPLIT[3].fetch_add(self.heap_bufs_ns, Ordering::Relaxed);
+                DRAW_BIND_SPLIT[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let xray_on = crate::list::thin::xray_thin();
+        let mut xray = BindXray {
+            t0: xray_on.then(std::time::Instant::now),
+            early_ns: 0,
+            tables_ns: 0,
+            heap_bufs_ns: 0,
+        };
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
+        let t_early = xray_on.then(std::time::Instant::now);
         self.early_textures(list, p, compute);
+        if let Some(t) = t_early {
+            xray.early_ns = t.elapsed().as_nanos() as u64;
+        }
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1305,7 +1344,11 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            let t_tbl = xray_on.then(std::time::Instant::now);
             let made = self.tables(list, &t.tables, compute);
+            if let Some(t) = t_tbl {
+                xray.tables_ns += t.elapsed().as_nanos() as u64;
+            }
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1395,7 +1438,12 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
+                        let t_hb = xray_on.then(std::time::Instant::now);
+                        let hb = self.heap_buffers(list);
+                        if let Some(t) = t_hb {
+                            xray.heap_bufs_ns += t.elapsed().as_nanos() as u64;
+                        }
+                        match hb {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -2669,24 +2717,66 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
-        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let Some(handle) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else {
+            return;
+        };
         let Some(heap) = self.heap_of(handle) else {
             return;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
+        let step = if heap.samplers() { 16u64 } else { 32u64 };
+        if index >= host.count() || (handle - heap.start) % step + 12 > step {
+            return;
+        }
+        // SAFETY: `handle` lies within a validated descriptor slot of `heap`
+        // with at least 12 readable bytes remaining inside that slot.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        static DIRECT_DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dedup = u.kind == ResourceType::Srv
+            && *DIRECT_DEDUP.get_or_init(|| {
+                std::env::var_os("VICTORY_DIRECT_EPOCH_DEDUP").is_none_or(|v| v != "0")
+            });
+        let (gens, tested) = if dedup {
+            let gens = view_validity_token();
+            let epoch = list.epoch();
+            let tested = TESTED_DEPTH.get();
+            if host.quick_matches(index, words)
+                && let Some(depth_hit) = self.direct_ready.hit(handle, words, epoch, gens, tested.0)
+            {
+                if depth_hit {
+                    TESTED_DEPTH.set((tested.0, true));
+                }
+                return;
+            }
+            (gens, tested)
+        } else {
+            (0, (0, false))
+        };
+        if let Some(view) = host.mirror_words(index, handle, words, true) {
+            if dedup {
+                let _ = crate::residency::take_staging_deferred();
+                TESTED_DEPTH.set((tested.0, false));
+            }
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
+            }
+            if dedup {
+                let depth_hit = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((tested.0, tested.1 || depth_hit));
+                if !crate::residency::take_staging_deferred() {
+                    self.direct_ready
+                        .insert(handle, words, list.epoch(), gens, tested.0, depth_hit);
+                }
             }
         }
     }
@@ -3589,14 +3679,94 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
+#[derive(Clone, Copy, Default)]
+struct DirectReadyEntry {
+    handle: u64,
+    words: [u32; 3],
+    epoch: u64,
+    gens: u64,
+    tested_depth: usize,
+    depth_hit: bool,
+}
+
+#[derive(Default)]
+struct DirectReadyCache {
+    slots: Vec<DirectReadyEntry>,
+}
+
+impl DirectReadyCache {
+    const LEN: usize = 256;
+
+    #[inline]
+    fn idx(handle: u64) -> usize {
+        ((handle >> 5) as usize) & (Self::LEN - 1)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            slot.handle = 0;
+        }
+    }
+
+    #[inline]
+    fn hit(&self, handle: u64, words: [u32; 3], epoch: u64, gens: u64, tested_depth: usize) -> Option<bool> {
+        let slot = self.slots.get(Self::idx(handle))?;
+        (slot.handle == handle
+            && slot.words == words
+            && slot.epoch == epoch
+            && slot.gens == gens
+            && slot.tested_depth == tested_depth)
+            .then_some(slot.depth_hit)
+    }
+
+    #[inline]
+    fn insert(&mut self, handle: u64, words: [u32; 3], epoch: u64, gens: u64, tested_depth: usize, depth_hit: bool) {
+        if self.slots.is_empty() {
+            self.slots.resize(Self::LEN, DirectReadyEntry::default());
+        }
+        self.slots[Self::idx(handle)] = DirectReadyEntry {
+            handle,
+            words,
+            epoch,
+            gens,
+            tested_depth,
+            depth_hit,
+        };
+    }
+}
+
+/// Combined invalidation token covering buffer views, fine-grained stale
+/// shadow events, texture host views, and released descriptor records.
+#[inline]
+pub(super) fn view_validity_token() -> u64 {
+    let a = crate::shadow::buffer_views_gen();
+    let b = crate::shadow::stale_buffer_events();
+    let c = crate::resource::host_views_gen();
+    let d = crate::descriptor::views_forgot_gen();
+    a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ b.wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(17)
+        ^ c.wrapping_mul(0x94D0_49BB_1331_11EB).rotate_left(33)
+        ^ d.wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(49)
+}
+
 struct FreshTable {
     first: u32,
+    /// Validity token at creation time: if any buffer/texture/view invalidation
+    /// occurs, the entry is discarded so dynamic descriptors and readiness
+    /// metadata are rebuilt consistently.
+    gens: u64,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+    /// Pre-resolved `(view_kind, ReadableInfo)` per slot `0..n` captured when
+    /// this table was built (or lazily on first `fresh_hit`), avoiding
+    /// `descriptor::view(handle)` and global `VIEWS`/`SHADOWS`/`RESOURCES`
+    /// locks on repeat draws after `list.epoch()` bumps.
+    slots: Vec<Option<(Option<ResourceType>, crate::descriptor::host::ReadableInfo)>>,
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -3620,6 +3790,61 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+    }
+}
+
+fn readable_fast(list: &HostList, kind: ResourceType, info: &crate::descriptor::host::ReadableInfo) {
+    use crate::descriptor::host::ReadableInfo;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    match (info, kind) {
+        (ReadableInfo::Buffer { shadow, address, len }, kind) => {
+            shadow.refresh(list, *address, *len);
+            if kind == ResourceType::Uav {
+                if STORES.get() || !write_skip() {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(*address, *len, 0);
+                    shadow.gpu_writes(list, *address, *len);
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                        crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, *len);
+                    }
+                }
+            }
+        }
+        (
+            ReadableInfo::TextureSrv {
+                resource,
+                title_written,
+                first_mip,
+            },
+            ResourceType::Srv,
+        ) => {
+            let aliased = crate::resource::alias_of(*resource as This)
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            if !aliased && *title_written {
+                crate::texture::upload_from(list, *resource as This, *first_mip);
+            }
+            list.twin_use(*resource as This, false, false);
+            let (tested, _) = TESTED_DEPTH.get();
+            let state = if tested != 0 && tested == *resource {
+                TESTED_DEPTH.set((tested, true));
+                DEPTH_READ | SHADER_RESOURCE
+            } else {
+                SHADER_RESOURCE
+            };
+            crate::list::ensure_state(list, *resource as This, state);
+        }
+        (ReadableInfo::TextureUav { resource }, ResourceType::Uav) => {
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_target(*resource as This);
+            list.texture_written(*resource as This);
+            if !list.twin_use(*resource as This, true, true) {
+                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+            }
+        }
+        _ => {}
     }
 }
 

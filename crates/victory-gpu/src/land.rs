@@ -617,6 +617,33 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
+    // Phase E: run AVX2 128-byte `safecopy::differ` BEFORE `beside` lookup and
+    // `safecopy::merge` for BOTH `beside` and `direct` pieces (default ON;
+    // `VICTORY_LAND_BESIDE_DIFFER=0` restores legacy skip for `beside`).
+    // ~40% of fetched pieces have zero differing bytes and ~81% of 4 KiB pages
+    // are identical; filtering upfront avoids `inplace::beside`, `watch::landing`,
+    // and per-page `victory_safe_merge` on unchanged pages.
+    static BESIDE_DIFFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let beside_differ = *BESIDE_DIFFER.get_or_init(|| {
+        std::env::var_os("VICTORY_LAND_BESIDE_DIFFER").is_none_or(|v| v != "0")
+    });
+    let mut differing = [false; BLOCK / PAGE + 1];
+    let base = title / PAGE;
+    let mut first_diff = None;
+    if beside_differ || !beside {
+        for_pages(title, parts, |from, n| {
+            // SAFETY: the caller's (`now` and `held` are ours).
+            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+                differing[(title + from) / PAGE - base] = true;
+            }
+        });
+        first_diff = differing.iter().position(|&d| d);
+        if first_diff.is_none() {
+            count(stat::PIECES, 1);
+            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+            return 0;
+        }
+    }
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
@@ -625,22 +652,25 @@ unsafe fn piece_at(
     let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
-    // The pages that differ, before any is written: none, and the guard
-    // stays; else it is opened once for the piece.
-    let mut differing = [true; BLOCK / PAGE + 1];
-    let base = title / PAGE;
-    if beside.is_none() {
+    if !beside_differ && beside.is_some() {
+        differing.fill(true);
+    } else if beside.is_none() {
         drop(reading);
-        differing.fill(false);
-        for_pages(title, parts, |from, n| {
-            // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
+        let first = match first_diff {
+            Some(first) => first,
+            None => {
+                for_pages(title, parts, |from, n| {
+                    // SAFETY: the caller's.
+                    if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+                        differing[(title + from) / PAGE - base] = true;
+                    }
+                });
+                let Some(first) = differing.iter().position(|&d| d) else {
+                    for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+                    return 0;
+                };
+                first
             }
-        });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
-            return 0;
         };
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));

@@ -1416,6 +1416,16 @@ fn null_descriptors() -> Option<&'static NullDescriptors> {
         .as_ref()
 }
 
+/// Returns the immutable CPU descriptor handle for pre-built null descriptor
+/// `slot` (`0` = raw null buffer SRV, `1` = null 2D texture SRV), allowing
+/// [`TableBatch`] to coalesce null writes and twin clears into a single
+/// `CopyDescriptors` call instead of individual `CopyDescriptorsSimple(1)` calls.
+#[inline]
+pub(super) fn null_descriptor_handle(slot: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    let nulls = null_descriptors()?;
+    Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: nulls.slots[slot] })
+}
+
 #[inline]
 fn copy_null_descriptor(host: &crate::host::Host, at: D3D12_CPU_DESCRIPTOR_HANDLE, slot: usize) -> bool {
     let Some(nulls) = null_descriptors() else {

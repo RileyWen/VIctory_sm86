@@ -106,6 +106,17 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// Telemetry hook when the join loop stops because the next entry on the
+    /// same queue is still folded (thin-list translation not yet finished).
+    fn note_folded_busy() {}
+    /// Telemetry hook when the join loop stops because no following entry is
+    /// queued yet on the same queue before `limit`.
+    fn note_join_empty() {}
+    /// Waits briefly (up to `budget`) for a folded entry's translation to
+    /// finish so a short batch can coalesce instead of splitting on `folded_busy`.
+    fn settle_brief(_ask: &Self::Ask, _budget: std::time::Duration) -> bool {
+        false
+    }
 }
 
 struct Entry<W> {
@@ -392,17 +403,34 @@ impl<W: Work> Lane<W> {
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
             let Some((at, next)) = next else {
+                W::note_join_empty();
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
-                let free = next.what.ask().is_none_or(|ask| W::met(&ask));
+                let ask = next.what.ask();
+                let mut free = ask.as_ref().is_none_or(W::met);
+                if !free && runs < 4 {
+                    static FOLDED_WAIT_US: OnceLock<u64> = OnceLock::new();
+                    let wait_us = *FOLDED_WAIT_US.get_or_init(|| {
+                        std::env::var("VICTORY_FOLDED_WAIT_US")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .unwrap_or(0)
+                    });
+                    if wait_us > 0
+                        && let Some(ask) = ask.as_ref()
+                    {
+                        free = W::settle_brief(ask, std::time::Duration::from_micros(wait_us));
+                    }
+                }
                 let mut state = self.lock();
                 if free {
                     Self::unfold(&mut state, at, next);
                     continue;
                 }
                 state.items.insert(at, next);
+                W::note_folded_busy();
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -513,6 +541,15 @@ impl Work for Job {
         }
     }
 
+    fn settle_brief(ask: &Ask, budget: std::time::Duration) -> bool {
+        if let Ask::Lists(recordings) = ask {
+            let deadline = std::time::Instant::now() + budget;
+            recordings.iter().all(|r| r.wait_until(deadline))
+        } else {
+            false
+        }
+    }
+
     fn mark_now() -> u64 {
         if crate::heap_marks::on() { crate::descriptor::round_after_now() } else { 0 }
     }
@@ -554,16 +591,28 @@ impl Work for Job {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
 
+    fn note_folded_busy() {
+        JOIN_REJECT[REJ_FOLDED_BUSY].fetch_add(1, Relaxed);
+    }
+
+    fn note_join_empty() {
+        JOIN_REJECT[REJ_EMPTY].fetch_add(1, Relaxed);
+    }
+
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
+            JOIN_REJECT[REJ_OTHER].fetch_add(1, Relaxed);
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
         let (queue, count, lists, signals) = match self {
             Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..]),
             Job::Joined(queue, lists, order, parts, signals) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..]),
-            _ => return Err(next),
+            _ => {
+                JOIN_REJECT[REJ_OTHER].fetch_add(1, Relaxed);
+                return Err(next);
+            }
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
         match &next {
@@ -571,6 +620,7 @@ impl Work for Job {
                 let met = wait.met();
                 let ahead = !met && crate::host::late_met_known(wait) == Some(true);
                 if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                    JOIN_REJECT[REJ_VALUE_UNMET].fetch_add(1, Relaxed);
                     return Err(next);
                 }
                 // Met by a flight in the air: on a queue of its own the
@@ -581,17 +631,30 @@ impl Work for Job {
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    JOIN_REJECT[REJ_WAIT_UNMET].fetch_add(1, Relaxed);
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                if count >= most || lists.1.len() + runs.len() > most_lists {
+                    JOIN_REJECT[REJ_CAP_HIT].fetch_add(1, Relaxed);
+                    return Err(next);
+                }
+                if let Err(deny) = crate::host::joinable_check(hosts(), &runs) {
+                    let idx = match deny {
+                        crate::host::JoinDeny::CopyOrRun => REJ_COPY_OR_RUN,
+                        crate::host::JoinDeny::BlockedBy => REJ_BLOCKED_BY,
+                    };
+                    JOIN_REJECT[idx].fetch_add(1, Relaxed);
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => {
+                JOIN_REJECT[REJ_OTHER].fetch_add(1, Relaxed);
+                return Err(next);
+            }
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -722,6 +785,17 @@ const JOINED: usize = 10;
 /// Microseconds of [`Lane::unfold`] (the lists detached, new host lists
 /// given to the title's lists), under the line's lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
+
+/// Exact reasons why the submit-join loop stopped coalescing a batch.
+static JOIN_REJECT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const REJ_FOLDED_BUSY: usize = 0;
+const REJ_WAIT_UNMET: usize = 1;
+const REJ_VALUE_UNMET: usize = 2;
+const REJ_CAP_HIT: usize = 3;
+const REJ_COPY_OR_RUN: usize = 4;
+const REJ_BLOCKED_BY: usize = 5;
+const REJ_OTHER: usize = 6;
+const REJ_EMPTY: usize = 7;
 
 pub(crate) fn default_runs_most(cpus: usize) -> usize {
     // On <=12 logical CPUs (6-core), cap lookahead queue depth to 32
@@ -979,6 +1053,18 @@ pub(super) fn line(frames: f64) {
         s[DRAINS] / frames,
         s[FORCED] / frames,
         s[JOINED] / frames
+    );
+    let r: [f64; 8] = std::array::from_fn(|i| JOIN_REJECT[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "submit join stops per frame: empty {:.1}, folded_busy {:.1}, blocked_by {:.1}, copy_or_run {:.1}, value_unmet {:.1}, wait_unmet {:.1}, cap_hit {:.1}, present_other {:.1}",
+        r[REJ_EMPTY],
+        r[REJ_FOLDED_BUSY],
+        r[REJ_BLOCKED_BY],
+        r[REJ_COPY_OR_RUN],
+        r[REJ_VALUE_UNMET],
+        r[REJ_WAIT_UNMET],
+        r[REJ_CAP_HIT],
+        r[REJ_OTHER],
     );
 }
 

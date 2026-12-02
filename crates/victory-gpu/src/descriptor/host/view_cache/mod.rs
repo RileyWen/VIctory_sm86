@@ -11,6 +11,7 @@ pub(super) use l1::{ThreadListed, ThreadViewL1};
 pub(super) use l1::{THREAD_LISTED, THREAD_VIEW_L1, bump_l1_epoch, list_views_l1};
 #[cfg(test)]
 pub(super) use pool::SharedPartition;
+pub(crate) use pool::ReadableInfo;
 pub(super) use pool::{Chunk, SharedHeap, SharedViewPool};
 
 /// Whether shaders on this host read raw-buffer twins in a second heap half.
@@ -233,9 +234,12 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     if list_views_persist() && shared_list_views() {
         let key = ListViewKey(words);
         if list_views_l1() {
-            THREAD_VIEW_L1.with(|l1| {
-                l1.borrow_mut().note_listed(recording, key, listed);
+            let hit = THREAD_VIEW_L1.with(|l1| {
+                l1.borrow_mut().note_listed(recording, key, listed)
             });
+            if hit {
+                return;
+            }
         }
         THREAD_LISTED.with(|tl| {
             tl.borrow_mut().note(recording, key, listed);

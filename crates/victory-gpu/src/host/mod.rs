@@ -83,6 +83,9 @@ static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(s
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Phase A X-ray: `[0]=submit calls, [1]=lists submitted`.
+static XRAY_SUBMITS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
@@ -259,7 +262,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
-    if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
+    if keep && avail_phys.is_some_and(|avail| avail >= 6 * GIB) {
         return KEPT_MS;
     }
     const NORMAL_MS: u64 = 10_000;
@@ -1084,7 +1087,6 @@ mod place;
 mod send;
 pub(crate) mod write_tag;
 pub(crate) use send::{goes_as_words, words_under};
-#[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
@@ -1114,7 +1116,7 @@ pub(crate) use list::{HostList, PRELUDES_ALIVE, allocator_trim, compile, dred_an
 use list::*;
 pub(crate) use present::{METER_FPS_TENTHS, legal_for, legal_state, swap_format, transition};
 use present::*;
-pub(crate) use relay::{joinable, joins, late, late_free_present, late_met, late_met_by, late_met_known, late_signal, relay, settle_for_fence, settle_for_present, settle_now, tiles_mapped_on, walls_trace, will_meet};
+pub(crate) use relay::{JoinDeny, joinable_check, joins, late, late_free_present, late_met, late_met_by, late_met_known, late_signal, relay, settle_for_fence, settle_for_present, settle_now, tiles_mapped_on, walls_trace, will_meet};
 #[cfg(feature = "diagnostics")]
 pub(crate) use relay::{wide_write};
 use relay::*;
@@ -1703,6 +1705,8 @@ impl Host {
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let called = std::time::Instant::now();
+        XRAY_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
+        XRAY_SUBMITS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
@@ -1969,7 +1973,6 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
-            #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));

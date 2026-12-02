@@ -1386,17 +1386,35 @@ impl PlacedShapes {
         Some(at)
     }
 
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+}
+
+/// Lock-free thread-local mirror of append-only [`PLACED_SHAPES::shapes`],
+/// taking `PLACED_SHAPES.read()` only when a newly registered shape index is
+/// first observed on this thread.
+fn placed_of_tls(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let shape_idx = (payload >> PLACED_ADDRESS_BITS) as usize;
+    thread_local! {
+        static TLS_SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let shape = TLS_SHAPES.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        if shape_idx >= tls.len() {
+            let have = tls.len();
+            let global = shapes_read();
+            if shape_idx < global.shapes.len() {
+                tls.extend_from_slice(&global.shapes[have..]);
+            }
+        }
+        tls.get(shape_idx).copied()
+    })?;
+    let (unordered, resource, rest) = shape;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
 }
 
 fn shapes_read() -> std::sync::RwLockReadGuard<'static, PlacedShapes> {
@@ -1799,6 +1817,16 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Monotonic generation bumped whenever [`forget`] invalidates a descriptor
+/// record on resource release, so per-list caches (`DirectReadyCache`,
+/// `FreshTable`) cannot reuse stale views even when title memory bytes stay unchanged.
+static VIEWS_FORGOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn views_forgot_gen() -> u64 {
+    VIEWS_FORGOT_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1810,6 +1838,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    let mut forgot_any = false;
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1823,6 +1852,10 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
+        forgot_any = true;
+    }
+    if forgot_any {
+        VIEWS_FORGOT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1836,7 +1869,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => shapes_read().placed_of(i, generation),
+        PLACED => placed_of_tls(i, generation),
         _ => None,
     }
 }
@@ -1845,6 +1878,21 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
 #[inline]
 pub(crate) fn is_view_record(words: [u32; 3]) -> bool {
     words[0] == VIEW_TAG
+}
+
+/// Fast O(1) extraction of a constant-buffer record from already-read words,
+/// allowing `State::tables` to bypass `ThreadViewL1` and `SharedViewPool`
+/// shard locks / HashMap lookups completely for CBVs (~25k–40k/frame).
+#[inline]
+pub(crate) fn constant_from_words(words: [u32; 3]) -> Option<(u64, u32)> {
+    if words[0] == VIEW_TAG && (words[2] >> KIND_SHIFT) == CONSTANT {
+        match constant_of(words[1], words[2]) {
+            View::Constant(addr, size) => Some((addr, size)),
+            _ => None,
+        }
+    } else {
+        None
+    }
 }
 
 /// Resolves already-read descriptor record words without re-reading title memory.

@@ -56,16 +56,16 @@ pub use guard::{
 #[cfg(feature = "diagnostics")]
 pub(crate) use guard::{ALIASES, asks};
 pub(crate) use guard::{
-    Beside, MANY_VIEWS, WRITTEN, block_published, guarded, guards_any, landed_beside,
+    Beside, MANY_VIEWS, WRITTEN, XRAY_PROTECT, block_published, guarded, guards_any, landed_beside,
     landed_lately, landing, light, look_at_holes, nothing_put, opened_for_writing, page_writes,
-    put_beside, views_mapped, written_since_taken,
+    published as range_published, put_beside, views_mapped, written_since_taken,
 };
 use guard::*;
 
 #[cfg(feature = "diagnostics")]
 pub(crate) use journal::{early_asks, lock_waits, slow_asks};
 pub(crate) use journal::{
-    JournalView, Tracked, ask_ahead, ask_ahead_done, ask_once, ask_once_end, asked, is_kept,
+    JournalView, Tracked, XRAY_KERNEL, ask_ahead, ask_ahead_done, ask_once, ask_once_end, asked, is_kept,
     once, parts_written, track, with_journal, writes, wrote,
 };
 use journal::*;

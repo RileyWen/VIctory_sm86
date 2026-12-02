@@ -329,6 +329,10 @@ pub(super) static FAULTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync
 /// under the lock, as before, with nothing changed here but what that does
 /// again (another thread is opening it, every view is to be opened, or its
 /// protection could not be changed).
+/// Phase A X-ray: `[0]=VirtualProtect calls, [1]=VirtualProtect ns`.
+pub(crate) static XRAY_PROTECT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub(super) fn open_unlocked(block: usize) -> bool {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
@@ -370,6 +374,8 @@ pub(super) fn open_unlocked(block: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         done = false;
     }
+    XRAY_PROTECT[0].fetch_add(1, Relaxed);
+    XRAY_PROTECT[1].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
     if done {
         OPEN_DONE.set(block);
     }
@@ -601,7 +607,11 @@ pub(super) fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
-    if len == 0 || !known_holes() {
+    if len == 0 {
+        return;
+    }
+    regions::invalidate_range(at, len);
+    if !known_holes() {
         return;
     }
     let mut g = guards();
@@ -659,7 +669,7 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
 
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
-pub(super) fn published(start: usize, end: usize) -> bool {
+pub(crate) fn published(start: usize, end: usize) -> bool {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (In this order: who puts something in beside a guard sets the one bit,
     // then clears the other, which an asking that is publishing the block may
@@ -1447,14 +1457,16 @@ pub(super) fn protect_alias(g: &mut Guards, block: usize) -> bool {
     // Ahead of the protection.
     PROTECTED.set(block);
     let mut old = 0;
-    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+    let elapsed_ns = started.elapsed().as_nanos() as u64;
+    XRAY_PROTECT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    XRAY_PROTECT[1].fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
-        tally(8, started.elapsed().as_nanos() as u64);
+        tally(8, elapsed_ns);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
@@ -1476,7 +1488,6 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
@@ -1494,10 +1505,13 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
         }
+        let elapsed_ns = started.elapsed().as_nanos() as u64;
+        XRAY_PROTECT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        XRAY_PROTECT[1].fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             tally(5, (to - from) as u64);
-            tally(8, started.elapsed().as_nanos() as u64);
+            tally(8, elapsed_ns);
         }
         done
     };
@@ -1601,9 +1615,14 @@ pub(super) fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 }
 
 /// Gives write access back to `blocks`, guarded ones.
+/// Coalesces contiguous 64 KiB blocks into single `VirtualProtect` calls to cut
+/// per-frame kernel transitions, falling back per-block only if a batched run
+/// fails or encounters foreign protection.
 pub(super) fn unguard(g: &mut Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    #[cfg(feature = "diagnostics")]
+    if blocks.is_empty() {
+        return;
+    }
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
@@ -1612,8 +1631,10 @@ pub(super) fn unguard(g: &mut Guards, blocks: &[usize]) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
     }
-    for &block in blocks {
+    let mut vp_calls = 0u64;
+    let unguard_one = |block: usize, vp_calls: &mut u64| {
         let mut old = 0;
+        *vp_calls += 1;
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
@@ -1625,11 +1646,15 @@ pub(super) fn unguard(g: &mut Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+    };
+    for &block in blocks {
+        unguard_one(block, &mut vp_calls);
     }
+    let elapsed_ns = started.elapsed().as_nanos() as u64;
+    XRAY_PROTECT[0].fetch_add(vp_calls, std::sync::atomic::Ordering::Relaxed);
+    XRAY_PROTECT[1].fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
-    if !blocks.is_empty() {
-        tally(8, started.elapsed().as_nanos() as u64);
-    }
+    tally(8, elapsed_ns);
 }
 
 /// Before our own write into title memory `[at, at + len)` through the

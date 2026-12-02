@@ -9,24 +9,46 @@ fn take_in_place_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TAKE_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
+/// Max unchanged gap (bytes) bridged when coalescing dirty upload runs inside a
+/// single non-pending [`Shadow::take`] stretch (`VICTORY_SEND_RUN_GAP`; default
+/// `512`, `0` disables gap coalescing).
+///
+/// Bridging small gaps inside an already-scanned non-pending stretch collapses
+/// tens of thousands of tiny 4–64 B fragment uploads and scatter-shader words
+/// into far fewer contiguous runs without ever crossing pending GPU-write
+/// ranges (`card_changed_runs` still joins only touching/overlapping spans).
+fn send_run_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_SEND_RUN_GAP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(512)
+    })
+}
+
 /// Converts per-32-byte-block 8-bit differing-dword masks into coalesced
-/// `(offset_start, offset_end)` runs added to `card_runs` relative to `base_off`.
-/// Returns `(changed_bytes, run_count)` for this stretch.
-pub(super) fn masks_to_runs(
+/// `(offset_start, offset_end)` runs added to `card_runs` relative to `base_off`,
+/// bridging unchanged gaps up to `gap` bytes within this contiguous stretch.
+/// Returns `(coalesced_bytes, run_count)` for this stretch.
+pub(super) fn masks_to_runs_with_gap(
     masks: &[u8],
     base_off: usize,
+    gap: usize,
     card_runs: &mut Vec<(usize, usize)>,
 ) -> (u64, u64) {
     let mut changed_bytes = 0u64;
     let mut run_count = 0u64;
     let mut push_run = |off_a: usize, off_b: usize| {
-        changed_bytes += (off_b - off_a) as u64;
         match card_runs.last_mut() {
-            Some(last) if off_a <= last.1 && off_b >= last.0 => {
+            Some(last) if off_a <= last.1.saturating_add(gap) && off_b >= last.0 => {
+                let prev_len = last.1 - last.0;
                 *last = (last.0.min(off_a), last.1.max(off_b));
+                changed_bytes += ((last.1 - last.0) - prev_len) as u64;
             }
             _ => {
                 card_runs.push((off_a, off_b));
+                changed_bytes += (off_b - off_a) as u64;
                 run_count += 1;
             }
         }
@@ -80,6 +102,15 @@ pub(super) fn masks_to_runs(
         blk += 1;
     }
     (changed_bytes, run_count)
+}
+
+/// Exact-adjacency (`gap = 0`) version of [`masks_to_runs_with_gap`].
+pub(super) fn masks_to_runs(
+    masks: &[u8],
+    base_off: usize,
+    card_runs: &mut Vec<(usize, usize)>,
+) -> (u64, u64) {
+    masks_to_runs_with_gap(masks, base_off, 0, card_runs)
 }
 
 impl Shadow {
@@ -234,6 +265,10 @@ impl Shadow {
         let start = self.start as usize;
         let (mut title_buf, mut page_runs, mut card_runs, mut diff_masks) = TAKE_SCRATCH.take();
         card_runs.clear();
+        // Only coalesce unchanged gaps on buffers the GPU has never written;
+        // otherwise the CPU mirror may hold stale bytes in the gap and clobber
+        // GPU shader writes (matching `host/send.rs`).
+        let run_gap = if self.ever_written() { 0 } else { send_run_gap() };
         let in_place = take_in_place_on() && !crate::host::upcheck::on() && crate::safecopy::on();
         // Hoist `watch::soft_runs` out of the per-64 KiB-page loop so multi-MB
         // refreshes query soft views once instead of locking and allocating a
@@ -281,7 +316,7 @@ impl Shadow {
                 if done > 0 {
                     let done_bytes = done * 32;
                     let (changed_bytes, run_count) =
-                        masks_to_runs(&diff_masks[..done], base_off, &mut card_runs);
+                        masks_to_runs_with_gap(&diff_masks[..done], base_off, run_gap, &mut card_runs);
                     s0 += done_bytes as u64;
                     if changed_bytes == 0 {
                         s1 += done_bytes as u64;
@@ -318,17 +353,24 @@ impl Shadow {
                     word_runs_into(tail_at, title, held, &mut page_runs);
                 }
                 let mut changed_bytes = 0u64;
+                let mut pushed_runs = 0u64;
+                let tail_gap = if whole { 0 } else { run_gap };
                 for &(a, len) in &page_runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     let off_a = tail_off + a;
                     let off_b = off_a + len;
                     match card_runs.last_mut() {
-                        Some(last) if off_a <= last.1 && off_b >= last.0 => {
-                            *last = (last.0.min(off_a), last.1.max(off_b))
+                        Some(last) if off_a <= last.1.saturating_add(tail_gap) && off_b >= last.0 => {
+                            let prev_len = last.1 - last.0;
+                            *last = (last.0.min(off_a), last.1.max(off_b));
+                            changed_bytes += ((last.1 - last.0) - prev_len) as u64;
                         }
-                        _ => card_runs.push((off_a, off_b)),
+                        _ => {
+                            card_runs.push((off_a, off_b));
+                            changed_bytes += len as u64;
+                            pushed_runs += 1;
+                        }
                     }
-                    changed_bytes += len as u64;
                 }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, tail_off, &was, held);
@@ -338,7 +380,7 @@ impl Shadow {
                     s1 += tail_n as u64;
                 } else {
                     s2 += changed_bytes;
-                    s3 += page_runs.len() as u64;
+                    s3 += pushed_runs;
                 }
             }
             at += n;
@@ -429,5 +471,29 @@ mod take_tests {
         assert_eq!(got, expected);
         assert_eq!(changed_bytes, 12 * 4);
         assert_eq!(run_count as usize, expected.len());
+    }
+
+    #[test]
+    fn masks_to_runs_with_gap_coalesces_small_gaps_only() {
+        // 64 blocks = 2048 bytes.
+        // Flip dword 0 ([0, 4)), dword 64 ([256, 260)) — gap = 252 B (<= 512),
+        // and dword 256 ([1024, 1028)) — gap = 764 B (> 512).
+        let mut masks = vec![0u8; 64];
+        masks[0] = 1 << 0; // off 0..4
+        masks[8] = 1 << 0; // off 256..260 (gap 252 B)
+        masks[32] = 1 << 0; // off 1024..1028 (gap 764 B)
+
+        let mut got = Vec::new();
+        let (bytes, runs) = masks_to_runs_with_gap(&masks, 100, 512, &mut got);
+        assert_eq!(got, vec![(100, 360), (1124, 1128)]);
+        assert_eq!(bytes, 260 + 4);
+        assert_eq!(runs, 2);
+
+        // With gap = 0, all three stay separate.
+        let mut exact = Vec::new();
+        let (ebytes, eruns) = masks_to_runs_with_gap(&masks, 100, 0, &mut exact);
+        assert_eq!(exact, vec![(100, 104), (356, 360), (1124, 1128)]);
+        assert_eq!(ebytes, 12);
+        assert_eq!(eruns, 3);
     }
 }

@@ -151,6 +151,12 @@ pub(crate) struct Shadow {
     /// this shadow is removed/evicted so only views referencing it are
     /// invalidated without flushing unrelated cached buffers.
     pub(crate) stale: Arc<AtomicBool>,
+    /// Phase A X-ray: per-buffer UMA refresh & read-back byte/call counters.
+    xray_ref_bytes: AtomicU64,
+    xray_ref_cnt: AtomicU64,
+    xray_land_fetch_bytes: AtomicU64,
+    xray_land_put_bytes: AtomicU64,
+    xray_land_cnt: AtomicU64,
 }
 
 
@@ -586,6 +592,11 @@ impl Shadow {
             mapped: false,
             place: None,
             stale: Arc::new(AtomicBool::new(false)),
+            xray_ref_bytes: AtomicU64::new(0),
+            xray_ref_cnt: AtomicU64::new(0),
+            xray_land_fetch_bytes: AtomicU64::new(0),
+            xray_land_put_bytes: AtomicU64::new(0),
+            xray_land_cnt: AtomicU64::new(0),
         }
     }
 
@@ -1475,10 +1486,19 @@ impl Shadow {
                 if at < to {
                     bytes += self.update_free(at, to);
                 }
+                if bytes > 0 && xray_uma() {
+                    self.xray_ref_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                    self.xray_ref_cnt.fetch_add(1, Ordering::Relaxed);
+                }
                 return bytes;
             }
         }
-        self.update_free(from, to)
+        let bytes = self.update_free(from, to);
+        if bytes > 0 && xray_uma() {
+            self.xray_ref_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.xray_ref_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        bytes
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -2236,10 +2256,12 @@ impl Shadow {
             skip
         };
         let mut put = 0;
+        let mut fetched = 0u64;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
+            fetched += (hi - lo) as u64;
             let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
             let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
             // SAFETY: inside the mapping (checked above), in a range
@@ -2254,6 +2276,11 @@ impl Shadow {
                 self.note_landing(lo, hi);
             }
             put += merged;
+        }
+        if (fetched > 0 || put > 0) && xray_uma() {
+            self.xray_land_fetch_bytes.fetch_add(fetched, Ordering::Relaxed);
+            self.xray_land_put_bytes.fetch_add(put, Ordering::Relaxed);
+            self.xray_land_cnt.fetch_add(1, Ordering::Relaxed);
         }
         put
     }
@@ -2281,7 +2308,13 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        let put = unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+        if xray_uma() {
+            self.xray_land_fetch_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            self.xray_land_put_bytes.fetch_add(put, Ordering::Relaxed);
+            self.xray_land_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        put
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
@@ -2309,6 +2342,116 @@ impl Shadow {
         }
         held
     }
+}
+
+/// Whether per-Shadow UMA X-ray counters and 5-second top-buffer summaries are
+/// enabled (`VICTORY_XRAY_UMA=1`; off by default to avoid per-refresh/land
+/// cross-core atomic updates on every Shadow).
+#[inline]
+pub(crate) fn xray_uma() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XRAY_UMA").is_some_and(|v| v == "1"))
+}
+
+/// Phase A X-ray: logs the top 10 UMA buffers by refresh + read-back traffic over the last window.
+pub(crate) fn xray_top_buffers_line(frames: f64) {
+    struct Row {
+        id: u64,
+        start: u64,
+        len: u64,
+        window: bool,
+        wc: u8,
+        card: bool,
+        gpu_w: bool,
+        ref_b: u64,
+        ref_n: u64,
+        land_f: u64,
+        land_p: u64,
+        land_n: u64,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    let mut seen = std::collections::HashSet::<u64>::new();
+    let mut tot_ref = 0u64;
+    let mut tot_land_f = 0u64;
+    let mut tot_land_p = 0u64;
+    let mut collect = |s: &Shadow| {
+        if !seen.insert(s.id) {
+            return;
+        }
+        let ref_b = s.xray_ref_bytes.swap(0, Ordering::Relaxed);
+        let ref_n = s.xray_ref_cnt.swap(0, Ordering::Relaxed);
+        let land_f = s.xray_land_fetch_bytes.swap(0, Ordering::Relaxed);
+        let land_p = s.xray_land_put_bytes.swap(0, Ordering::Relaxed);
+        let land_n = s.xray_land_cnt.swap(0, Ordering::Relaxed);
+        if ref_b == 0 && land_f == 0 && land_p == 0 {
+            return;
+        }
+        tot_ref += ref_b;
+        tot_land_f += land_f;
+        tot_land_p += land_p;
+        rows.push(Row {
+            id: s.id,
+            start: s.start,
+            len: s.len,
+            window: s.window,
+            wc: s.wc.load(Ordering::Relaxed),
+            card: s.card.is_some(),
+            gpu_w: s.written.load(Ordering::Relaxed),
+            ref_b,
+            ref_n,
+            land_f,
+            land_p,
+            land_n,
+        });
+    };
+    {
+        let map = directory::BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        for entry in map.values() {
+            if let Some(s) = &entry.shadow {
+                collect(s);
+            }
+        }
+    }
+    {
+        let map = directory::LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for s in map.values() {
+            collect(s);
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_unstable_by(|a, b| (b.ref_b + b.land_f).cmp(&(a.ref_b + a.land_f)));
+    let top_sum: u64 = rows.iter().take(10).map(|r| r.ref_b + r.land_f).sum();
+    let tot_all = (tot_ref + tot_land_f).max(1);
+    let pct = top_sum as f64 * 100.0 / tot_all as f64;
+    let mut parts = Vec::with_capacity(10);
+    for r in rows.iter().take(10) {
+        let kind = if r.window { "win" } else { "buf" };
+        let wc = if r.wc == 2 { "WC" } else { "WB" };
+        let card = if r.card { "C" } else { "H" };
+        let gw = if r.gpu_w { "W" } else { "R" };
+        parts.push(format!(
+            "#{}({:#x},{}KB,{kind},{wc},{card},{gw}: ref={:.2}MB/{:.1}x land={:.2}->{:.2}MB/{:.1}x)",
+            r.id,
+            r.start,
+            r.len >> 10,
+            r.ref_b as f64 / 1e6 / frames,
+            r.ref_n as f64 / frames,
+            r.land_f as f64 / 1e6 / frames,
+            r.land_p as f64 / 1e6 / frames,
+            r.land_n as f64 / frames,
+        ));
+    }
+    tracing::info!(
+        "UMA top-10 buffers per frame ({} active; total ref={:.1}MB land={:.1}->{:.1}MB; top10={:.0}%): {}",
+        rows.len(),
+        tot_ref as f64 / 1e6 / frames,
+        tot_land_f as f64 / 1e6 / frames,
+        tot_land_p as f64 / 1e6 / frames,
+        pct,
+        parts.join(" | "),
+    );
 }
 
 

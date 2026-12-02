@@ -20,6 +20,8 @@ pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
 
 /// Since the last frame line: microseconds lists waited at their close.
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Phase A X-ray: nanoseconds lists waited at their close (consumed by `thin::line`).
+pub(crate) static XRAY_WAITED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Coming {
     /// What was found.
@@ -29,7 +31,9 @@ impl Coming {
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(found) = found.take() {
-                WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let elapsed = began.elapsed();
+                WAITED.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                XRAY_WAITED_NS.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
                 return found;
             }
             found = self.1.wait(found).unwrap_or_else(|e| e.into_inner());
