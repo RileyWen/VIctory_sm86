@@ -304,6 +304,20 @@ pub(crate) fn piece_is_thread_disjoint(
     if cs.threads[1] != 1 || cs.threads[2] != 1 || sites.is_empty() {
         return false;
     }
+    // In a multi-wave group (`group > 64`), an SGPR computed inside the shader
+    // (e.g. via `v_readfirstlane`) can vary across console waves, whereas
+    // kernel-entry SGPR inputs (`p.inputs`, user data / workgroup IDs) are
+    // identical across the entire workgroup. In a single-wave group (`<= 64`),
+    // every SGPR is shared across the whole group.
+    let single_wave_group = cs.threads.iter().product::<u32>() <= 64;
+    let uniform_sgprs: HashSet<Value> = if single_wave_group {
+        HashSet::new()
+    } else {
+        p.inputs
+            .iter()
+            .filter_map(|&(r, v)| matches!(r, Reg::S(_)).then_some(v))
+            .collect()
+    };
     let Some(v0) = p.inputs.iter().find(|&&(r, _)| r == Reg::V(0)).map(|&(_, v)| v) else {
         return false;
     };
@@ -336,7 +350,9 @@ pub(crate) fn piece_is_thread_disjoint(
         let Some(addr_val) = inst.read(Reg::V(*reg)) else {
             return false;
         };
-        let Some((base, shift)) = match_v0_slice(p, &defs, v0, addr_val) else {
+        let Some((base, shift)) =
+            match_v0_slice(p, &defs, v0, addr_val, single_wave_group, &uniform_sgprs)
+        else {
             return false;
         };
         let stride = 1u32.checked_shl(shift).unwrap_or(0);
@@ -391,6 +407,8 @@ fn match_v0_slice(
     defs: &HashMap<Value, (usize, usize)>,
     v0: Value,
     addr_val: Value,
+    single_wave_group: bool,
+    uniform_sgprs: &HashSet<Value>,
 ) -> Option<(SliceBase, u32)> {
     let &(b, i) = defs.get(&addr_val)?;
     let inst = &p.blocks[b].insts[i];
@@ -407,8 +425,14 @@ fn match_v0_slice(
     let as_base = |op: &Operand| -> Option<SliceBase> {
         match *op {
             Operand::Scalar { code, .. } if code != NULL => {
-                Some(SliceBase::Scalar(inst.read(Reg::S(code))?))
+                let sv = inst.read(Reg::S(code))?;
+                if single_wave_group || uniform_sgprs.contains(&sv) {
+                    Some(SliceBase::Scalar(sv))
+                } else {
+                    None
+                }
             }
+            Operand::Scalar { .. } => None,
             _ => inline_u32_const(op).map(|c| {
                 if c == 0 {
                     SliceBase::Zero
@@ -453,7 +477,9 @@ fn match_v0_slice(
                     return None;
                 };
                 let inner = inst.read(Reg::V(reg))?;
-                let (SliceBase::Zero, shift) = match_v0_slice(p, defs, v0, inner)? else {
+                let (SliceBase::Zero, shift) =
+                    match_v0_slice(p, defs, v0, inner, single_wave_group, uniform_sgprs)?
+                else {
                     return None;
                 };
                 Some((as_base(base_op)?, shift))
@@ -685,7 +711,12 @@ pub(crate) fn group_uniform_values(
                         Operand::Const(_) | Operand::Literal(_) => true,
                         _ => false,
                     });
-                    if alike {
+                    let reads_ok = inst.reads.iter().all(|&(reg, val)| {
+                        reg == Reg::S(ir::EXEC)
+                            || reg == Reg::S(ir::EXEC + 1)
+                            || same.contains(&val)
+                    });
+                    if alike && reads_ok {
                         same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
                     }
                 }

@@ -1492,4 +1492,137 @@ fn wave64_single_wave_atomic_then_read_keeps_meeting_barrier() {
         !needs.is_empty(),
         "atomic+read inside a lane branch must report `needs` for widen()"
     );
+
+    // Fix W1 regression: multi-wave `PAIR_MEETINGS` (`group = 128`, 2-D `[16, 8, 1]`
+    // with `v_readlane_b32` so `console_lanes = true`) MUST also keep
+    // `atomic_read_race` ordered (`wave_size == Some(64)` + non-empty `needs`
+    // when branched) rather than dropping `self.meet()` barriers!
+    let mut mw_branched = branched_words.to_vec();
+    mw_branched.extend([0xD760_0007, 0x0001_7F05]); // v_readlane_b32 s7, v5, 63
+    let mut mw_native = native_of(&mw_branched, true, 128);
+    if let StageIo::Cs(cs) = &mut mw_native.io {
+        cs.threads = [16, 8, 1];
+        cs.rsrc2 |= 1 << 15;
+    }
+    let mwp = ir::build(&mw_native.code, mw_native.wave64, mw_native.vgprs).expect("ir::build");
+    let mwst = structure::structure(&mwp).expect("structure");
+    let mwres = resource::track(&mwp, &mw_native.layout, mw_native.stage, Some(&mwst)).expect("track");
+    let mwio = io::raise(&mwp, &mw_native).expect("io");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    lower::take_needs();
+    let mw_res = lower::with_pair_meetings(|| {
+        lower::lower_counted(
+            &lower::Parts {
+                native: &mw_native,
+                p: &mwp,
+                st: &mwst,
+                io: &mwio,
+                res: &mwres,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            },
+            false,
+        )
+    });
+    let mw_needs = lower::take_needs();
+    lower::TEST_HOST_WAVE.set(was);
+    let mw_lowered = mw_res.expect("lower multi-wave branched");
+    assert_eq!(
+        mw_lowered.wave_size,
+        Some(64),
+        "PAIR_MEETINGS multi-wave atomic+read must stay wave64 and request widening"
+    );
+    assert!(
+        !mw_needs.is_empty(),
+        "PAIR_MEETINGS multi-wave atomic+read must remain ordered and request widening"
+    );
+}
+
+/// Fix W2 & W3 regressions:
+/// 1. A single `ds_add_rtn_u32` inside a loop (`fwd[k] == true`) must be
+///    flagged in `atomic_read_race` so the two 32-lane host halves cannot
+///    interleave loop iterations out-of-order.
+/// 2. `piece_is_thread_disjoint` must reject a potentially wave-varying SGPR
+///    base in a multi-wave (`group = 128`) compute group while still accepting
+///    a workgroup-uniform input SGPR base (or any SGPR in a 64-thread group).
+#[test]
+fn wave64_looped_atomic_rtn_and_multiwave_sgpr_disjoint_are_guarded() {
+    // 1. Loop with a single `ds_add_rtn_u32` (no plain reads/writes):
+    let loop_words = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7E0E_0284, // v_mov_b32 v7, 4
+        // loop:
+        0xD880_0000,
+        0x0500_0403, // ds_add_rtn_u32 v6, v3(=0), v4(=1)
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7DA8_0B07, // v_cmpx_gt_u32 exec, v7, v5
+        0xBF89_FFFB, // s_cbranch_execnz loop
+    ];
+    let mut native = native_of(&loop_words, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.threads = [128, 1, 1];
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let order = lower::lds_order(&p, &st, &native);
+    assert!(
+        !order.atomic_read_race.is_empty(),
+        "single looped ds_add_rtn_u32 must be flagged in atomic_read_race"
+    );
+
+    // 2. Workgroup-uniform input SGPR `s0 + (v0 << 2)` stays disjoint in both
+    //    64-thread and 128-thread groups, whereas a wave-varying SGPR computed
+    //    via `v_readfirstlane_b32 s7, v0` is disjoint ONLY in a single-wave
+    //    64-thread group and MUST keep barriers in a 128-thread multi-wave group.
+    let input_sgpr_words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A02_0200, // v_add_nc_u32 v1, s0, v1
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0300_0001, // ds_read_b32 v3, v1
+    ];
+    let mut n128_in = native_of(&input_sgpr_words, true, 128);
+    if let StageIo::Cs(cs) = &mut n128_in.io {
+        cs.threads = [128, 1, 1];
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p128_in = ir::build(&n128_in.code, n128_in.wave64, n128_in.vgprs).expect("ir::build");
+    let st128_in = structure::structure(&p128_in).expect("structure");
+    assert_eq!(lower::lds_order(&p128_in, &st128_in, &n128_in).unordered.len(), 2);
+
+    let wave_sgpr_words = [
+        0x7E0E_0500, // v_readfirstlane_b32 s7, v0 (wave-varying in multi-wave group)
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A02_0207, // v_add_nc_u32 v1, s7, v1
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0300_0001, // ds_read_b32 v3, v1
+    ];
+    let mut n64 = native_of(&wave_sgpr_words, true, 64);
+    if let StageIo::Cs(cs) = &mut n64.io {
+        cs.threads = [64, 1, 1];
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p64 = ir::build(&n64.code, n64.wave64, n64.vgprs).expect("ir::build");
+    let st64 = structure::structure(&p64).expect("structure");
+    assert_eq!(lower::lds_order(&p64, &st64, &n64).unordered.len(), 2);
+
+    let mut n128 = native_of(&wave_sgpr_words, true, 128);
+    if let StageIo::Cs(cs) = &mut n128.io {
+        cs.threads = [128, 1, 1];
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p128 = ir::build(&n128.code, n128.wave64, n128.vgprs).expect("ir::build");
+    let st128 = structure::structure(&p128).expect("structure");
+    assert!(
+        lower::lds_order(&p128, &st128, &n128).unordered.is_empty(),
+        "multi-wave group must not assume wave-varying SGPR base is disjoint across waves"
+    );
 }

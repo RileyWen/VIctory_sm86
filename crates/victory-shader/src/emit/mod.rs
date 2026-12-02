@@ -413,9 +413,10 @@ pub mod fast_float {
     /// `v_sin_f32` / `v_cos_f32`: keep `x - round_ne(x)` whole-turn reduction for
     /// large-angle accuracy while dropping the two exact-zero `OEQ+Select` guards.
     pub const TRIG_RANGE: u32 = 256;
-    /// Default SM86 fast-float profile: all 7 NaN-safe fast-float paths
-    /// (excluding unguarded `LEGACY_MUL` and unreduced `TRIG`; set `=495` to
-    /// re-enable `LEGACY_MUL`, `=0` for strict RDNA2).
+    /// Default SM86 fast-float profile: all 7 NaN/sign-safe fast-float paths
+    /// (`MAX_MIN | MED3 | FRACT | F16_RTZ | FMAD | NORM_MUL | TRIG_RANGE` = 493;
+    /// excluding only unguarded `LEGACY_MUL` and unreduced `TRIG`; set `=0` for
+    /// strict RDNA2).
     pub const DEFAULT: u32 = MAX_MIN | MED3 | FRACT | F16_RTZ | FMAD | NORM_MUL | TRIG_RANGE;
     pub const ALL: u32 = DEFAULT | LEGACY_MUL | TRIG;
 }

@@ -1111,13 +1111,13 @@ pub(super) struct LdsOrder {
     /// Of `unordered`, the reads near an LDS atomic: the two halves of a console wave may see
     /// different values there ([`lane_uniform`] does not take them as alike).
     pub(super) unstable: HashSet<(usize, usize)>,
-    /// Subset of `unordered` that is only safe under loose multi-wave atomic
-    /// semantics (`PAIR_MEETINGS` / `LOCAL_WAVES`): a barrier-free piece with
-    /// both `Kind::Atomic` and `Kind::Read` (and no `all_single_wave` /
-    /// `all_disjoint` proof). In lockstep single-wave Wave64→Wave32 lowering
-    /// (e.g. `water_shading:CS_TransmissionVolumetrics_Tiled` reducing tile
-    /// depth via `ds_min`/`ds_max` then reading via `ds_read_b32`), the two
-    /// 32-lane host waves must still meet between the atomic and the read.
+    /// Subset of `unordered` that is only safe when each host wave runs
+    /// independently (`LOCAL_WAVES`): a barrier-free piece with either
+    /// `Kind::Atomic` + `Kind::Read` or a multi/looped `_rtn` atomic reduction
+    /// (and no `all_single_wave` / `all_disjoint` proof). Whenever a 64-lane
+    /// console wave is split across two 32-lane host waves (both single-wave
+    /// lockstep and multi-wave `PAIR_MEETINGS`), the two halves MUST still
+    /// meet (`self.meet()`) between these accesses.
     pub(super) atomic_read_race: HashSet<(usize, usize)>,
     /// LDS atomics in a loop that no plain LDS write or read leads into or stands in: they get
     /// no meeting of the host waves ([`loop_atomics_on`]), with or without
@@ -1237,12 +1237,15 @@ pub(super) fn lds_order(
         let reads = near.iter().any(|a| a.2 == Kind::Read);
         let writes = near.iter().any(|a| a.2 == Kind::Write);
         let atomics = near.iter().any(|a| a.2 == Kind::Atomic);
-        let multi_atomic_rtn = atomics
-            && !reads
-            && near.iter().filter(|a| a.2 == Kind::Atomic).count() >= 2
+        let has_atomic_rtn = atomics
             && near.iter().any(|a| {
                 a.2 == Kind::Atomic && p.blocks[a.0].insts[a.1].name().contains("_rtn")
             });
+        // Multiple atomics with `_rtn` OR a single `_rtn` atomic inside a cycle
+        // (`fwd[k]`) can interleave out-of-order across the two 32-lane host
+        // halves if left unordered.
+        let atomic_rtn_race = has_atomic_rtn
+            && (fwd[k] || near.iter().filter(|a| a.2 == Kind::Atomic).count() >= 2);
         let all_disjoint = !all_single_wave && writes && {
             let sites: Vec<(usize, usize)> = near.iter().map(|a| (a.0, a.1)).collect();
             wave_opt::piece_is_thread_disjoint(p, native, &sites)
@@ -1262,7 +1265,7 @@ pub(super) fn lds_order(
             };
             if !ordered {
                 out.unordered.insert((b, i));
-                if !all_single_wave && !all_disjoint && atomics && (reads || multi_atomic_rtn) {
+                if !all_single_wave && !all_disjoint && atomics && (reads || atomic_rtn_race) {
                     out.atomic_read_race.insert((b, i));
                 }
                 if kind == Kind::Read && atomics && !all_t0 && !all_disjoint {
@@ -1880,14 +1883,20 @@ impl<'a> Lower<'a> {
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
-            let loose_atomics = PAIR_MEETINGS.get() || LOCAL_WAVES.get();
-            let need_unordered = loose_atomics || (x.native.wave64 && host_max_wave() == 32);
+            let local_waves = LOCAL_WAVES.get();
+            let need_unordered =
+                PAIR_MEETINGS.get() || local_waves || (x.native.wave64 && host_max_wave() == 32);
             let mut all = if need_unordered || loop_atomics_on() {
                 lds_order(p, x.st, x.native)
             } else {
                 LdsOrder::default()
             };
-            if !loose_atomics {
+            // Only `LOCAL_WAVES` runs each 32-lane host wave independently.
+            // Both single-wave Wave64→Wave32 AND multi-wave `PAIR_MEETINGS`
+            // split each 64-lane console wave across two 32-lane host waves,
+            // so atomic+read and multi/looped `_rtn` atomic pieces MUST keep
+            // `self.meet()` barriers.
+            if !local_waves {
                 for site in &all.atomic_read_race {
                     all.unordered.remove(site);
                     all.unstable.remove(site);
@@ -3898,18 +3907,51 @@ impl<'a> Lower<'a> {
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero: under
-    /// [`fast_float::F16_RTZ`], clamps to `[-65504.0, 65504.0]` before
-    /// `legacyF32ToF16` (3 single-cycle SM86 ops vs 7, preventing bright HDR
-    /// specular/GI values `> 65504.0` from overflowing to `+Inf` on NVIDIA).
+    /// [`fast_float::F16_RTZ`], selects the tightest SM86-exact sequence using
+    /// static `bounded()` range proofs:
+    /// - Provably `|f| <= 2^15` (`bounded <= 15.0`, finite & non-NaN, e.g.
+    ///   saturated/UNORM/SNORM/trig): **1 op** (`legacyF32ToF16(f)` directly).
+    /// - Provably finite (`bounded.is_some()`, never NaN, may exceed `65504.0`):
+    ///   **3 ops** (`FMax(-65504)` + `FMin(65504)` + `legacyF32ToF16`).
+    /// - Dynamic unknown (may overflow OR be `NaN`): **5 ops** (clamp +
+    ///   `fcmp uno` + `select` preserving `NaN` so `FMax` never turns `NaN` into
+    ///   `-65504.0` / `0xFBFF`, still beating the 7-op round-trip).
     fn f16_toward_zero(&mut self, f: V) -> V {
         if host_fast_float() & super::fast_float::F16_RTZ != 0 {
+            let c = self.cur;
+            if let Some(bound) = self.s.m.bounded(f, 12) {
+                if bound <= 15.0 {
+                    return self.s.op(
+                        c,
+                        "legacyF32ToF16",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        130,
+                        &[f],
+                    );
+                }
+                let neg_max = self.s.m.f32((-65504.0f32).to_bits());
+                let pos_max = self.s.m.f32(65504.0f32.to_bits());
+                let lo = self.binary(35, f, neg_max);
+                let clamped = self.binary(36, lo, pos_max);
+                return self.s.op(
+                    c,
+                    "legacyF32ToF16",
+                    Attr::ReadNone,
+                    self.s.t.i32,
+                    130,
+                    &[clamped],
+                );
+            }
             let neg_max = self.s.m.f32((-65504.0f32).to_bits());
             let pos_max = self.s.m.f32(65504.0f32.to_bits());
             let lo = self.binary(35, f, neg_max);
             let clamped = self.binary(36, lo, pos_max);
+            let is_nan = self.s.m.cmp(c, pred::UNO, f, f);
+            let safe = self.s.m.select(c, is_nan, f, clamped);
             return self
                 .s
-                .op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[clamped]);
+                .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[safe]);
         }
         self.f16_toward_zero_exact(f)
     }
@@ -4080,14 +4122,19 @@ impl<'a> Lower<'a> {
         }
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
-        if ff & super::fast_float::TRIG_RANGE != 0 {
-            let k = self.s.m.f32(TWO_PI.to_bits());
-            let angle = self.s.m.bin(c, Bin::Mul, part, k);
-            return self.unary(if cosine { 12 } else { 13 }, angle);
-        }
         let zero = self.s.m.f32(0);
-        let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
-        let part = self.s.m.select(c, is_zero, x, part);
+        // Under `TRIG_RANGE`: drop the `-0.0` sign-preserving `is_zero` branch
+        // before scaling, while keeping the exact quarter/half-turn zero guard
+        // (`|part| == 0.25/0.5 -> +0.0`). On SM86, `|part|` folds into `FSETP`
+        // for free and executes in parallel under `MUFU.SIN/COS` SFU latency,
+        // preventing `-4.37e-8` / `-8.74e-8` negative epsilons from turning
+        // downstream `sqrt`/`pow` into `NaN`.
+        let part = if ff & super::fast_float::TRIG_RANGE != 0 {
+            part
+        } else {
+            let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
+            self.s.m.select(c, is_zero, x, part)
+        };
         let k = self.s.m.f32(TWO_PI.to_bits());
         let angle = self.s.m.bin(c, Bin::Mul, part, k);
         let r = self.unary(if cosine { 12 } else { 13 }, angle);
