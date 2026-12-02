@@ -569,6 +569,19 @@ impl Module {
                         }
                     },
                     (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
+                    // `legacyF16ToF32(legacyF32ToF16(x))` of a bounded float is bounded <= 2^16.
+                    (131, [h]) => {
+                        let V::Inst(j) = *h else { return None };
+                        let Op::Call(_, inner) = &self.insts[j as usize].op else {
+                            return None;
+                        };
+                        let (_, 130) = self.int_k(*inner.first()?)? else {
+                            return None;
+                        };
+                        let src = *inner.get(1)?;
+                        let b = of(src)?;
+                        (b < 16.0).then_some(b)
+                    }
                     _ => None,
                 }
             }

@@ -388,7 +388,9 @@ pub mod fast_float {
     /// `-0.0 < +0.0` sign-ordering wrapper.
     pub const MAX_MIN: u32 = 1;
     /// `v_mul_legacy_f32` / `v_mad_legacy_f32`: plain `fmul` without the
-    /// `0 * Inf/NaN = 0` compare+select guard (exact for all finite numbers).
+    /// `0 * Inf/NaN = 0` guard (opt-in via bit 2; when unset, `FLOAT_SIMPLIFY`
+    /// still emits plain `fmul`/`fmad` for ~70%+ provably finite operands and
+    /// uses a 3-op `FMin(|a|, |b|) == 0` guard for unknown dynamic operands).
     pub const LEGACY_MUL: u32 = 2;
     /// `v_med3_f32` / `v_med3_f16`: 4-op `FMin`/`FMax` median without the 3×
     /// `is_nan_f32` NaN-to-min fallback (exact for all non-NaN inputs).
@@ -398,8 +400,9 @@ pub mod fast_float {
     /// `v_sin_f32` / `v_cos_f32`: `x * 2π -> Sin/Cos` without whole-turn range
     /// reduction and quarter/half-turn exact-zero guards (opt-in via bit 16).
     pub const TRIG: u32 = 16;
-    /// `f16_toward_zero` (`v_cvt_pkrtz_f16_f32` etc.): single `legacyF32ToF16`
-    /// without the 6-op round-trip RTZ correction (RTX hardware natively RTZs).
+    /// `f16_toward_zero` (`v_cvt_pkrtz_f16_f32` etc.): clamp to `[-65504, 65504]`
+    /// and emit a single `legacyF32ToF16` (3 ops vs 7, prevents `+Inf` overflow
+    /// on NVIDIA hardware).
     pub const F16_RTZ: u32 = 32;
     /// `v_mad_*` / `v_mac_*`: single-cycle `dx.op.tertiary.f32(46)` (`FMad`,
     /// SM86 `FFMA`) instead of separate `fmul` + `fadd`.
@@ -410,12 +413,11 @@ pub mod fast_float {
     /// `v_sin_f32` / `v_cos_f32`: keep `x - round_ne(x)` whole-turn reduction for
     /// large-angle accuracy while dropping the two exact-zero `OEQ+Select` guards.
     pub const TRIG_RANGE: u32 = 256;
-    /// Default SM86 fast-float profile: every safe fast-float path except raw
-    /// unreduced `TRIG` (`VICTORY_FAST_FLOAT=15` reverts to pre-Phase-S; `=0`
-    /// selects strict RDNA2).
-    pub const DEFAULT: u32 =
-        MAX_MIN | LEGACY_MUL | MED3 | FRACT | F16_RTZ | FMAD | NORM_MUL | TRIG_RANGE;
-    pub const ALL: u32 = DEFAULT | TRIG;
+    /// Default SM86 fast-float profile: all 7 NaN-safe fast-float paths
+    /// (excluding unguarded `LEGACY_MUL` and unreduced `TRIG`; set `=495` to
+    /// re-enable `LEGACY_MUL`, `=0` for strict RDNA2).
+    pub const DEFAULT: u32 = MAX_MIN | MED3 | FRACT | F16_RTZ | FMAD | NORM_MUL | TRIG_RANGE;
+    pub const ALL: u32 = DEFAULT | LEGACY_MUL | TRIG;
 }
 
 /// `VICTORY_FAST_FLOAT`'s value; [`fast_float::DEFAULT`] when unset or
@@ -1551,7 +1553,7 @@ mod tests {
     #[test]
     fn the_fast_float_switch_parses_or_uses_default() {
         let (all, def) = (super::fast_float::ALL, super::fast_float::DEFAULT);
-        assert_eq!(def, 495);
+        assert_eq!(def, 493);
         assert_eq!(all, 511);
         assert_eq!(super::parse_fast_float(None), def);
         assert_eq!(super::parse_fast_float(Some("0")), 0);

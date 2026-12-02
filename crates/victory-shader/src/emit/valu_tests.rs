@@ -2391,3 +2391,93 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
         }
     }
 }
+
+/// Phase S fix regression (RTX 3080 SM 6.6 hardware test): under
+/// `fast_float::DEFAULT` (`F16_RTZ` active), `v_cvt_pkrtz_f16_f32` must clamp
+/// finite bright HDR values `> 65504.0` to `±65504.0` (`0x7BFF`/`0xFBFF`)
+/// instead of overflowing to `±Inf` (`0x7C00`/`0xFC00`).
+#[test]
+fn phase_s_f16_rtz_clamps_overflow_without_inf() {
+    use super::fast_float;
+    use super::lower::{TEST_FAST_FLOAT, TEST_RDNA};
+
+    // VOP2 0x2F: v_cvt_pkrtz_f16_f32 v0, v1, v2
+    let inst = (0x2Fu32 << 25) | (0 << 17) | (2 << 9) | (256 + 1);
+    TEST_RDNA.set(Some(0));
+    TEST_FAST_FLOAT.set(Some(fast_float::DEFAULT));
+    let shader = build_valu_cs(&[inst]);
+    TEST_FAST_FLOAT.set(None);
+    TEST_RDNA.set(None);
+
+    let cases: &[(f32, f32, u16, u16)] = &[
+        (70000.0, -70000.0, 0x7BFF, 0xFBFF),
+        (65520.0, 65504.0, 0x7BFF, 0x7BFF),
+        (1.5, -0.5, 0x3E00, 0xB800),
+        (0.0, -0.0, 0x0000, 0x8000),
+        (f32::INFINITY, f32::NEG_INFINITY, 0x7BFF, 0xFBFF),
+    ];
+    let inputs: Vec<[u32; 4]> = cases
+        .iter()
+        .map(|&(a, b, _, _)| [a.to_bits(), b.to_bits(), 0, 0])
+        .collect();
+    run_cases(&shader, &inputs, |backend, i, _, got| {
+        let lo = (got & 0xFFFF) as u16;
+        let hi = (got >> 16) as u16;
+        let (a, b, want_lo, want_hi) = cases[i];
+        assert_eq!(
+            (lo, hi),
+            (want_lo, want_hi),
+            "{backend}: v_cvt_pkrtz_f16_f32({a}, {b}) = ({lo:#06x}, {hi:#06x}), want ({want_lo:#06x}, {want_hi:#06x})"
+        );
+    });
+}
+
+/// Phase S fix regression (RTX 3080 SM 6.6 hardware test): under
+/// `fast_float::DEFAULT` (3-op SM86 `FMin(|a|, |b|) == 0` guard + `FMAD`),
+/// `v_mul_legacy_f32` and `v_mad_legacy_f32` preserve `0 * Inf = 0` and
+/// `0 * NaN = 0` on dynamic unbounded operands without producing NaN.
+#[test]
+fn phase_s_legacy_mul_and_mad_keep_zero_times_inf_and_nan_zero() {
+    use super::fast_float;
+    use super::lower::{TEST_FAST_FLOAT, TEST_RDNA};
+
+    // VOP2 0x07: v_mul_legacy_f32 v0, v1, v2
+    let mul_inst = (0x07u32 << 25) | (0 << 17) | (2 << 9) | (256 + 1);
+    // VOP3 0x140: v_mad_legacy_f32 v0, v1, v2, v3
+    let mad_inst = [0xD540_0000u32, 0x101 | (0x102 << 9) | (0x103 << 18)];
+
+    TEST_RDNA.set(Some(0));
+    TEST_FAST_FLOAT.set(Some(fast_float::DEFAULT));
+    let mul_shader = build_valu_cs(&[mul_inst]);
+    let mad_shader = build_valu_cs(&mad_inst);
+    TEST_FAST_FLOAT.set(None);
+    TEST_RDNA.set(None);
+
+    let cases: &[(f32, f32, f32, f32, f32)] = &[
+        (0.0, f32::INFINITY, 3.0, 0.0, 3.0),
+        (0.0, f32::NAN, 3.0, 0.0, 3.0),
+        (f32::INFINITY, 0.0, -2.5, 0.0, -2.5),
+        (f32::NAN, -0.0, 5.0, 0.0, 5.0),
+        (2.0, 3.0, 4.0, 6.0, 10.0),
+    ];
+    let inputs: Vec<[u32; 4]> = cases
+        .iter()
+        .map(|&(a, b, c, _, _)| [a.to_bits(), b.to_bits(), c.to_bits(), 0])
+        .collect();
+    run_cases(&mul_shader, &inputs, |backend, i, _, got| {
+        let got_f = f32::from_bits(got);
+        let (a, b, _, want_mul, _) = cases[i];
+        assert!(
+            !got_f.is_nan() && got_f == want_mul,
+            "{backend}: v_mul_legacy_f32({a}, {b}) = {got_f} ({got:#010x}), want {want_mul}"
+        );
+    });
+    run_cases(&mad_shader, &inputs, |backend, i, _, got| {
+        let got_f = f32::from_bits(got);
+        let (a, b, c, _, want_mad) = cases[i];
+        assert!(
+            !got_f.is_nan() && got_f == want_mad,
+            "{backend}: v_mad_legacy_f32({a}, {b}, {c}) = {got_f} ({got:#010x}), want {want_mad}"
+        );
+    });
+}

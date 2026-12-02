@@ -1448,6 +1448,21 @@ mod tests {
         drop_views(section, &[one, two], SIZE);
     }
 
+    /// A DirectStorage `title_memory_written` into one view of aliased
+    /// physical pages opens the guarded block at the other view too, so host
+    /// copies and placed-texture views at the alias VA update immediately.
+    #[test]
+    fn title_memory_written_opens_guarded_alias_views() {
+        let (section, one, two) = two_views(BLOCK);
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+        assert!(!writable(one));
+        title_memory_written(two, BLOCK, true);
+        assert!(writable(one), "alias VA must be opened when its sibling VA is written");
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        drop_views(section, &[one, two], BLOCK);
+    }
+
     /// A page shown in more than `MANY_VIEWS` views is guarded at each by
     /// itself: the others stay writable, and nothing looks through them all.
     #[test]

@@ -1237,6 +1237,12 @@ pub(super) fn lds_order(
         let reads = near.iter().any(|a| a.2 == Kind::Read);
         let writes = near.iter().any(|a| a.2 == Kind::Write);
         let atomics = near.iter().any(|a| a.2 == Kind::Atomic);
+        let multi_atomic_rtn = atomics
+            && !reads
+            && near.iter().filter(|a| a.2 == Kind::Atomic).count() >= 2
+            && near.iter().any(|a| {
+                a.2 == Kind::Atomic && p.blocks[a.0].insts[a.1].name().contains("_rtn")
+            });
         let all_disjoint = !all_single_wave && writes && {
             let sites: Vec<(usize, usize)> = near.iter().map(|a| (a.0, a.1)).collect();
             wave_opt::piece_is_thread_disjoint(p, native, &sites)
@@ -1256,7 +1262,7 @@ pub(super) fn lds_order(
             };
             if !ordered {
                 out.unordered.insert((b, i));
-                if !all_single_wave && !all_disjoint && atomics && reads {
+                if !all_single_wave && !all_disjoint && atomics && (reads || multi_atomic_rtn) {
                     out.atomic_read_race.insert((b, i));
                 }
                 if kind == Kind::Read && atomics && !all_t0 && !all_disjoint {
@@ -3872,18 +3878,14 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
-    /// conversion, one step back toward zero where it rounded away (which
-    /// also turns an overflow to infinity into the largest finite half).
-    fn f16_toward_zero(&mut self, f: V) -> V {
+    /// Exact RTZ conversion (`f32 -> f16` low bits) preserving `±Inf` and
+    /// stepping any finite overflow back to `±65504.0` (`0x7BFF`/`0xFBFF`).
+    fn f16_toward_zero_exact(&mut self, f: V) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let h = self
             .s
             .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
-        if host_fast_float() & super::fast_float::F16_RTZ != 0 {
-            return h;
-        }
         let back = self
             .s
             .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
@@ -3893,6 +3895,23 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let stepped = self.s.m.bin(c, Bin::Sub, h, one);
         self.s.m.select(c, away, stepped, h)
+    }
+
+    /// `f` as an f16 in the low bits, rounded toward zero: under
+    /// [`fast_float::F16_RTZ`], clamps to `[-65504.0, 65504.0]` before
+    /// `legacyF32ToF16` (3 single-cycle SM86 ops vs 7, preventing bright HDR
+    /// specular/GI values `> 65504.0` from overflowing to `+Inf` on NVIDIA).
+    fn f16_toward_zero(&mut self, f: V) -> V {
+        if host_fast_float() & super::fast_float::F16_RTZ != 0 {
+            let neg_max = self.s.m.f32((-65504.0f32).to_bits());
+            let pos_max = self.s.m.f32(65504.0f32.to_bits());
+            let lo = self.binary(35, f, neg_max);
+            let clamped = self.binary(36, lo, pos_max);
+            return self
+                .s
+                .op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[clamped]);
+        }
+        self.f16_toward_zero_exact(f)
     }
 
     /// `f` as an f16 in the low bits, rounded to nearest, ties to even, as the console's
@@ -3906,7 +3925,7 @@ impl<'a> Lower<'a> {
     fn f16_nearest(&mut self, f: V) -> V {
         let c = self.cur;
         let f32t = self.s.t.f32;
-        let lo = self.f16_toward_zero(f);
+        let lo = self.f16_toward_zero_exact(f);
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
         let hi = self.s.m.bin(c, Bin::Add, lo, one);
         let size = |l: &mut Self, h: V| {
@@ -4093,46 +4112,80 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
-    fn legacy_mul(&mut self, a: V, b: V) -> V {
+    /// Returns `Some(is_zero)` if `0 × anything = 0` needs a runtime guard, or
+    /// `None` when a plain IEEE product is provably exact (same operand, both
+    /// finite, or either operand a non-zero finite constant).
+    ///
+    /// When neither factor is provably finite and `float_simplify()` or
+    /// `rdna::LEGACY` is active, emits the 3-op SM86 native guard
+    /// `FMin(|a|, |b|) == 0.0` (IEEE `minNum` skips NaN and `|a|`/`|b|` fold
+    /// into `FMNMX` modifiers for free, handling both `0 * Inf = 0` and
+    /// `0 * NaN = 0` with one predicate register).
+    fn legacy_mul_zero_guard(&mut self, a: V, b: V) -> Option<V> {
         let c = self.cur;
         if host_fast_float() & super::fast_float::LEGACY_MUL != 0 {
-            return self.s.m.bin(c, Bin::Mul, a, b);
+            return None;
         }
         let rdna_legacy = host_rdna() & super::rdna::LEGACY != 0;
-        if rdna_legacy || float_simplify() {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let zero = self.s.m.f32(0);
-            // A product is not 0 only where one factor is 0 and the other an
-            // infinity or no number: never of a value with itself, nor of two
-            // finite ones, and only where the finite one of two is 0.
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
+        let simplify = rdna_legacy || float_simplify();
+        let zero = self.s.m.f32(0);
+        if simplify {
+            let (fa, fb) = (
+                self.s.m.bounded(a, 12).is_some(),
+                self.s.m.bounded(b, 12).is_some(),
+            );
+            let not_zero =
+                |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if a == b || (fa && fb) || not_zero(self, a) || not_zero(self, b) {
+                return None;
             }
             if fa || fb {
                 let asked = if fa { a } else { b };
-                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-                return self.s.m.select(c, z, zero, m);
+                return Some(self.s.m.cmp(c, pred::OEQ, asked, zero));
             }
-            if rdna_legacy {
-                let (a, b) = (self.unary(6, a), self.unary(6, b));
-                let asked = self.binary(36, a, b);
-                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-                return self.s.m.select(c, z, zero, m);
+            // Fast 3-op SM86/RDNA guard: `FMin(|a|, |b|) == 0.0` handles both
+            // `0 * Inf = 0` and `0 * NaN = 0` (minNum skips NaN). Only skips
+            // preserving `-0.0` sign when strict mode is not requested.
+            if rdna_legacy || host_fast_float() != 0 {
+                let (aa, bb) = (self.unary(6, a), self.unary(6, b));
+                let asked = self.binary(36, aa, bb);
+                return Some(self.s.m.cmp(c, pred::OEQ, asked, zero));
             }
-            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-            let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-            let z = self.s.m.bin(c, Bin::Or, az, bz);
-            return self.s.m.select(c, z, zero, m);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        Some(self.s.m.bin(c, Bin::Or, az, bz))
+    }
+
+    /// `0 × anything = 0`, as in D3D9.
+    fn legacy_mul(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        match self.legacy_mul_zero_guard(a, b) {
+            None => m,
+            Some(z) => {
+                let zero = self.s.m.f32(0);
+                self.s.m.select(c, z, zero, m)
+            }
+        }
+    }
+
+    /// `legacy_mul(a, b) + acc`: fuses into a single-cycle `FMad` (`FFMA`)
+    /// whenever [`fast_float::FMAD`] is active — zero guards for provably
+    /// safe operands (~70%+), and `Select(z, acc, FMad(a, b, acc))` when a
+    /// dynamic `0 * Inf/NaN = 0` guard is required.
+    fn legacy_mad(&mut self, a: V, b: V, acc: V, use_fmad: bool) -> V {
+        let c = self.cur;
+        if use_fmad {
+            let guard = self.legacy_mul_zero_guard(a, b);
+            let fma = self.fmad(a, b, acc);
+            return match guard {
+                None => fma,
+                Some(z) => self.s.m.select(c, z, acc, fma),
+            };
+        }
+        let m = self.legacy_mul(a, b);
+        self.s.m.bin(c, Bin::Add, m, acc)
     }
 
     // ---- lane booleans ----

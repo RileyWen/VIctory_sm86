@@ -630,39 +630,27 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let ff = host_fast_float();
+                let use_fmad = ff & crate::emit::fast_float::FMAD != 0;
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
-                    "v_mac_f32" if ff & crate::emit::fast_float::FMAD != 0 => self.fmad(a, bb, acc),
+                    "v_mac_f32" if use_fmad => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
-                    _ if ff & crate::emit::fast_float::FMAD != 0
-                        && ff & crate::emit::fast_float::LEGACY_MUL != 0 =>
-                    {
-                        self.fmad(a, bb, acc)
-                    }
-                    _ => {
-                        let m = self.legacy_mul(a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
-                    }
+                    _ => self.legacy_mad(a, bb, acc, use_fmad),
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let ff = host_fast_float();
-                let legacy = name == "v_mad_legacy_f32";
-                let r = if ff & crate::emit::fast_float::FMAD != 0
-                    && (!legacy || ff & crate::emit::fast_float::LEGACY_MUL != 0)
-                {
+                let use_fmad = host_fast_float() & crate::emit::fast_float::FMAD != 0;
+                let r = if name == "v_mad_legacy_f32" {
+                    self.legacy_mad(a, bb, cc, use_fmad)
+                } else if use_fmad {
                     self.fmad(a, bb, cc)
                 } else {
-                    let m = if legacy {
-                        self.legacy_mul(a, bb)
-                    } else {
-                        self.s.m.bin(c, Bin::Mul, a, bb)
-                    };
+                    let m = self.s.m.bin(c, Bin::Mul, a, bb);
                     self.s.m.bin(c, Bin::Add, m, cc)
                 };
                 float(self, r)

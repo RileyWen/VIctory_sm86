@@ -747,7 +747,7 @@ fn scheduler() -> Option<&'static Scheduler> {
 
 /// Waiting request backlog threshold at which adaptive burst workers wake up
 /// to accelerate scene transitions and loading screens (`0%` CPU below this).
-const BURST_THRESHOLD: usize = 64;
+const BURST_THRESHOLD: usize = 128;
 
 fn default_dstorage_workers(cpus: usize) -> usize {
     // On 6-core (<=12 logical CPU) systems, 3 decompression workers comfortably
@@ -762,12 +762,13 @@ fn default_dstorage_workers(cpus: usize) -> usize {
 
 fn default_dstorage_burst_workers(cpus: usize, explicit_workers: bool) -> usize {
     // On 6-core (<=12 logical CPU) systems without an explicit worker override,
-    // keep up to 3 extra BELOW_NORMAL burst workers parked for scene-switch
-    // streaming surges (`waiting >= 64`), bringing peak concurrency to 6.
+    // keep 1 extra BELOW_NORMAL burst worker parked for deep scene-switch
+    // streaming surges (`waiting >= 128`), capping peak concurrency at 4 so
+    // `victory-list` (thin) and `victory-submit` avoid L3/HT contention.
     if explicit_workers || cpus > 12 {
         0
     } else {
-        (cpus / 4).clamp(1, 3)
+        1
     }
 }
 
@@ -1678,45 +1679,24 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     Ok(())
 }
 
-/// Inflates a zlib stream into `out`, returning the bytes written. A stream
+/// Inflates a zlib stream into `out`, returning the bytes written. Uses
+/// one-shot whole-buffer SIMD `libdeflate` (`AVX2 + BMI2 + PCLMULQDQ`) for
+/// maximum single-core throughput on Mesh/animation streaming blocks. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+        static DECOMP: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
     }
-    INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
+    DECOMP.with_borrow_mut(|decomp| {
+        // Distinguish a valid empty zlib stream from insufficient destination
+        // space when `out.len() == 0` using a 1-byte scratch slice.
         let out_len = out.len();
         let mut scratch = [0u8; 1];
         let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
-            }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
+        match decomp.zlib_decompress(source, dest) {
+            Ok(written) if written <= out_len => Ok(written),
             other => {
                 tracing::debug!(?other, "dstorage: zlib stream");
                 Err(INVALID_DATA)
@@ -2776,6 +2756,13 @@ mod tests {
         *bad_adler.last_mut().unwrap() ^= 1;
         assert_eq!(inflate(&bad_adler, &mut out), Err(INVALID_DATA));
 
+        // Trailing padding bytes after a valid zlib footer are ignored cleanly.
+        let mut padded = packed.clone();
+        padded.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut out_pad = vec![0u8; plain.len()];
+        assert_eq!(inflate(&padded, &mut out_pad), Ok(plain.len()));
+        assert_eq!(out_pad, plain);
+
         // Corrupt header/payload fails, and subsequent valid inflate on the
         // same thread still succeeds (verifies thread-local state reset).
         let mut bad_body = packed.clone();
@@ -2812,8 +2799,8 @@ mod tests {
         assert_eq!(default_dstorage_workers(24), 24);
 
         assert_eq!(default_dstorage_burst_workers(6, false), 1);
-        assert_eq!(default_dstorage_burst_workers(8, false), 2);
-        assert_eq!(default_dstorage_burst_workers(12, false), 3);
+        assert_eq!(default_dstorage_burst_workers(8, false), 1);
+        assert_eq!(default_dstorage_burst_workers(12, false), 1);
         assert_eq!(default_dstorage_burst_workers(12, true), 0);
         assert_eq!(default_dstorage_burst_workers(16, false), 0);
     }

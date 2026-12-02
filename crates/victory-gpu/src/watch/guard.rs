@@ -1649,8 +1649,20 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    // A placed texture there changes with no descriptor written.
+    // A placed texture there (or at an alias VA) changes with no descriptor written.
+    notify_remapped_with_aliases(at, len);
+}
+
+/// Notifies the placed-texture queue that `[at, at + len)` and any alias VAs
+/// showing the same physical 64 KiB pages changed (eliminates the 4-frame
+/// `RECHECK_FRAMES` fallback and `blocks_shown_elsewhere` warnings).
+fn notify_remapped_with_aliases(at: usize, len: usize) {
     crate::descriptor::host::remapped(at, len);
+    for (_, others) in elsewhere(at, len) {
+        for other in others {
+            crate::descriptor::host::remapped(other, BLOCK);
+        }
+    }
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -1682,7 +1694,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
-    crate::descriptor::host::remapped(at, len);
+    notify_remapped_with_aliases(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
 }
 
@@ -1760,18 +1772,36 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
+    let aliases = elsewhere(at, len);
     {
         let mut g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
+        let mut guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if mode & 1 != 0 && guarded != 0 {
             open(&mut g, at, end);
         }
+        for (_, others) in &aliases {
+            for &other in others {
+                let b = other / BLOCK;
+                if g.protected.contains(b) {
+                    guarded += 1;
+                    if mode & 1 != 0 {
+                        open(&mut g, other, other + BLOCK);
+                    }
+                }
+            }
+        }
+        if pages {
+            WRITTEN[2].fetch_add(guarded, Relaxed);
+        }
     }
-    // A placed texture there changed with no descriptor written.
+    // A placed texture there (or at any alias VA showing the same physical
+    // pages) changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
+    for (_, others) in aliases {
+        for other in others {
+            crate::descriptor::host::page_written(other, BLOCK);
+        }
+    }
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
