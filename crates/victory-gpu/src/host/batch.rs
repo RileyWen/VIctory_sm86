@@ -515,7 +515,30 @@ impl Batch {
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {
-            for step in &list.deferred().copies {
+            let deferred = list.deferred();
+            if deferred.pre_built {
+                for (shadow, from, to) in &deferred.pre_spans {
+                    let (from, to) = (*from, *to);
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let at = if last.0 == key && key != 0 {
+                        last.1
+                    } else {
+                        match self.spans_at.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+                            std::collections::hash_map::Entry::Vacant(place) => {
+                                place.insert(self.spans.len());
+                                self.spans.push((shadow.clone(), from, to));
+                                self.spans.len() - 1
+                            }
+                        }
+                    };
+                    last = (key, at);
+                    let span = &mut self.spans[at];
+                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                }
+                continue;
+            }
+            for step in &deferred.copies {
                 let Step::Refresh(shadow, address, len) = step else {
                     continue;
                 };
@@ -544,7 +567,29 @@ impl Batch {
     /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
     /// order they first come, with the span of all their refreshes.
     pub(super) fn stale_under_flights(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-        stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
+        let mut pending = Vec::new();
+        if crate::watch::light() {
+            // Pre-filter clean pending copies under ONE shared `JOURNAL` read
+            // lock so `merge_under_writes` never locks `pending`/`copied` or
+            // calls `watch::writes()` on unchanged ranges.
+            crate::watch::with_journal(|j| {
+                for (shadow, from, to) in &self.spans {
+                    if shadow.writes_pending() && !shadow.nothing_new_with(j, *from, *to - *from) {
+                        pending.push((shadow.clone(), *from, *to));
+                    }
+                }
+            });
+        } else {
+            for (shadow, from, to) in &self.spans {
+                if shadow.writes_pending() {
+                    pending.push((shadow.clone(), *from, *to));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return pending;
+        }
+        stale_of(pending)
     }
 
     pub(super) fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
@@ -649,6 +694,27 @@ impl Batch {
                 part_cursor += 1;
             }
             let d = list.deferred();
+            if d.pre_built {
+                let wt = wide_textures();
+                for step in &d.pre_front {
+                    match step {
+                        super::list::PreFrontStep::Refresh(si, from, to) => {
+                            let key = std::sync::Arc::as_ptr(&d.pre_spans[*si].0) as usize;
+                            self.touches.push(Touch::Refresh(key, *from, *to));
+                        }
+                        super::list::PreFrontStep::Write(key) => {
+                            self.touches.push(Touch::Write(*key));
+                        }
+                        super::list::PreFrontStep::Texture(staging) if wt => {
+                            if self.texture_due(staging) {
+                                self.front_due.push(staging.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             for step in &d.copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {

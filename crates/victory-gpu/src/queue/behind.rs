@@ -112,6 +112,21 @@ pub(super) trait Work: Send {
     /// Telemetry hook when the join loop stops because no following entry is
     /// queued yet on the same queue before `limit`.
     fn note_join_empty() {}
+    /// Telemetry hook called when the join loop actually terminates, flushing
+    /// any pending reject reason recorded by the last failed `take_along`.
+    fn flush_join_reject() {}
+    /// Clears any tentative reject reason recorded during a cross-queue retry
+    /// once subsequent progress succeeded.
+    fn clear_join_reject() {}
+    /// Whether this work type allows interleaving ready heads of other queues
+    /// into one joined host submission (safe when all title queues submit to
+    /// the single host D3D12 direct queue).
+    fn cross_queue() -> bool {
+        false
+    }
+    /// Telemetry hook when a `Run` part from another title queue is fused into
+    /// the current submission batch.
+    fn note_cross_queue_joined() {}
     /// Waits briefly (up to `budget`) for a folded entry's translation to
     /// finish so a short batch can coalesce instead of splitting on `folded_busy`.
     fn settle_brief(_ask: &Self::Ask, _budget: std::time::Duration) -> bool {
@@ -132,9 +147,10 @@ struct State<W> {
     items: VecDeque<Entry<W>>,
     /// The number the next entry gets.
     next: u64,
-    /// The queue whose entry is being done now (it is no longer in `items`;
-    /// what that queue is given stays behind it all the same).
-    running: Option<usize>,
+    /// The queues whose entries are currently being executed in the active
+    /// batch (no longer in `items`; what any of these queues is given stays
+    /// behind the batch all the same).
+    running: Vec<usize>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -176,7 +192,7 @@ impl<W: Work> Lane<W> {
             state: Mutex::new(State {
                 items: VecDeque::new(),
                 next: 0,
-                running: None,
+                running: Vec::new(),
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -218,7 +234,7 @@ impl<W: Work> Lane<W> {
     /// in between.
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
-        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+        if always || state.running.contains(&queue) || state.items.iter().any(|e| e.queue == queue) {
             Self::put(&mut state, queue, what, 0);
         } else {
             now();
@@ -239,6 +255,11 @@ impl<W: Work> Lane<W> {
         self.work.notify_one();
     }
 
+    /// Whether any queue other than `queue` currently has pending work in the lane.
+    fn has_other_queue(&self, queue: usize) -> bool {
+        self.lock().items.iter().any(|e| e.queue != queue)
+    }
+
     /// Waits until everything in the line that is free to run has been done
     /// (what comes in after this call may not be).
     pub(super) fn drain(&self) {
@@ -246,7 +267,7 @@ impl<W: Work> Lane<W> {
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
-        if state.items.is_empty() && state.running.is_none() {
+        if state.items.is_empty() && state.running.is_empty() {
             return;
         }
         state.asked += 1;
@@ -370,7 +391,8 @@ impl<W: Work> Lane<W> {
             let Some(entry) = state.items.remove(at) else {
                 return false;
             };
-            state.running = Some(entry.queue);
+            state.running.clear();
+            state.running.push(entry.queue);
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
@@ -387,30 +409,101 @@ impl<W: Work> Lane<W> {
             // everything after it (they share its number; the first of them
             // is found first).
             let mut state = self.lock();
-            state.running = None;
+            state.running.clear();
             let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
             Self::unfold(&mut state, at, entry);
             drop(state);
             self.moved.notify_all();
             return true;
         }
-        // What follows it in its queue, if that can go with it. (Nobody else
-        // takes anything out, and what comes in goes to the end.)
+        // What follows it (on its own queue, and when `W::cross_queue()` is
+        // enabled, ready heads of other queues before the next Present), if
+        // that can go with it. (Nobody else takes anything out, and what comes
+        // in goes to the end.)
+        let cross_ok = W::cross_queue();
+        let mut absorbed_queues: Vec<usize> = vec![entry.queue];
+        let mut active_queue = entry.queue;
+        let mut tried_queues: Vec<usize> = Vec::new();
+        let mut last_stop_empty = false;
+        let mut last_stop_folded = false;
+        let mut recorded_reject = false;
+        // Never fuse work submitted after an upcoming Present across a frame boundary.
+        let join_limit = if runs > 0 && !forced && cross_ok {
+            let state = self.lock();
+            state
+                .items
+                .iter()
+                .take_while(|e| e.number < limit)
+                .find(|e| e.what.shows())
+                .map_or(limit, |e| e.number)
+        } else {
+            limit
+        };
+        W::clear_join_reject();
         while runs > 0 && !forced {
-            let next = {
+            let picked = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| Some((at, state.items.remove(at)?)))
+                let try_q = |state: &mut State<W>, q: usize| -> Option<(usize, Entry<W>, bool)> {
+                    let at = state.items.iter().position(|e| e.queue == q && e.number < join_limit)?;
+                    let e = state.items.remove(at)?;
+                    let added_running = if !state.running.contains(&q) {
+                        state.running.push(q);
+                        true
+                    } else {
+                        false
+                    };
+                    Some((at, e, added_running))
+                };
+                if !tried_queues.contains(&active_queue) {
+                    match try_q(&mut state, active_queue) {
+                        Some(found) => Some(found),
+                        None => {
+                            tried_queues.push(active_queue);
+                            last_stop_empty = true;
+                            None
+                        }
+                    }
+                } else if cross_ok {
+                    let next_q = state
+                        .items
+                        .iter()
+                        .take_while(|e| e.number < join_limit)
+                        .find(|e| !tried_queues.contains(&e.queue))
+                        .map(|e| e.queue);
+                    next_q.and_then(|q| try_q(&mut state, q))
+                } else {
+                    None
+                }
             };
-            let Some((at, next)) = next else {
-                W::note_join_empty();
+            let Some((at, next, added_running)) = picked else {
+                if cross_ok {
+                    let more_untried = {
+                        let state = self.lock();
+                        state
+                            .items
+                            .iter()
+                            .take_while(|e| e.number < join_limit)
+                            .any(|e| !tried_queues.contains(&e.queue))
+                    };
+                    if more_untried {
+                        continue;
+                    }
+                }
+                if recorded_reject {
+                    W::flush_join_reject();
+                } else if last_stop_folded {
+                    W::note_folded_busy();
+                } else if last_stop_empty {
+                    W::note_join_empty();
+                }
                 break;
             };
+            let cand_queue = next.queue;
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let ask = next.what.ask();
                 let mut free = ask.as_ref().is_none_or(W::met);
-                if !free && runs < 4 {
+                if !free && runs < 4 && cand_queue == active_queue {
                     static FOLDED_WAIT_US: OnceLock<u64> = OnceLock::new();
                     let wait_us = *FOLDED_WAIT_US.get_or_init(|| {
                         std::env::var("VICTORY_FOLDED_WAIT_US")
@@ -426,38 +519,73 @@ impl<W: Work> Lane<W> {
                 }
                 let mut state = self.lock();
                 if free {
+                    if added_running {
+                        state.running.retain(|&q| q != cand_queue);
+                    }
                     Self::unfold(&mut state, at, next);
                     continue;
                 }
                 state.items.insert(at, next);
-                W::note_folded_busy();
-                break;
+                if added_running {
+                    state.running.retain(|&q| q != cand_queue);
+                }
+                tried_queues.push(cand_queue);
+                last_stop_folded = true;
+                if !cross_ok {
+                    W::note_folded_busy();
+                    break;
+                }
+                continue;
             }
             let Entry { number, queue, what, mark: theirs } = next;
             let waits = what.ask().is_some() && what.raises();
+            let is_cross = queue != entry.queue;
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
+                    if !absorbed_queues.contains(&queue) {
+                        absorbed_queues.push(queue);
+                    }
+                    if is_cross && run {
+                        W::note_cross_queue_joined();
+                    }
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
                     }
+                    active_queue = queue;
+                    tried_queues.clear();
+                    last_stop_empty = false;
+                    last_stop_folded = false;
+                    recorded_reject = false;
+                    W::clear_join_reject();
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
-                    break;
+                    let mut state = self.lock();
+                    state.items.insert(at, Entry { number, queue, what, mark: theirs });
+                    if added_running {
+                        state.running.retain(|&q| q != queue);
+                    }
+                    tried_queues.push(queue);
+                    recorded_reject = true;
+                    if !cross_ok {
+                        W::flush_join_reject();
+                        break;
+                    }
                 }
             }
         }
         if runs > 0 {
-            let floor = self.lock().floor(entry.queue);
+            let state = self.lock();
+            let floor = absorbed_queues.iter().map(|&q| state.floor(q)).max().unwrap_or(0);
+            drop(state);
             entry.what.marked(mark.max(floor));
         }
         entry.what.go(forced);
         {
             let mut state = self.lock();
-            state.running = None;
+            state.running.clear();
             state.presents -= usize::from(shows);
             state.runs -= runs;
         }
@@ -543,8 +671,22 @@ impl Work for Job {
 
     fn settle_brief(ask: &Ask, budget: std::time::Duration) -> bool {
         if let Ask::Lists(recordings) = ask {
-            let deadline = std::time::Instant::now() + budget;
-            recordings.iter().all(|r| r.wait_until(deadline))
+            let pending = recordings.iter().filter(|r| !r.done()).count();
+            if pending == 0 {
+                return true;
+            }
+            if pending > 8 {
+                return false;
+            }
+            let started = Instant::now();
+            let deadline = started + budget;
+            FOLDED_WAIT_STATS[0].fetch_add(1, Relaxed);
+            let done = recordings.iter().all(|r| r.wait_until(deadline));
+            if done {
+                FOLDED_WAIT_STATS[1].fetch_add(1, Relaxed);
+            }
+            FOLDED_WAIT_STATS[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+            done
         } else {
             false
         }
@@ -599,10 +741,35 @@ impl Work for Job {
         JOIN_REJECT[REJ_EMPTY].fetch_add(1, Relaxed);
     }
 
+    fn flush_join_reject() {
+        if let Some((idx, vu_why)) = LAST_REJECT.take() {
+            JOIN_REJECT[idx].fetch_add(1, Relaxed);
+            if let Some(why) = vu_why {
+                VALUE_UNMET_WHY[why].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    fn clear_join_reject() {
+        LAST_REJECT.set(None);
+    }
+
+    fn cross_queue() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let enabled = *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_JOIN_CROSS_QUEUE").is_some_and(|v| v == "1")
+        });
+        enabled && !crate::host::two_queues::on()
+    }
+
+    fn note_cross_queue_joined() {
+        CROSS_QUEUE_JOINED.fetch_add(1, Relaxed);
+    }
+
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
-            JOIN_REJECT[REJ_OTHER].fetch_add(1, Relaxed);
+            LAST_REJECT.set(Some((REJ_OTHER, None)));
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
@@ -610,28 +777,36 @@ impl Work for Job {
             Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..]),
             Job::Joined(queue, lists, order, parts, signals) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..]),
             _ => {
-                JOIN_REJECT[REJ_OTHER].fetch_add(1, Relaxed);
+                LAST_REJECT.set(Some((REJ_OTHER, None)));
                 return Err(next);
             }
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
         match &next {
-            Job::Value(_, wait) => {
+            Job::Value(wait_queue, wait) => {
                 let met = wait.met();
-                let ahead = !met && crate::host::late_met_known(wait) == Some(true);
-                if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
-                    JOIN_REJECT[REJ_VALUE_UNMET].fetch_add(1, Relaxed);
+                let late_known = if met { None } else { crate::host::late_met_known(wait) };
+                let ahead = !met && late_known == Some(true);
+                let batch_meets = !met && crate::host::hosts_will_meet(hosts().rev(), wait);
+                if !met && !ahead && !batch_meets {
+                    let why = crate::host::classify_value_unmet(
+                        hosts(),
+                        wait,
+                        late_known,
+                        LANE.has_other_queue(*wait_queue),
+                    );
+                    LAST_REJECT.set(Some((REJ_VALUE_UNMET, Some(why))));
                     return Err(next);
                 }
                 // Met by a flight in the air: on a queue of its own the
                 // submission would wait for it.
-                if ahead && crate::host::two_queues::on() && !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                if ahead && crate::host::two_queues::on() && !batch_meets {
                     crate::host::two_queues::value_passed(queue, wait);
                 }
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
-                    JOIN_REJECT[REJ_WAIT_UNMET].fetch_add(1, Relaxed);
+                    LAST_REJECT.set(Some((REJ_WAIT_UNMET, None)));
                     return Err(next);
                 }
             }
@@ -639,7 +814,7 @@ impl Work for Job {
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
                 if count >= most || lists.1.len() + runs.len() > most_lists {
-                    JOIN_REJECT[REJ_CAP_HIT].fetch_add(1, Relaxed);
+                    LAST_REJECT.set(Some((REJ_CAP_HIT, None)));
                     return Err(next);
                 }
                 if let Err(deny) = crate::host::joinable_check(hosts(), &runs) {
@@ -647,12 +822,12 @@ impl Work for Job {
                         crate::host::JoinDeny::CopyOrRun => REJ_COPY_OR_RUN,
                         crate::host::JoinDeny::BlockedBy => REJ_BLOCKED_BY,
                     };
-                    JOIN_REJECT[idx].fetch_add(1, Relaxed);
+                    LAST_REJECT.set(Some((idx, None)));
                     return Err(next);
                 }
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => {
-                JOIN_REJECT[REJ_OTHER].fetch_add(1, Relaxed);
+                LAST_REJECT.set(Some((REJ_OTHER, None)));
                 return Err(next);
             }
         }
@@ -788,6 +963,19 @@ const UNFOLDING: usize = 11;
 
 /// Exact reasons why the submit-join loop stopped coalescing a batch.
 static JOIN_REJECT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Producer breakdown of `REJ_VALUE_UNMET`:
+/// `[0]=in_flight_unknown, [1]=other_queue_pending, [2]=self_ts_or_mismatch, [3]=self_gpu_write, [4]=cpu_or_future`.
+static VALUE_UNMET_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Bounded `folded_busy` micro-wait counters: `[0]=attempts, [1]=succeeded, [2]=total_us`.
+static FOLDED_WAIT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Cross-queue `Run` parts fused into a joined submission (`VICTORY_JOIN_CROSS_QUEUE=1`).
+static CROSS_QUEUE_JOINED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Tentative reject reason from the latest failed `Job::take_along` in the
+    /// current join loop; flushed to `JOIN_REJECT` only when the loop terminates.
+    static LAST_REJECT: std::cell::Cell<Option<(usize, Option<usize>)>> = const { std::cell::Cell::new(None) };
+}
 const REJ_FOLDED_BUSY: usize = 0;
 const REJ_WAIT_UNMET: usize = 1;
 const REJ_VALUE_UNMET: usize = 2;
@@ -1055,16 +1243,30 @@ pub(super) fn line(frames: f64) {
         s[JOINED] / frames
     );
     let r: [f64; 8] = std::array::from_fn(|i| JOIN_REJECT[i].swap(0, Relaxed) as f64 / frames);
+    let vu: [f64; 5] = std::array::from_fn(|i| VALUE_UNMET_WHY[i].swap(0, Relaxed) as f64 / frames);
+    let fw_try = FOLDED_WAIT_STATS[0].swap(0, Relaxed) as f64 / frames;
+    let fw_ok = FOLDED_WAIT_STATS[1].swap(0, Relaxed) as f64 / frames;
+    let fw_ms = FOLDED_WAIT_STATS[2].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let xq_joined = CROSS_QUEUE_JOINED.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
-        "submit join stops per frame: empty {:.1}, folded_busy {:.1}, blocked_by {:.1}, copy_or_run {:.1}, value_unmet {:.1}, wait_unmet {:.1}, cap_hit {:.1}, present_other {:.1}",
+        "submit join stops per frame: empty {:.1}, folded_busy {:.1} (wait {:.1}/{:.1} ok, {:.2} ms), blocked_by {:.1}, copy_or_run {:.1}, value_unmet {:.1} (flight_unk {:.1}, other_q {:.1}, self_wr {:.1}, self_gpu {:.1}, cpu_fut {:.1}), wait_unmet {:.1}, cap_hit {:.1}, present_other {:.1}; cross_q_fused {:.1}",
         r[REJ_EMPTY],
         r[REJ_FOLDED_BUSY],
+        fw_ok,
+        fw_try,
+        fw_ms,
         r[REJ_BLOCKED_BY],
         r[REJ_COPY_OR_RUN],
         r[REJ_VALUE_UNMET],
+        vu[0],
+        vu[1],
+        vu[2],
+        vu[3],
+        vu[4],
         r[REJ_WAIT_UNMET],
         r[REJ_CAP_HIT],
         r[REJ_OTHER],
+        xq_joined,
     );
 }
 
@@ -1328,7 +1530,7 @@ mod tests {
         assert_eq!(value(f), 0);
         assert!(log.lock().unwrap().is_empty());
         // A fence behind a submission being done (no longer in the line).
-        while lane.lock().running.is_none() {
+        while lane.lock().running.is_empty() {
             std::thread::yield_now();
         }
         lane.push(1, [T::Run("second", log.clone())]);
@@ -1356,5 +1558,95 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// Cross-queue test work type with `cross_queue() == true`.
+    enum X {
+        Wait(usize, u64),
+        Signal(usize, u64, Log),
+        Present(&'static str, Log),
+        Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
+    }
+
+    impl Work for X {
+        type Ask = (usize, u64);
+        fn ask(&self) -> Option<(usize, u64)> {
+            match self {
+                &X::Wait(fence, value) => Some((fence, value)),
+                _ => None,
+            }
+        }
+        fn met(ask: &(usize, u64)) -> bool {
+            crate::fence::completed(ask.0 as This) >= ask.1
+        }
+        fn shows(&self) -> bool {
+            matches!(self, X::Present(..))
+        }
+        fn runs(&self) -> bool {
+            matches!(self, X::Group(..))
+        }
+        fn cross_queue() -> bool {
+            true
+        }
+        fn take_along(&mut self, next: X) -> Result<bool, X> {
+            let X::Group(names, _, signals) = self else {
+                return Err(next);
+            };
+            match next {
+                X::Group(more, ..) if names.len() < 8 => {
+                    names.extend(more);
+                    Ok(true)
+                }
+                X::Wait(f, v) if crate::fence::completed(f as This) >= v || signals.contains(&(f, v)) => Ok(false),
+                X::Signal(f, v, _) => {
+                    signals.push((f, v));
+                    Ok(false)
+                }
+                other => Err(other),
+            }
+        }
+        fn go(self, _: bool) {
+            match self {
+                X::Wait(..) => {}
+                X::Signal(f, v, log) => {
+                    crate::fence::set(f as This, v);
+                    log.lock().unwrap().push(format!("signal {v}"));
+                }
+                X::Present(name, log) => log.lock().unwrap().push(name.into()),
+                X::Group(names, log, signals) => {
+                    log.lock().unwrap().push(names.join("+"));
+                    for (f, v) in signals {
+                        crate::fence::set(f as This, v);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cross-queue fusion interleaves a graphics -> compute -> graphics ping-pong
+    /// into a single joined submission while never pulling post-Present work ahead.
+    #[test]
+    fn cross_queue_fusion_bridges_ping_pong_waits_and_respects_present() {
+        let lane: Lane<X> = Lane::new();
+        let log: Log = Default::default();
+        let fg = fence();
+        let fc = fence();
+        let g = |name| X::Group(vec![name], log.clone(), Vec::new());
+
+        // Frame 1: G1 signals fg=1, then waits fc=1 before G2; C1 waits fg=1 then signals fc=1.
+        lane.push(1, [g("g1"), X::Signal(fg, 1, log.clone()), X::Wait(fc, 1), g("g2")]);
+        lane.push(2, [X::Wait(fg, 1), g("c1"), X::Signal(fc, 1, log.clone())]);
+        lane.push(1, [X::Present("present1", log.clone())]);
+        // Frame 2 compute work pushed AFTER Present must NOT fuse ahead of Present!
+        lane.push(2, [g("c2_next_frame")]);
+
+        let limit = lane.lock().next;
+        lane.look(limit);
+
+        assert_eq!(*log.lock().unwrap(), ["g1+c1+g2", "present1", "c2_next_frame"]);
+        assert_eq!(value(fg), 1);
+        assert_eq!(value(fc), 1);
+        let state = lane.lock();
+        assert_eq!((state.presents, state.runs, state.items.len(), state.running.len()), (0, 0, 0, 0));
     }
 }

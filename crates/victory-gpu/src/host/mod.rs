@@ -1116,7 +1116,7 @@ pub(crate) use list::{HostList, PRELUDES_ALIVE, allocator_trim, compile, dred_an
 use list::*;
 pub(crate) use present::{METER_FPS_TENTHS, legal_for, legal_state, swap_format, transition};
 use present::*;
-pub(crate) use relay::{JoinDeny, joinable_check, joins, late, late_free_present, late_met, late_met_by, late_met_known, late_signal, relay, settle_for_fence, settle_for_present, settle_now, tiles_mapped_on, walls_trace, will_meet};
+pub(crate) use relay::{JoinDeny, classify_value_unmet, hosts_will_meet, joinable_check, joins, late, late_free_present, late_met, late_met_by, late_met_known, late_signal, relay, settle_for_fence, settle_for_present, settle_now, tiles_mapped_on, walls_trace};
 #[cfg(feature = "diagnostics")]
 pub(crate) use relay::{wide_write};
 use relay::*;
@@ -1284,6 +1284,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                refresh_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),

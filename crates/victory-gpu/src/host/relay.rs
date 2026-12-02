@@ -596,7 +596,11 @@ pub(super) fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: 
     // Destinations of copies at their place, if a step reads them.
     let mut placed: Vec<(usize, usize)> = Vec::new();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        if deferred.pre_built && deferred.blocking_steps.is_empty() {
+            continue;
+        }
+        let check_step = |step: &Step, placed: &mut Vec<(usize, usize)>| -> Option<usize> {
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -657,6 +661,20 @@ pub(super) fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: 
                     }
                 },
                 Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+            }
+            None
+        };
+        if deferred.pre_built {
+            for &idx in &deferred.blocking_steps {
+                if let Some(why) = check_step(&deferred.copies[idx], &mut placed) {
+                    return Some(why);
+                }
+            }
+        } else {
+            for step in &deferred.copies {
+                if let Some(why) = check_step(step, &mut placed) {
+                    return Some(why);
+                }
             }
         }
     }
@@ -850,13 +868,93 @@ pub(crate) fn joinable_check<'a>(
     }
 }
 
-/// Whether a bottom-of-pipe write of `list` meets `wait`.
-pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool {
+/// Whether a bottom-of-pipe write `(at, what, n)` overlaps `wait`'s address and
+/// deterministically proves whether `wait` holds (`Some(true/false)`), or is
+/// non-deterministic / partial (`None`).
+#[inline]
+fn written_meets(
+    at: usize,
+    what: crate::queue::Written,
+    n: usize,
+    wait: &crate::list::ValueWait,
+) -> Option<bool> {
     let (address, bytes) = wait.place();
-    // The last write there says.
-    let deferred = list.deferred();
-    let last = deferred.writes.iter().rev().find(|(at, _, n)| *at < address + bytes && address < *at + *n);
-    matches!(last, Some((at, crate::queue::Written::Value(v), n)) if *at == address && *n >= bytes && wait.holds_for(*v))
+    match what {
+        crate::queue::Written::Value(v) if at == address && n >= bytes => Some(wait.holds_for(v)),
+        crate::queue::Written::Value(v) if bytes == 4 && n == 8 && at + 4 == address => {
+            Some(wait.holds_for(v >> 32))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the last bottom-of-pipe write touching `wait`'s address across
+/// `lists` (iterated in reverse execution order) deterministically meets `wait`.
+pub(crate) fn hosts_will_meet<'a>(
+    lists_rev: impl Iterator<Item = &'a HostList>,
+    wait: &crate::list::ValueWait,
+) -> bool {
+    let (address, bytes) = wait.place();
+    let end = address.saturating_add(bytes);
+    for list in lists_rev {
+        let deferred = list.deferred();
+        if let Some(&(at, what, n)) = deferred
+            .writes
+            .iter()
+            .rev()
+            .find(|(at, _, n)| *at < end && address < *at + *n)
+        {
+            return written_meets(at, what, n, wait) == Some(true);
+        }
+    }
+    false
+}
+
+/// Classifies why a `Job::Value` could not be coalesced into the current batch:
+/// `0` = in-flight unknown (`late_met_known == None`),
+/// `1` = another queue has pending work in the lane (cross-queue ping-pong),
+/// `2` = current batch writes `wait`'s address via timestamp/mismatched value,
+/// `3` = current batch has a `Step::GpuWrite` touching `wait`'s address,
+/// `4` = CPU write or future submission not yet queued.
+pub(crate) fn classify_value_unmet<'a>(
+    hosts: impl Iterator<Item = &'a HostList>,
+    wait: &crate::list::ValueWait,
+    late_known: Option<bool>,
+    other_queue_pending: bool,
+) -> usize {
+    if late_known.is_none() {
+        return 0;
+    }
+    let (address, bytes) = wait.place();
+    let end = address.saturating_add(bytes);
+    let mut self_write = false;
+    let mut self_gpu = false;
+    for list in hosts {
+        let deferred = list.deferred();
+        if deferred
+            .writes
+            .iter()
+            .any(|&(at, _, n)| at < end && address < at + n)
+        {
+            self_write = true;
+            break;
+        }
+        if deferred.copies.iter().any(|step| match *step {
+            Step::GpuWrite(_, at, len) => at < end && address < at.saturating_add(len),
+            _ => false,
+        }) {
+            self_gpu = true;
+        }
+    }
+    if self_write {
+        2
+    } else if self_gpu {
+        3
+    } else if other_queue_pending {
+        1
+    } else {
+        4
+    }
 }
 
 /// Lists and the order they run in.
@@ -935,14 +1033,13 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
             if *at >= address + bytes || address >= *at + *n {
                 continue;
             }
-            match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    if wait.holds_for(*v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                        return Some(true);
-                    }
+            match written_meets(*at, *what, *n, wait) {
+                Some(true) => {
+                    LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                    return Some(true);
                 }
-                _ => unsure = true,
+                Some(false) => {}
+                None => unsure = true,
             }
         }
         if !unsure {
@@ -961,13 +1058,12 @@ pub(crate) fn late_met_by(wait: &crate::list::ValueWait) -> Option<u64> {
     if !late() || wait.met() {
         return None;
     }
-    let (address, bytes) = wait.place();
     let line = line();
     let mut flight = None;
     for item in &line.line {
         match item {
             Late::Run(f) => flight = Some(f.number),
-            Late::Write(at, crate::queue::Written::Value(v), n) if *at == address && *n >= bytes && wait.holds_for(*v) => {
+            Late::Write(at, what, n) if written_meets(*at, *what, *n, wait) == Some(true) => {
                 return flight;
             }
             _ => {}

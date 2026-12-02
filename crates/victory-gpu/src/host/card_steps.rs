@@ -384,7 +384,23 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
         return false;
     }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
+        let deferred = list.deferred();
+        if deferred.pre_built {
+            let span_hit = deferred.pre_spans.iter().any(|(shadow, from, to)| {
+                copies
+                    .iter()
+                    .any(|w| w.from < *to && *from < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow)))
+            });
+            if span_hit {
+                return true;
+            }
+            return deferred.blocking_steps.iter().any(|&idx| match &deferred.copies[idx] {
+                Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
+                Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
+                _ => false,
+            });
+        }
+        deferred.copies.iter().any(|step| match step {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),

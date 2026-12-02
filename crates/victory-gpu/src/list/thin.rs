@@ -223,6 +223,10 @@ pub(crate) struct Recording {
     id: u64,
     kind: u32,
     inner: Mutex<Inner>,
+    /// Lightweight mutex paired with `moved` ONLY for completion signalling,
+    /// keeping `wait_until(deadline)` strictly hard-bounded (never blocked by
+    /// `inner` or D3D12 `back_list` creation).
+    done_lock: Mutex<()>,
     /// Translated to its end.
     done: AtomicBool,
     moved: Condvar,
@@ -248,6 +252,7 @@ impl Recording {
             id: NEXT_RECORDING_ID.fetch_add(1, Relaxed),
             kind,
             inner: Mutex::default(),
+            done_lock: Mutex::new(()),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
@@ -267,11 +272,11 @@ impl Recording {
         // Wake any `victory-list` thread paused on dynamic-slot backpressure
         // so the recording `victory-submit` needs completes without delay.
         crate::descriptor::host::notify_dynamic_freed();
-        let mut inner = held(&self.inner);
+        let mut guard = held(&self.done_lock);
         while !self.done() {
-            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+            guard = self.moved.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        drop(inner);
+        drop(guard);
         let _ = SUBMIT_AWAITED_RECORDING.compare_exchange(
             self.id,
             prev,
@@ -289,21 +294,21 @@ impl Recording {
         }
         let prev = SUBMIT_AWAITED_RECORDING.swap(self.id, std::sync::atomic::Ordering::AcqRel);
         crate::descriptor::host::notify_dynamic_freed();
-        let mut inner = held(&self.inner);
+        let mut guard = held(&self.done_lock);
         while !self.done() {
             let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
-            let (guard, timeout) = self
+            let (next_guard, timeout) = self
                 .moved
-                .wait_timeout(inner, rem)
+                .wait_timeout(guard, rem)
                 .unwrap_or_else(|e| e.into_inner());
-            inner = guard;
+            guard = next_guard;
             if timeout.timed_out() {
                 break;
             }
         }
-        drop(inner);
+        drop(guard);
         let _ = SUBMIT_AWAITED_RECORDING.compare_exchange(
             self.id,
             prev,
@@ -321,16 +326,29 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
-            let (chunk, back) = {
+            let (chunk, existing_back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
                 };
+                (chunk, inner.back)
+            };
+            let back = if existing_back != 0 {
+                existing_back as This
+            } else {
+                // Create or pop `back_list` OUTSIDE `self.inner` lock.
+                let created = back_list(self.kind) as usize;
+                let mut inner = held(&self.inner);
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    inner.back = created;
+                    created as This
+                } else {
+                    let keep = inner.back as This;
+                    drop(inner);
+                    held(&BACKS).push(created);
+                    keep
                 }
-                (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
@@ -341,9 +359,12 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
-                self.done.store(true, Release);
-                self.moved.notify_all();
                 drop(inner);
+                {
+                    let _done = held(&self.done_lock);
+                    self.done.store(true, Release);
+                    self.moved.notify_all();
+                }
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
                 crate::queue::line_moved();

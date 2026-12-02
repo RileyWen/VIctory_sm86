@@ -271,6 +271,7 @@ impl HostList {
         }));
         deferred.title_written();
         self.has_placed.store(true, Ordering::Relaxed);
+        self.bump_refresh_epoch();
         self.changed_something();
         true
     }

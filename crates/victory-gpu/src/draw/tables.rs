@@ -113,6 +113,7 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let xray = crate::list::thin::xray_thin();
+        let refresh_epoch = list.refresh_epoch();
         let mut local_ns = [0u64; 6];
         let mut local_cnt = [0u64; 6];
         let mut fresh = [0u64; 4];
@@ -257,14 +258,14 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let k = (u.table_offset_dwords / 8) as usize;
                     if let Some(Some((_, info))) = known.slots.get(k) {
-                        readable_fast(list, u.kind, info);
+                        readable_fast_cached(list, u.kind, info, &mut self.buf_refreshed, refresh_epoch);
                     } else if let Some(view) = words_buf
                         .get(k)
                         .copied()
                         .and_then(crate::descriptor::view_from_words)
                     {
                         let info = crate::descriptor::host::ReadableInfo::resolve(&view);
-                        readable_fast(list, u.kind, &info);
+                        readable_fast_cached(list, u.kind, &info, &mut self.buf_refreshed, refresh_epoch);
                         if let Some(slot_cache) = known.slots.get_mut(k) {
                             *slot_cache = Some((view_kind(&view), info));
                         }
@@ -277,7 +278,7 @@ impl State {
                     let ki = k as usize;
                     if let Some(Some((kind, info))) = known.slots.get(ki) {
                         if let Some(kind) = *kind {
-                            readable_fast(list, kind, info);
+                            readable_fast_cached(list, kind, info, &mut self.buf_refreshed, refresh_epoch);
                         }
                     } else if let Some(view) = words_buf
                         .get(ki)
@@ -287,7 +288,7 @@ impl State {
                         let kind = view_kind(&view);
                         let info = crate::descriptor::host::ReadableInfo::resolve(&view);
                         if let Some(kind) = kind {
-                            readable_fast(list, kind, &info);
+                            readable_fast_cached(list, kind, &info, &mut self.buf_refreshed, refresh_epoch);
                         }
                         if let Some(slot_cache) = known.slots.get_mut(ki) {
                             *slot_cache = Some((kind, info));
@@ -408,7 +409,15 @@ impl State {
                         |l| {
                             let kind = used_kind.or_else(|| in_selected.then_some(l.kind).flatten());
                             kind.is_some_and(|kind| {
-                                !(kind == ResourceType::Srv && l.ready.0 == list_epoch && l.ready.1 == tested.0)
+                                if kind == ResourceType::Srv {
+                                    if !l.texture {
+                                        l.ready.0 != refresh_epoch
+                                    } else {
+                                        !(l.ready.0 == list_epoch && l.ready.1 == tested.0)
+                                    }
+                                } else {
+                                    true
+                                }
                             })
                         },
                         &mut batch,
@@ -417,19 +426,29 @@ impl State {
                         let kind = used_kind.or_else(|| in_selected.then_some(listed.kind).flatten());
                         let was = (listed.ready, listed.tabled);
                         if let Some(kind) = kind {
-                            if kind == ResourceType::Srv && listed.ready.0 == list_epoch && listed.ready.1 == tested.0 {
-                                if listed.ready.2 {
+                            let already_ready = kind == ResourceType::Srv
+                                && if !listed.texture {
+                                    listed.ready.0 == refresh_epoch
+                                } else {
+                                    listed.ready.0 == list_epoch && listed.ready.1 == tested.0
+                                };
+                            if already_ready {
+                                if listed.texture && listed.ready.2 {
                                     TESTED_DEPTH.set((tested.0, true));
                                 }
                             } else if let Some(info) = maybe_info {
                                 let _ = crate::residency::take_staging_deferred();
                                 TESTED_DEPTH.set((tested.0, false));
-                                readable_fast(list, kind, &info);
+                                readable_fast_cached(list, kind, &info, &mut self.buf_refreshed, refresh_epoch);
                                 list_epoch = list.epoch();
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                 if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                    listed.ready = (list_epoch, tested.0, depth);
+                                    listed.ready = if !listed.texture {
+                                        (refresh_epoch, 0, false)
+                                    } else {
+                                        (list_epoch, tested.0, depth)
+                                    };
                                 }
                                 fresh_slots[k as usize] = Some((listed.kind, info));
                             }
@@ -479,7 +498,7 @@ impl State {
                         });
                         if let Some(kind) = kind {
                             let info = crate::descriptor::host::ReadableInfo::resolve(&view);
-                            readable_fast(list, kind, &info);
+                            readable_fast_cached(list, kind, &info, &mut self.buf_refreshed, refresh_epoch);
                             fresh_slots[k as usize] = Some((vkind, info));
                         }
                         if let Some(title) = title_first

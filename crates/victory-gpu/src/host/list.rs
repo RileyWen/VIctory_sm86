@@ -61,6 +61,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     pub(super) epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic token that advances ONLY when `deferred.refreshed` is cleared
+    /// (`HostList::reset` or `deferred.title_written()`), allowing read-only
+    /// Buffer SRVs to stay deduplicated across RT/texture `epoch` bumps.
+    pub(super) refresh_epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     pub(super) title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -1196,12 +1200,33 @@ pub(super) enum Step {
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
+/// Pre-coalesced step for [`Batch::refresh_front`], built once in
+/// [`HostList::close`] on the parallel THIN worker thread.
+pub(super) enum PreFrontStep {
+    /// Index into `Deferred::pre_spans`, plus collapsed `[from, to)` span.
+    Refresh(usize, usize, usize),
+    /// `Arc::as_ptr(shadow) as usize` of a shader write barrier.
+    Write(usize),
+    /// Deduplicated staging texture refresh (from `Step::Texture` or `prelude_uploads`).
+    Texture(std::sync::Arc<crate::texture::Staging>),
+}
+
+/// Work a host list holds for submission time: copies between title
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 pub(super) struct Deferred {
     /// Destination, source, bytes.
     pub(super) copies: Vec<Step>,
+    /// Whether `pre_spans`, `pre_front`, and `blocking_steps` were built by [`HostList::close`].
+    pub(super) pre_built: bool,
+    /// Deduplicated `(shadow, min_from, max_to)` for every `Step::Refresh` in `copies`.
+    pub(super) pre_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Order-preserving collapsed `Refresh` / `GpuWrite` / `Texture` stream for `Batch::refresh_front`.
+    pub(super) pre_front: Vec<PreFrontStep>,
+    /// Indices into `copies` of steps other than `Step::Refresh` and `Step::GpuWrite`
+    /// (used by `blocked_by` and `copied_read` to skip refresh-only lists in O(1)).
+    pub(super) blocking_steps: Vec<usize>,
     pub(super) uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     pub(super) plane_uploads: Vec<(Chunk, u64)>,
@@ -1296,6 +1321,19 @@ impl Deferred {
         if self.copies.capacity() > 16384 {
             self.copies.shrink_to(4096);
         }
+        self.pre_built = false;
+        self.pre_spans.clear();
+        if self.pre_spans.capacity() > 4096 {
+            self.pre_spans.shrink_to(1024);
+        }
+        self.pre_front.clear();
+        if self.pre_front.capacity() > 4096 {
+            self.pre_front.shrink_to(1024);
+        }
+        self.blocking_steps.clear();
+        if self.blocking_steps.capacity() > 4096 {
+            self.blocking_steps.shrink_to(1024);
+        }
         self.prelude_uploads.clear();
         self.kept.clear();
         if self.kept.capacity() > 16384 {
@@ -1324,6 +1362,89 @@ impl Deferred {
         self.placed_written.clear();
         self.placed_cbv = None;
         self.card_copied_pieces.clear();
+    }
+
+    /// Pre-coalesces `copies` and `prelude_uploads` into compact per-list
+    /// indices on the parallel THIN worker thread at [`HostList::close`],
+    /// offloading duplicate-step scanning from the serial `victory-submit` spine.
+    pub(super) fn build_pre_index(&mut self) {
+        self.pre_spans.clear();
+        self.pre_front.clear();
+        self.blocking_steps.clear();
+        thread_local! {
+            static SCRATCH: std::cell::Cell<(
+                ByCopy<usize>,
+                ByCopy<usize>,
+                std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+            )> = const {
+                std::cell::Cell::new((
+                    ByCopy::with_hasher(std::hash::BuildHasherDefault::new()),
+                    ByCopy::with_hasher(std::hash::BuildHasherDefault::new()),
+                    std::collections::HashSet::with_hasher(std::hash::BuildHasherDefault::new()),
+                ))
+            };
+        }
+        let (mut span_idx, mut active_front, mut seen_tex) = SCRATCH.take();
+        span_idx.clear();
+        active_front.clear();
+        seen_tex.clear();
+        for (i, step) in self.copies.iter().enumerate() {
+            match step {
+                Step::Refresh(shadow, address, len) => {
+                    let (from, to) = (*address, *address + *len);
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let si = match span_idx.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            let si = *e.get();
+                            let s = &mut self.pre_spans[si];
+                            s.1 = s.1.min(from);
+                            s.2 = s.2.max(to);
+                            si
+                        }
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            let si = self.pre_spans.len();
+                            v.insert(si);
+                            self.pre_spans.push((shadow.clone(), from, to));
+                            si
+                        }
+                    };
+                    if let Some(&fi) = active_front.get(&key)
+                        && let PreFrontStep::Refresh(_, f_from, f_to) = &mut self.pre_front[fi]
+                    {
+                        *f_from = (*f_from).min(from);
+                        *f_to = (*f_to).max(to);
+                    } else {
+                        let fi = self.pre_front.len();
+                        active_front.insert(key, fi);
+                        self.pre_front.push(PreFrontStep::Refresh(si, from, to));
+                    }
+                }
+                Step::GpuWrite(shadow, ..) => {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    active_front.remove(&key);
+                    self.pre_front.push(PreFrontStep::Write(key));
+                }
+                Step::Texture(staging) => {
+                    self.blocking_steps.push(i);
+                    let tkey = std::sync::Arc::as_ptr(staging) as *const () as usize;
+                    if seen_tex.insert(tkey) {
+                        self.pre_front.push(PreFrontStep::Texture(staging.clone()));
+                    }
+                }
+                Step::Copy(..) | Step::Fill(..) | Step::Plane(..) | Step::Run(_) | Step::Placed(_) | Step::Host(..) => {
+                    self.blocking_steps.push(i);
+                }
+            }
+        }
+        for upload in &self.prelude_uploads {
+            let staging = upload.staging();
+            let tkey = std::sync::Arc::as_ptr(&staging) as *const () as usize;
+            if seen_tex.insert(tkey) {
+                self.pre_front.push(PreFrontStep::Texture(staging));
+            }
+        }
+        self.pre_built = true;
+        SCRATCH.set((span_idx, active_front, seen_tex));
     }
 }
 
@@ -1425,6 +1546,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.deferred().build_pre_index();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -1592,6 +1714,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
+        self.bump_refresh_epoch();
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
@@ -1664,6 +1787,18 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Advances `refresh_epoch` whenever `deferred.refreshed` is cleared.
+    #[inline]
+    pub(crate) fn bump_refresh_epoch(&self) {
+        self.refresh_epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// Monotonic generation matching the lifetime of `deferred.refreshed`.
+    #[inline]
+    pub(crate) fn refresh_epoch(&self) -> u64 {
+        self.refresh_epoch.load(Ordering::Relaxed)
     }
 
     /// A title call that may record into the list (all but indirect
@@ -2306,6 +2441,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
+        self.bump_refresh_epoch();
         self.changed_something();
     }
 
@@ -2769,6 +2905,7 @@ impl HostList {
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
         drop(deferred);
+        self.bump_refresh_epoch();
         self.changed_something();
     }
 

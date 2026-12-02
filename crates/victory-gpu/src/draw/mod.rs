@@ -327,8 +327,13 @@ pub(crate) struct State {
     /// any state/barrier/twin change advances `list.epoch()`.
     targets_ready: (usize, u64, bool),
     /// Direct-mapped 256-slot dedup cache for `plan.direct` SRV entries already
-    /// mirrored and made readable within the current `list.epoch()`.
+    /// mirrored and made readable within the current `list.epoch()` (or
+    /// `list.refresh_epoch()` for read-only Buffer SRVs).
     direct_ready: DirectReadyCache,
+    /// Thread-local lock-free 256-slot cache of `(shadow_ptr, address, len,
+    /// refresh_epoch)` already refreshed in this list, skipping
+    /// `list.deferred.lock()` on repeat Buffer SRV draws across `list.epoch()` bumps.
+    buf_refreshed: BufRefreshCache,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
 }
@@ -363,6 +368,7 @@ impl State {
         }
         self.fresh_tables.clear();
         self.direct_ready.clear();
+        self.buf_refreshed.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -385,6 +391,7 @@ impl State {
         }
         self.fresh_tables.clear();
         self.direct_ready.clear();
+        self.buf_refreshed.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -2742,30 +2749,34 @@ impl State {
             && *DIRECT_DEDUP.get_or_init(|| {
                 std::env::var_os("VICTORY_DIRECT_EPOCH_DEDUP").is_none_or(|v| v != "0")
             });
-        let (gens, tested) = if dedup {
+        let (gens, tested, refresh_epoch) = if dedup {
             let gens = view_validity_token();
-            let epoch = list.epoch();
+            let list_epoch = list.epoch();
+            let refresh_epoch = list.refresh_epoch();
             let tested = TESTED_DEPTH.get();
             if host.quick_matches(index, words)
-                && let Some(depth_hit) = self.direct_ready.hit(handle, words, epoch, gens, tested.0)
+                && let Some(depth_hit) =
+                    self.direct_ready
+                        .hit(handle, words, list_epoch, refresh_epoch, gens, tested.0)
             {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
                 }
                 return;
             }
-            (gens, tested)
+            (gens, tested, refresh_epoch)
         } else {
-            (0, (0, false))
+            (0, (0, false), 0)
         };
         if let Some(view) = host.mirror_words(index, handle, words, true) {
             if dedup {
                 let _ = crate::residency::take_staging_deferred();
                 TESTED_DEPTH.set((tested.0, false));
             }
+            let is_tex = crate::descriptor::host::is_texture_view(&view);
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
+            if is_tex {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
@@ -2774,8 +2785,17 @@ impl State {
                 let depth_hit = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((tested.0, tested.1 || depth_hit));
                 if !crate::residency::take_staging_deferred() {
-                    self.direct_ready
-                        .insert(handle, words, list.epoch(), gens, tested.0, depth_hit);
+                    let is_buffer = !is_tex;
+                    let store_epoch = if is_buffer { refresh_epoch } else { list.epoch() };
+                    self.direct_ready.insert(
+                        handle,
+                        words,
+                        store_epoch,
+                        gens,
+                        if is_buffer { 0 } else { tested.0 },
+                        !is_buffer && depth_hit,
+                        is_buffer,
+                    );
                 }
             }
         }
@@ -3687,6 +3707,7 @@ struct DirectReadyEntry {
     gens: u64,
     tested_depth: usize,
     depth_hit: bool,
+    is_buffer: bool,
 }
 
 #[derive(Default)]
@@ -3710,18 +3731,38 @@ impl DirectReadyCache {
     }
 
     #[inline]
-    fn hit(&self, handle: u64, words: [u32; 3], epoch: u64, gens: u64, tested_depth: usize) -> Option<bool> {
+    fn hit(
+        &self,
+        handle: u64,
+        words: [u32; 3],
+        list_epoch: u64,
+        refresh_epoch: u64,
+        gens: u64,
+        tested_depth: usize,
+    ) -> Option<bool> {
         let slot = self.slots.get(Self::idx(handle))?;
-        (slot.handle == handle
-            && slot.words == words
-            && slot.epoch == epoch
-            && slot.gens == gens
-            && slot.tested_depth == tested_depth)
-            .then_some(slot.depth_hit)
+        if slot.handle != handle || slot.words != words || slot.gens != gens {
+            return None;
+        }
+        if slot.is_buffer {
+            (slot.epoch == refresh_epoch).then_some(false)
+        } else {
+            (slot.epoch == list_epoch && slot.tested_depth == tested_depth)
+                .then_some(slot.depth_hit)
+        }
     }
 
     #[inline]
-    fn insert(&mut self, handle: u64, words: [u32; 3], epoch: u64, gens: u64, tested_depth: usize, depth_hit: bool) {
+    fn insert(
+        &mut self,
+        handle: u64,
+        words: [u32; 3],
+        epoch: u64,
+        gens: u64,
+        tested_depth: usize,
+        depth_hit: bool,
+        is_buffer: bool,
+    ) {
         if self.slots.is_empty() {
             self.slots.resize(Self::LEN, DirectReadyEntry::default());
         }
@@ -3732,7 +3773,57 @@ impl DirectReadyCache {
             gens,
             tested_depth,
             depth_hit,
+            is_buffer,
         };
+    }
+}
+
+/// Lock-free per-recording 256-slot cache of read-only Buffer SRV ranges
+/// `(shadow_ptr, address, len, refresh_epoch)` already registered in
+/// `HostList::deferred.refreshed`.
+#[derive(Default)]
+pub(super) struct BufRefreshCache {
+    slots: Vec<(usize, u64, u64, u64)>,
+}
+
+impl BufRefreshCache {
+    const LEN: usize = 256;
+
+    #[inline]
+    fn idx(shadow_ptr: usize, address: u64, len: u64) -> usize {
+        let h = (shadow_ptr as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ address.rotate_left(13)
+            ^ len.rotate_left(29);
+        ((h ^ (h >> 16)) as usize) & (Self::LEN - 1)
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        for slot in &mut self.slots {
+            slot.3 = 0;
+        }
+    }
+
+    /// Returns `true` if `(shadow_ptr, address, len)` was already refreshed at
+    /// `refresh_epoch`; otherwise records it and returns `false`.
+    #[inline]
+    pub(super) fn hit_or_insert(
+        &mut self,
+        shadow_ptr: usize,
+        address: u64,
+        len: u64,
+        refresh_epoch: u64,
+    ) -> bool {
+        if self.slots.is_empty() {
+            self.slots.resize(Self::LEN, (0, 0, 0, 0));
+        }
+        let slot = &mut self.slots[Self::idx(shadow_ptr, address, len)];
+        if slot.0 == shadow_ptr && slot.1 == address && slot.2 == len && slot.3 == refresh_epoch {
+            return true;
+        }
+        *slot = (shadow_ptr, address, len, refresh_epoch);
+        false
     }
 }
 
@@ -3791,6 +3882,33 @@ impl RecordHash {
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
     }
+}
+
+/// Fast lock-free wrapper around [`readable_fast`] that skips `list.deferred`
+/// Mutex locking for read-only Buffer SRVs already refreshed at `refresh_epoch`.
+#[inline]
+fn readable_fast_cached(
+    list: &HostList,
+    kind: ResourceType,
+    info: &crate::descriptor::host::ReadableInfo,
+    buf_cache: &mut BufRefreshCache,
+    refresh_epoch: u64,
+) {
+    if kind == ResourceType::Srv
+        && let crate::descriptor::host::ReadableInfo::Buffer { shadow, address, len } = info
+    {
+        if buf_cache.hit_or_insert(
+            std::sync::Arc::as_ptr(shadow) as usize,
+            *address,
+            *len,
+            refresh_epoch,
+        ) {
+            return;
+        }
+        shadow.refresh(list, *address, *len);
+        return;
+    }
+    readable_fast(list, kind, info);
 }
 
 fn readable_fast(list: &HostList, kind: ResourceType, info: &crate::descriptor::host::ReadableInfo) {
