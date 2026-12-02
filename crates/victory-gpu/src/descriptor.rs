@@ -1880,6 +1880,13 @@ pub(crate) fn is_view_record(words: [u32; 3]) -> bool {
     words[0] == VIEW_TAG
 }
 
+/// Whether a packed host slot `key = (generation << 32) | i` encodes an inline
+/// constant buffer view (`View::Constant`).
+#[inline]
+pub(crate) fn is_constant_key(key: u64) -> bool {
+    ((key >> 32) as u32) >> KIND_SHIFT == CONSTANT
+}
+
 /// Fast O(1) extraction of a constant-buffer record from already-read words,
 /// allowing `State::tables` to bypass `ThreadViewL1` and `SharedViewPool`
 /// shard locks / HashMap lookups completely for CBVs (~25k–40k/frame).

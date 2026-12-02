@@ -2731,6 +2731,20 @@ impl State {
         let Some(handle) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else {
             return;
         };
+        self.table_entry_handle(list, handle, Some(u.kind));
+    }
+
+    fn table_entry_indexed(&mut self, list: &HostList, slot: u8, descriptor: u32, compute: bool) {
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return;
+        };
+        let Some(handle) = table.checked_add(u64::from(descriptor) * 32) else {
+            return;
+        };
+        self.table_entry_handle(list, handle, None);
+    }
+
+    fn table_entry_handle(&mut self, list: &HostList, handle: u64, declared_kind: Option<ResourceType>) {
         let Some(heap) = self.heap_of(handle) else {
             return;
         };
@@ -2744,15 +2758,17 @@ impl State {
         // SAFETY: `handle` lies within a validated descriptor slot of `heap`
         // with at least 12 readable bytes remaining inside that slot.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let raw_cbv = victory_shader::emit::table_cbv_raw();
+        let is_readonly = |k: ResourceType| k == ResourceType::Srv || (raw_cbv && k == ResourceType::Cbv);
         static DIRECT_DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let dedup = u.kind == ResourceType::Srv
+        let dedup = declared_kind.is_some_and(is_readonly)
             && *DIRECT_DEDUP.get_or_init(|| {
                 std::env::var_os("VICTORY_DIRECT_EPOCH_DEDUP").is_none_or(|v| v != "0")
             });
-        let (gens, tested, refresh_epoch) = if dedup {
+        let refresh_epoch = list.refresh_epoch();
+        let (gens, tested) = if dedup {
             let gens = view_validity_token();
             let list_epoch = list.epoch();
-            let refresh_epoch = list.refresh_epoch();
             let tested = TESTED_DEPTH.get();
             if host.quick_matches(index, words)
                 && let Some(depth_hit) =
@@ -2764,17 +2780,71 @@ impl State {
                 }
                 return;
             }
-            (gens, tested, refresh_epoch)
+            (gens, tested)
         } else {
-            (0, (0, false), 0)
+            (0, (0, false))
         };
+        if raw_cbv
+            && let Some((address, size)) = crate::descriptor::constant_from_words(words)
+        {
+            if let Some((shadow, offset, bytes, _)) = crate::descriptor::host::resolve_raw_cbv(address, size)
+                && host.mirror_raw_cbv(index, words, &shadow, offset, bytes)
+            {
+                if !self.buf_refreshed.hit_or_insert(
+                    std::sync::Arc::as_ptr(&shadow) as usize,
+                    address,
+                    bytes,
+                    refresh_epoch,
+                ) {
+                    shadow.refresh(list, address, bytes);
+                }
+                host.slot_tabled(index);
+                if dedup {
+                    self.direct_ready.insert(handle, words, refresh_epoch, gens, 0, false, true);
+                }
+                return;
+            }
+            // Fallback for zero-sized, unbacked, or non-16B-aligned CBVs: copy
+            // into 256B-aligned list scratch and bind as a Raw SRV.
+            if size > 0
+                && let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size))
+            {
+                let heap_ptr = std::ptr::from_ref(heap) as usize;
+                list.defer_constants_batch(&[(to as usize, address as usize, size as usize, (heap_ptr, index))]);
+                host.constant_at_title_slot(index, &buffer, Some(base_gpu), gpu, size);
+                host.slot_tabled(index);
+                return;
+            }
+            let _ = host.mirror_words(index, handle, words, true);
+            host.slot_tabled(index);
+            return;
+        }
         if let Some(view) = host.mirror_words(index, handle, words, true) {
             if dedup {
                 let _ = crate::residency::take_staging_deferred();
                 TESTED_DEPTH.set((tested.0, false));
             }
+            let kind = declared_kind.or_else(|| view_kind(&view));
             let is_tex = crate::descriptor::host::is_texture_view(&view);
-            readable(list, u.kind, &view);
+            if !is_tex
+                && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view)
+            {
+                host.ensure_shows(index, handle, words, &shadow.buffer);
+                if kind.is_some_and(is_readonly) {
+                    if !self.buf_refreshed.hit_or_insert(
+                        std::sync::Arc::as_ptr(&shadow) as usize,
+                        address,
+                        len,
+                        refresh_epoch,
+                    ) {
+                        shadow.refresh(list, address, len);
+                    }
+                } else if let Some(k) = kind {
+                    readable(list, k, &view);
+                }
+            } else if let Some(k) = kind {
+                readable(list, k, &view);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if is_tex {
                 host.texture_slot_tabled(index, true);
@@ -3624,6 +3694,7 @@ pub(crate) fn view_kind(view: &View) -> Option<ResourceType> {
     match view {
         View::Shader(..) | View::Placed(false, ..) => Some(ResourceType::Srv),
         View::Unordered(..) | View::Placed(true, ..) => Some(ResourceType::Uav),
+        View::Constant(..) if victory_shader::emit::table_cbv_raw() => Some(ResourceType::Cbv),
         _ => None,
     }
 }
@@ -3894,7 +3965,7 @@ fn readable_fast_cached(
     buf_cache: &mut BufRefreshCache,
     refresh_epoch: u64,
 ) {
-    if kind == ResourceType::Srv
+    if (kind == ResourceType::Srv || kind == ResourceType::Cbv)
         && let crate::descriptor::host::ReadableInfo::Buffer { shadow, address, len } = info
     {
         if buf_cache.hit_or_insert(

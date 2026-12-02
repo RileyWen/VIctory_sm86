@@ -113,6 +113,7 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let xray = crate::list::thin::xray_thin();
+        let raw_cbv = victory_shader::emit::table_cbv_raw();
         let refresh_epoch = list.refresh_epoch();
         let mut local_ns = [0u64; 6];
         let mut local_cnt = [0u64; 6];
@@ -120,11 +121,26 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            let needs_snapshot = (group.has_cbv && !raw_cbv)
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                        heap.host().is_some_and(|host| {
+                            group.needs_snapshot(heap, host.count(), table)
+                                || (!group.indexed.is_empty()
+                                    && group.indexed.iter().any(|index| {
+                                        let constant = self.user_value(
+                                            compute,
+                                            index.constant_slot,
+                                            RootType::Constants,
+                                            index.constant_dword,
+                                        );
+                                        let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                                        table
+                                            .checked_add(u64::from(k) * 32)
+                                            .and_then(|h| heap.index(h))
+                                            .is_some_and(|i| i >= host.count())
+                                    }))
+                        })
                     }),
                     _ => false,
                 };
@@ -140,6 +156,23 @@ impl State {
                 if !selected_slot(&fresh, group.slot) {
                     self.table_entry(list, &group.entries[e], compute);
                     direct_ran += 1;
+                }
+            }
+            for group in &plan.groups {
+                if !group.indexed.is_empty() && !selected_slot(&fresh, group.slot) {
+                    for index in &group.indexed {
+                        let constant = self.user_value(
+                            compute,
+                            index.constant_slot,
+                            RootType::Constants,
+                            index.constant_dword,
+                        );
+                        let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                        if group.entry(k).is_none() {
+                            self.table_entry_indexed(list, group.slot, k, compute);
+                            direct_ran += 1;
+                        }
+                    }
                 }
             }
             if let Some(t0) = t0
@@ -255,7 +288,7 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                for u in entries.iter().filter(|u| raw_cbv || u.kind != ResourceType::Cbv) {
                     let k = (u.table_offset_dwords / 8) as usize;
                     if let Some(Some((_, info))) = known.slots.get(k) {
                         readable_fast_cached(list, u.kind, info, &mut self.buf_refreshed, refresh_epoch);
@@ -368,12 +401,43 @@ impl State {
             for k in 0..n {
                 let index = first + k;
                 let cached_words = words_buf[k as usize];
-                // Phase D Cut #1: O(1) CBV fast-path BEFORE `make_listed_into`.
-                // Previously `is_view_record` matched CBVs too, sending ~25k-40k
-                // CBVs/frame through ThreadViewL1 miss -> SharedViewPool RwLock ->
-                // 2x HashMap misses -> double `view_at()` decode!
+                // Phase D Cut #1 + Stage 3 Raw-CBV O(1) fast-path BEFORE `make_listed_into`:
+                // Ephemeral per-frame ring-buffer CBVs must NEVER enter `ThreadViewL1`
+                // or `SharedViewPool` (where they cause write-lock misses and evict real
+                // SRVs/textures). Under `VICTORY_TABLE_CBV_RAW=1`, resolve `Shadow` in O(1)
+                // via TLS `FOUND_RANGES` and write a Raw SRV directly into the dynamic slot
+                // with zero staging, zero scratch copy, and zero `cbv_defers`; fall back to
+                // 256B-aligned scratch only for unbacked or non-16B-aligned CBVs.
                 if let Some((address, size)) = crate::descriptor::constant_from_words(cached_words) {
                     cbv_cnt += 1;
+                    if raw_cbv {
+                        if let Some((shadow, offset, bytes, _)) =
+                            crate::descriptor::host::resolve_raw_cbv(address, size)
+                            && host.raw_cbv_at_batched(index, &shadow, offset, bytes, &mut batch)
+                        {
+                            if !self.buf_refreshed.hit_or_insert(
+                                std::sync::Arc::as_ptr(&shadow) as usize,
+                                address,
+                                bytes,
+                                refresh_epoch,
+                            ) {
+                                shadow.refresh(list, address, bytes);
+                            }
+                            fresh_slots[k as usize] = Some((
+                                Some(ResourceType::Cbv),
+                                crate::descriptor::host::ReadableInfo::Buffer {
+                                    shadow,
+                                    address,
+                                    len: bytes,
+                                },
+                            ));
+                            continue;
+                        }
+                        if size == 0 {
+                            host.make_null_into(index, &mut batch);
+                            continue;
+                        }
+                    }
                     if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                         host.constant_at_batched(index, &buffer, None, gpu, size, &mut batch);
                         continue;
@@ -402,6 +466,9 @@ impl State {
                     let used_kind = group.entry(k).map(|u| u.kind);
                     let in_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
                     let tested = TESTED_DEPTH.get();
+                    let is_readonly = |kind: ResourceType| {
+                        kind == ResourceType::Srv || (raw_cbv && kind == ResourceType::Cbv)
+                    };
                     if let Some((mut listed, maybe_info)) = host.make_listed_into(
                         recording,
                         words,
@@ -409,7 +476,7 @@ impl State {
                         |l| {
                             let kind = used_kind.or_else(|| in_selected.then_some(l.kind).flatten());
                             kind.is_some_and(|kind| {
-                                if kind == ResourceType::Srv {
+                                if is_readonly(kind) {
                                     if !l.texture {
                                         l.ready.0 != refresh_epoch
                                     } else {
@@ -426,7 +493,7 @@ impl State {
                         let kind = used_kind.or_else(|| in_selected.then_some(listed.kind).flatten());
                         let was = (listed.ready, listed.tabled);
                         if let Some(kind) = kind {
-                            let already_ready = kind == ResourceType::Srv
+                            let already_ready = is_readonly(kind)
                                 && if !listed.texture {
                                     listed.ready.0 == refresh_epoch
                                 } else {
@@ -443,7 +510,7 @@ impl State {
                                 list_epoch = list.epoch();
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                                if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+                                if is_readonly(kind) && !crate::residency::take_staging_deferred() {
                                     listed.ready = if !listed.texture {
                                         (refresh_epoch, 0, false)
                                     } else {
@@ -477,7 +544,7 @@ impl State {
                 }
                 let used = group.entry(k);
                 match crate::descriptor::view_from_words(cached_words) {
-                    Some(View::Constant(address, size)) => {
+                    Some(View::Constant(address, size)) if !raw_cbv => {
                         cbv_cnt += 1;
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at_batched(index, &buffer, None, gpu, size, &mut batch);

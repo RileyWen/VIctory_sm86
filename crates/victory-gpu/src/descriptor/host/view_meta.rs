@@ -73,11 +73,50 @@ pub(super) fn raw_view_range(
     }
     // SAFETY: buffer is a live resource.
     let size = unsafe { buffer.GetDesc() }.Width;
+    raw_view_range_width(size, offset, len, counts)
+}
+
+#[inline]
+pub(super) fn raw_view_range_width(
+    size: u64,
+    offset: u64,
+    len: u64,
+    counts: &[AtomicU64; 4],
+) -> Option<RawRange> {
+    if !raw_view_clamp() {
+        return Some(RawRange {
+            first: offset / 4,
+            elements: (len / 4).clamp(1, u64::from(u32::MAX)) as u32,
+        });
+    }
     let (range, cut) = raw_range(size, offset, len);
     if let Some(cut) = cut {
         counts[cut as usize].fetch_add(1, Ordering::Relaxed);
     }
     range
+}
+
+/// Resolves the `Shadow`, byte offset, and clamped byte length for a raw-CBV
+/// (`View::Constant(address, size)`). Returns `None` if `size == 0`, no shadow
+/// backs the range, or the resolved offset is not 16-byte aligned for a D3D12
+/// `D3D12_BUFFER_SRV_FLAG_RAW` view (caller should fall back to 256B-aligned
+/// scratch).
+#[inline]
+pub(crate) fn resolve_raw_cbv(
+    address: u64,
+    size: u32,
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64, u64)> {
+    if size == 0 {
+        return None;
+    }
+    let bytes = u64::from(size.min(64 << 10)).next_multiple_of(4);
+    let shadow = crate::shadow::find(address, bytes)?;
+    let shadow = view_home(shadow, address, bytes, (0, true, 0));
+    let offset = shadow.offset_in(address).map(|_| shadow.offset(address))?;
+    if !offset.is_multiple_of(16) {
+        return None;
+    }
+    Some((shadow, offset, bytes, address))
 }
 
 /// Buffer views left null because the host would refuse them
@@ -103,6 +142,9 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
 pub(super) fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    if matches!(view, View::Constant(..)) && victory_shader::emit::table_cbv_raw() {
+        return (Some(16), 0);
+    }
     let Some((stride, raw, format)) = view_elements(view) else {
         return (None, 0);
     };
@@ -486,6 +528,14 @@ pub(super) fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    if let &View::Constant(address, size) = view {
+        if !victory_shader::emit::table_cbv_raw() || size == 0 {
+            return None;
+        }
+        let bytes = u64::from(size.min(64 << 10)).next_multiple_of(4);
+        let shadow = crate::shadow::find(address, bytes)?;
+        return Some((view_home(shadow, address, bytes, (0, true, 0)), address, bytes));
+    }
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;

@@ -159,22 +159,28 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+        let raw_table_cbv = self.is_raw_table_cbv(src, kind);
+        if matches!(kind, Some(u) if u.kind == ResourceType::Srv) || raw_table_cbv {
             // The size in a structure's header (its second dword), which a
             // copy of it loops over.
-            let size = *offset == 4
+            let size = !raw_table_cbv
+                && *offset == 4
                 && count == 1
                 && extra.is_none()
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && crate::emit::builder_bounds();
             let mut root = false;
-            let h = match self.root_memory(src, addr, None, false) {
-                Some((h, byte)) => {
-                    addr = byte;
-                    root = true;
-                    h
+            let h = if raw_table_cbv {
+                self.handle(site, src, false, (11, 0))?
+            } else {
+                match self.root_memory(src, addr, None, false) {
+                    Some((h, byte)) => {
+                        addr = byte;
+                        root = true;
+                        h
+                    }
+                    None => self.handle(site, src, false, (11, 0))?,
                 }
-                None => self.handle(site, src, false, (11, 0))?,
             };
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
@@ -1221,6 +1227,30 @@ impl<'a> Lower<'a> {
                     && u.table_offset_dwords <= dword
             })
             .max_by_key(|u| u.table_offset_dwords)
+    }
+
+    /// Whether `src` is a descriptor-table CBV whose host descriptor is a raw
+    /// `ByteAddressBuffer` SRV (`VICTORY_TABLE_CBV_RAW=1`). Excludes root CBVs
+    /// (`Source::Built`, `RootType::Descriptor`) and dynamic `ResourceHeap`
+    /// picks (which dispatch through `SLOT_STRIDES`).
+    pub(super) fn is_raw_table_cbv(&self, src: &Source, used: Option<&UsedResource>) -> bool {
+        if !crate::emit::table_cbv_raw() {
+            return false;
+        }
+        if !used.is_none_or(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
+            return false;
+        }
+        let leaves = src.leaves();
+        !leaves.is_empty()
+            && leaves.iter().all(|leaf| {
+                let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                    return false;
+                };
+                self.scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::Table)
+            })
     }
 
     /// A handle for the descriptor `src` read at `site`.

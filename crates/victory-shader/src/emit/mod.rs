@@ -382,6 +382,38 @@ pub fn fast_float() -> u32 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TABLE_CBV_RAW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether constant buffers accessed through descriptor tables (`RootType::Table`)
+/// lower to raw `ByteAddressBuffer` loads (`rawBufferLoad.f32`) instead of
+/// `cbufferLoadLegacy.i32`. Removes D3D12's 256-byte CBV alignment constraint so
+/// table CBVs can live directly in the persistent mirrored descriptor heap.
+/// Opt-in via `VICTORY_TABLE_CBV_RAW=1` (root CBVs keep `cbufferLoadLegacy`).
+pub fn table_cbv_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TABLE_CBV_RAW.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_CBV_RAW").is_some_and(|v| v == "1"))
+}
+
+/// Runs `f` with [`table_cbv_raw`] forced to `on` on this thread (unit tests).
+#[cfg(test)]
+pub fn with_table_cbv_raw<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TABLE_CBV_RAW.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_TABLE_CBV_RAW.replace(Some(on)));
+    f()
+}
+
 /// The bits of [`fast_float`].
 pub mod fast_float {
     /// `v_max_f32` / `v_min_f32`: native `FMax`/`FMin` without the 9-instruction

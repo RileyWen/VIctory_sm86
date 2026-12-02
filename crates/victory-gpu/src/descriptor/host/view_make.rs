@@ -634,6 +634,50 @@ fn make_twinned_with_src(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if victory_shader::emit::table_cbv_raw() {
+                if size == 0 {
+                    return None;
+                }
+                let bytes = u64::from(size.min(64 << 10)).next_multiple_of(4);
+                let shadow = crate::shadow::find(address, bytes)?;
+                let shadow = view_home(shadow, address, bytes, (0, true, 0));
+                let offset = shadow.offset_in(address).map(|_| shadow.offset(address))?;
+                let range = raw_view_range_width(shadow.width(), offset, bytes, &RAW_SRV_CUTS)?;
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: range.first,
+                            NumElements: range.elements,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: slots of our heap; `range` was validated against `shadow.buffer`.
+                unsafe {
+                    device.CreateShaderResourceView(&shadow.buffer, Some(&desc), at);
+                    if let Some(twin) = twin {
+                        if cpu_src {
+                            TWINS_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            device.CopyDescriptorsSimple(
+                                1,
+                                twin,
+                                at,
+                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            );
+                        } else {
+                            device.CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                        }
+                    }
+                }
+                if let Some(out) = stale_out {
+                    *out = Some(std::sync::Arc::clone(&shadow.stale));
+                }
+                return Some(Some(shadow.buffer.clone()));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
@@ -1252,6 +1296,9 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
+            if victory_shader::emit::table_cbv_raw() {
+                return null_buffer_view(at);
+            }
             if copy_null_descriptor(host, at, 2) {
                 return;
             }

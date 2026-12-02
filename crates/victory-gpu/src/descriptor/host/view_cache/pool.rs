@@ -616,7 +616,9 @@ impl SharedViewPool {
 
         // Slow path: resolve view outside shard lock.
         let view = super::view_at(key.0[1], key.0[2])?;
-        // (A constant buffer's bytes are copied for each draw.)
+        // (Constant buffers use the O(1) `constant_from_words` fast path and
+        // must never pollute `SharedViewPool` / `ThreadViewL1` with ephemeral
+        // per-frame ring-buffer addresses.)
         if matches!(view, View::Constant(..)) {
             return None;
         }

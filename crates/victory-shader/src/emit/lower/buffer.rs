@@ -145,7 +145,6 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -157,7 +156,13 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            let vals = self.cbuffer_dwords(h, byte, count);
+            let vals = if self.is_raw_table_cbv(src, used) {
+                let h = self.handle(site, src, false, (11, 0))?;
+                self.raw_dwords(h, byte, count)
+            } else {
+                let h = self.handle(site, src, false, (13, 0x1_0000))?;
+                self.cbuffer_dwords(h, byte, count)
+            };
             for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }

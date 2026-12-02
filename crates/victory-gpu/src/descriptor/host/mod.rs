@@ -69,7 +69,7 @@ use view_make::*;
 pub(crate) use view_meta::{describe_slots, shown_bytes, slot_story};
 pub(crate) use view_meta::{
     OBJECT_TEXTURE_SLOTS, PLACED_TEXTURE_SLOTS, REFUSED_VIEWS, buffer_copy, buffer_range,
-    device_removed, near_heaps, raw_view_counts, view_address,
+    device_removed, near_heaps, raw_view_counts, resolve_raw_cbv, view_address,
 };
 use view_meta::*;
 
@@ -1502,7 +1502,7 @@ impl HostHeap {
             } else {
                 LIST_VIEW_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let view = super::view_at(words[1], words[2])?;
-                // (A constant buffer's bytes are copied for each draw.)
+                // (Constant buffers bypass `ListViews` via the O(1) fast path.)
                 if matches!(view, View::Constant(..)) {
                     return None;
                 }
@@ -1983,45 +1983,89 @@ impl HostHeap {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let bytes = constant_bytes(size);
-        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-            BufferLocation: gpu,
-            SizeInBytes: bytes,
-        };
-        // SAFETY: dynamic slot `index >= self.count` exclusively owned by this
-        // unsubmitted recording list; valid GPU address.
-        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
-        #[cfg(feature = "diagnostics")]
-        if let Some(written) = self.written.get(index as usize) {
-            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
-        }
-        if (index as usize) < self.twins.len() && bytes > 0 {
-            // SAFETY: live buffer holding `[gpu, gpu + bytes)`.
-            let base = buffer_gpu.unwrap_or_else(|| unsafe { buffer.GetGPUVirtualAddress() });
-            let first = (gpu - base) / 4;
-            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: first,
-                        NumElements: bytes / 4,
-                        StructureByteStride: 0,
-                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        let raw_cbv = victory_shader::emit::table_cbv_raw();
+        if raw_cbv {
+            if bytes > 0 {
+                // SAFETY: live buffer holding `[gpu, gpu + bytes)`.
+                let base = buffer_gpu.unwrap_or_else(|| unsafe { buffer.GetGPUVirtualAddress() });
+                let first = (gpu - base) / 4;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: bytes / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
                     },
-                },
+                };
+                // SAFETY: dynamic slot `index >= self.count` exclusively owned by this
+                // unsubmitted recording list; valid GPU address.
+                unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), self.cpu(index)) };
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                if (index as usize) < self.twins.len() {
+                    // SAFETY: dynamic raw-twin slot exclusively owned by this recording list.
+                    unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), self.cpu(self.raw + index)) };
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(written) = self.written.get((self.raw + index) as usize) {
+                        written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin_into(index, batch);
+                }
+            } else {
+                null_buffer_view(self.cpu(index));
+                self.clear_twin_into(index, batch);
+            }
+            self.write_stride(index, 16);
+        } else {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: gpu,
+                SizeInBytes: bytes,
             };
-            // SAFETY: dynamic raw-twin slot exclusively owned by this recording list.
-            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), self.cpu(self.raw + index)) };
+            // SAFETY: dynamic slot `index >= self.count` exclusively owned by this
+            // unsubmitted recording list; valid GPU address.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
             #[cfg(feature = "diagnostics")]
-            if let Some(written) = self.written.get((self.raw + index) as usize) {
+            if let Some(written) = self.written.get(index as usize) {
                 written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.clear_twin_into(index, batch);
+            if (index as usize) < self.twins.len() && bytes > 0 {
+                // SAFETY: live buffer holding `[gpu, gpu + bytes)`.
+                let base = buffer_gpu.unwrap_or_else(|| unsafe { buffer.GetGPUVirtualAddress() });
+                let first = (gpu - base) / 4;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: bytes / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: dynamic raw-twin slot exclusively owned by this recording list.
+                unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), self.cpu(self.raw + index)) };
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get((self.raw + index) as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.clear_twin_into(index, batch);
+            }
+            self.write_stride(index, 0);
         }
-        self.write_stride(index, 0);
         self.write_tag_base(index, [0, 0]);
         let new_raw = if holds {
             use windows::core::Interface;
@@ -2034,6 +2078,219 @@ impl HostHeap {
         {
             batch.retired.push(old);
         }
+    }
+
+    /// Writes a Raw SRV (`D3D12_BUFFER_SRV_FLAG_RAW`) for a `View::Constant`
+    /// directly into dynamic slot `index` (`index >= self.count`) with zero
+    /// staging heap, zero `CopyDescriptors`, zero `GetDesc()`, and zero
+    /// `SharedViewPool` contention. Returns `false` if the range is invalid.
+    pub(crate) fn raw_cbv_at_batched(
+        &self,
+        index: u32,
+        shadow: &crate::shadow::Shadow,
+        offset: u64,
+        bytes: u64,
+        batch: &mut TableBatch,
+    ) -> bool {
+        use windows::core::Interface;
+        if self.sampler || index < self.count {
+            return false;
+        }
+        let Some(range) = raw_view_range_width(shadow.width(), offset, bytes, &RAW_SRV_CUTS) else {
+            return false;
+        };
+        let Some(host) = host() else {
+            return false;
+        };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: range.first,
+                    NumElements: range.elements,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: dynamic slot `index >= self.count` exclusively owned by this
+        // unsubmitted recording list; `range` validated against `shadow.width()`.
+        unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), self.cpu(index)) };
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(index as usize) {
+            written.store(crate::host::coarse_ms() as u32, Ordering::Relaxed);
+        }
+        if (index as usize) < self.twins.len() {
+            // SAFETY: dynamic raw-twin slot exclusively owned by this recording list.
+            unsafe {
+                host.device.CreateShaderResourceView(
+                    &shadow.buffer,
+                    Some(&desc),
+                    self.cpu(self.raw + index),
+                );
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get((self.raw + index) as usize) {
+                written.store(crate::host::coarse_ms() as u32, Ordering::Relaxed);
+            }
+            self.twins[index as usize].store(true, Ordering::Relaxed);
+        } else {
+            self.clear_twin_into(index, batch);
+        }
+        self.write_stride(index, 16);
+        self.write_tag_base(index, [0, 0]);
+        let new_raw = Interface::as_raw(&shadow.buffer) as usize;
+        if !self.slot_kept_matches(index, new_raw)
+            && let Some(old) = self.replace_kept_ref(index, Some(&shadow.buffer))
+        {
+            batch.retired.push(old);
+        }
+        true
+    }
+
+    /// Writes a scratch-backed constant buffer (Raw SRV when `table_cbv_raw`)
+    /// into a title-visible slot `index < self.count`, invalidating `quick`/`made`
+    /// so subsequent frames never alias the scratch slice.
+    pub(crate) fn constant_at_title_slot(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: Option<u64>,
+        gpu: u64,
+        size: u32,
+    ) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        let stale = {
+            let _held = self.made.lock(index);
+            let shown = self.made.get(index).unwrap_or(0);
+            let stale = if shown == 0 || !super::is_constant_key(shown) {
+                self.note_buffer(index, None, true)
+            } else {
+                Vec::new()
+            };
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            if let Some(old) = self.constant_at_inner(index, buffer, buffer_gpu, gpu, size) {
+                crate::host::retire_resource(old);
+            }
+            stale
+        };
+        if !stale.is_empty() {
+            self.unmake_stale(index, stale);
+        }
+    }
+
+    /// Ultra-fast persistent-slot mirroring for `View::Constant` under
+    /// `VICTORY_TABLE_CBV_RAW=1`:
+    /// - Reuses cached `shadow.width()` (zero `GetDesc()` COM calls)
+    /// - Bypasses `note_buffer` / texture queue / `placed` spans / `self.buffers`
+    ///   whenever the slot already held a constant buffer (99.9% of ring CBVs)
+    /// - Issues ONE `CreateShaderResourceView` via staging (sharing the staged
+    ///   descriptor for `raw_views` twin copy when enabled)
+    /// - Skips `kept` Mutex & COM AddRef/Release via `slot_kept_matches`.
+    pub(crate) fn mirror_raw_cbv(
+        &self,
+        index: u32,
+        words: [u32; 3],
+        shadow: &crate::shadow::Shadow,
+        offset: u64,
+        bytes: u64,
+    ) -> bool {
+        use windows::core::Interface;
+        if self.sampler || index >= self.count {
+            return false;
+        }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        let buf_raw = Interface::as_raw(&shadow.buffer) as usize;
+        if quick_mirror()
+            && self.quick.get(index as usize).is_some_and(|k| k.load(Ordering::Acquire) == key)
+            && self.slot_kept_matches(index, buf_raw)
+        {
+            return true;
+        }
+        let Some(range) = raw_view_range_width(shadow.width(), offset, bytes, &RAW_SRV_CUTS) else {
+            return false;
+        };
+        let Some(host) = host() else {
+            return false;
+        };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: range.first,
+                    NumElements: range.elements,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let held = self.made.lock(index);
+        let shown = self.made.get(index).unwrap_or(0);
+        if shown == key && self.slot_kept_matches(index, buf_raw) {
+            return true;
+        }
+        let was_cbv = shown != 0 && super::is_constant_key(shown);
+        let stale = if !was_cbv {
+            self.note_buffer(index, None, true)
+        } else {
+            Vec::new()
+        };
+        self.quick_is(index, 0);
+        self.made.set(index, key);
+        let at = self.at(index);
+        // SAFETY: `range` was validated against `shadow.width()`; `at` is our
+        // CPU staging slot or the heap slot itself.
+        unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), at) };
+        self.put(index);
+        if self.twin(index).is_some() {
+            if let Some(from) = staged(false, 0) {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get((self.raw + index) as usize) {
+                    written.store(crate::host::coarse_ms() as u32, Ordering::Relaxed);
+                }
+                // SAFETY: `from` holds the identical Raw SRV just built above.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.cpu(self.raw + index),
+                        from,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                // SAFETY: direct write to raw twin slot.
+                unsafe {
+                    host.device.CreateShaderResourceView(
+                        &shadow.buffer,
+                        Some(&desc),
+                        self.cpu(self.raw + index),
+                    );
+                }
+            }
+            self.twins[index as usize].store(true, Ordering::Relaxed);
+        }
+        if !was_cbv {
+            self.write_stride(index, 16);
+            self.write_tag_base(index, [0, 0]);
+        }
+        if !self.slot_kept_matches(index, buf_raw)
+            && let Some(old) = self.replace_kept_ref(index, Some(&shadow.buffer))
+        {
+            crate::host::retire_resource(old);
+        }
+        self.quick_is(index, key);
+        drop(held);
+        if !stale.is_empty() {
+            self.unmake_stale(index, stale);
+        }
+        true
     }
 
     /// As [`HostHeap::constant_at`], pushing any replaced resource into `retired`,
@@ -2063,40 +2320,53 @@ impl HostHeap {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let host = host()?;
-        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-            BufferLocation: gpu,
-            SizeInBytes: constant_bytes(size),
-        };
-        // SAFETY: a slot of our heap; the memory is the caller's.
-        unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
-        };
-        self.put(index);
-        // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
-        if let Some(twin) = twin {
+        let bytes = constant_bytes(size);
+        let raw_cbv = victory_shader::emit::table_cbv_raw();
+        let raw_desc = (bytes > 0).then(|| {
             // SAFETY: a live buffer that holds the range.
             let base = buffer_gpu.unwrap_or_else(|| unsafe { buffer.GetGPUVirtualAddress() });
             let first = (gpu - base) / 4;
-            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
+                        NumElements: bytes / 4,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
                 },
+            }
+        });
+        if raw_cbv {
+            if let Some(raw) = &raw_desc {
+                // SAFETY: a slot of our heap; the memory is the caller's.
+                unsafe { host.device.CreateShaderResourceView(buffer, Some(raw), self.at(index)) };
+            } else {
+                null_buffer_view(self.at(index));
+            }
+        } else {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: gpu,
+                SizeInBytes: bytes,
             };
+            // SAFETY: a slot of our heap; the memory is the caller's.
+            unsafe {
+                host.device
+                    .CreateConstantBufferView(Some(&desc), self.at(index))
+            };
+        }
+        self.put(index);
+        // A program that reads it as raw bytes reads its twin.
+        let twin = self.twin(index).filter(|_| raw_desc.is_some());
+        if let (Some(twin), Some(raw)) = (twin, &raw_desc) {
             // SAFETY: as above, and a slot of our heaps.
-            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            unsafe { host.device.CreateShaderResourceView(buffer, Some(raw), twin) };
         }
         self.twin_made(index, twin.is_some());
-        self.write_stride(index, 0);
+        self.write_stride(index, if raw_cbv { 16 } else { 0 });
         self.write_tag_base(index, [0, 0]);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
@@ -2225,6 +2495,34 @@ impl HostHeap {
         self.quick
             .get(index as usize)
             .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
+    /// Re-mirrors `index` if its retained COM resource no longer matches
+    /// `expected_buffer` (for example, when a title buffer is unregistered and
+    /// a new `Shadow` is later created at the same virtual address for a
+    /// `View::Constant` or `View::Placed` slot whose record words did not change).
+    #[inline]
+    pub(crate) fn ensure_shows(
+        &self,
+        index: u32,
+        handle: u64,
+        words: [u32; 3],
+        expected_buffer: &ID3D12Resource,
+    ) {
+        use windows::core::Interface;
+        let expected = Interface::as_raw(expected_buffer) as usize;
+        if self.slot_kept_matches(index, expected) {
+            return;
+        }
+        {
+            let _held = self.made.lock(index);
+            if self.slot_kept_matches(index, expected) {
+                return;
+            }
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+        }
+        let _ = self.mirror_words(index, handle, words, true);
     }
 
     /// Makes host slot `index` from the record the title has at `handle`

@@ -112,6 +112,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_WRITE_TAG=1");
             bytes.push(0);
         }
+        if victory_shader::emit::table_cbv_raw() {
+            tracing::info!(
+                "VICTORY_TABLE_CBV_RAW=1: descriptor-table constant buffers lower to raw ByteAddressBuffer loads"
+            );
+            bytes.extend_from_slice(b"VICTORY_TABLE_CBV_RAW=1");
+            bytes.push(0);
+        }
         // And which clean-up passes and fast-float relaxations ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         let ff = victory_shader::emit::fast_float();
