@@ -140,6 +140,36 @@ pub(super) fn fresh_first() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FRESH_FIRST").is_none_or(|v| v != "0"))
 }
 
+/// Whether low-priority `recheck` scans are deferred during active scene-cut /
+/// streaming surges so 100% of pass time serves brand-new and streaming textures
+/// (`VICTORY_SURGE_SKIP_RECHECK=0` restores scanning rechecks even under backlog).
+pub(super) fn surge_skip_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SURGE_SKIP_RECHECK").is_none_or(|v| v != "0"))
+}
+
+/// High-priority (`again + fresh`) count above which `due_recheck` is skipped
+/// completely for the current capped pass.
+const SURGE_RECHECK_SKIP_THRESHOLD: usize = 256;
+/// Maximum `due_recheck` entries pulled in a single capped pass while any
+/// high-priority slots are present (`1..SURGE_RECHECK_SKIP_THRESHOLD`).
+const SURGE_RECHECK_SOFT_CAP: usize = 64;
+
+#[inline]
+fn recheck_cap_for(capped: bool, fresh_pri: bool, surge_skip: bool, high_pri: usize, max: usize) -> usize {
+    let left = max.saturating_sub(high_pri);
+    if !capped || !fresh_pri || !surge_skip {
+        return left;
+    }
+    if high_pri >= SURGE_RECHECK_SKIP_THRESHOLD {
+        0
+    } else if high_pri > 0 {
+        left.min(SURGE_RECHECK_SOFT_CAP)
+    } else {
+        left
+    }
+}
+
 /// Fast non-cryptographic hasher for dense `u32` descriptor slot indices.
 #[derive(Default)]
 pub(super) struct SlotHash(u64);
@@ -522,9 +552,11 @@ impl TextureQueue {
             }
         }
 
-        // 3. Low-priority `recheck` slots: skip entirely when `again + fresh`
-        // already fill `max` (and `fresh_first` is enabled).
-        let left_for_recheck = max.saturating_sub(due.again.len() + due.fresh.len());
+        // 3. Low-priority `recheck` slots: skip during active scene-cut surges
+        // (`again + fresh >= 256`) and soft-cap to 64 while any high-priority
+        // slots are present so rechecks never steal time budget from new textures.
+        let high_pri = due.again.len() + due.fresh.len();
+        let left_for_recheck = recheck_cap_for(capped, fresh_pri, surge_skip_recheck(), high_pri, max);
         if !capped || !fresh_pri || left_for_recheck > 0 {
             for &(_, index) in self.due_recheck.range(..=(frame, u32::MAX)) {
                 if let Some(w) = self.slots.get(&index) {
@@ -1618,6 +1650,42 @@ mod tests {
             assert_eq!(w_raw.looks, w_opt.looks, "looks mismatch slot={idx}");
         }
         assert_eq!(q_raw.due_and_census(10).1, q_opt.due_and_census(10).1);
+    }
+
+    #[test]
+    fn phase_sload_surge_recheck_deferral_and_recovery() {
+        // Pure cap logic across calm, mild backlog, heavy surge, uncapped, and disabled.
+        assert_eq!(recheck_cap_for(true, true, true, 0, 384), 384);
+        assert_eq!(recheck_cap_for(true, true, true, 10, 384), SURGE_RECHECK_SOFT_CAP);
+        assert_eq!(recheck_cap_for(true, true, true, 255, 384), SURGE_RECHECK_SOFT_CAP);
+        assert_eq!(recheck_cap_for(true, true, true, 256, 512), 0);
+        assert_eq!(recheck_cap_for(true, true, false, 256, 512), 256);
+        assert_eq!(recheck_cap_for(false, true, true, 300, usize::MAX), usize::MAX - 300);
+
+        // End-to-end queue check: 300 fresh slots + 500 recheck slots -> capped pass
+        // skips all rechecks; once fresh drains to 0, rechecks resume normally.
+        let mut q = TextureQueue::default();
+        let mut fresh_writes = Vec::with_capacity(300);
+        for i in 0..300u32 {
+            q.written(i, 1, 1, false);
+            fresh_writes.push((i, q.writes));
+        }
+        for i in 1000..1500u32 {
+            q.written(i, 1, 1, false);
+            let w = q.writes;
+            q.recheck(i, w, 1, (0x10000 + u64::from(i) * 64, 64), 0xdead_beef, 0, 1);
+        }
+        let (due_surge, _) = q.due_and_census_capped(1, 512);
+        assert_eq!(due_surge.fresh.len(), 300);
+        assert_eq!(due_surge.recheck.len(), 0, "rechecks must be skipped during >=256 surge");
+
+        // Drain fresh slots -> rechecks immediately recover.
+        for (i, w) in fresh_writes {
+            q.done(i, w);
+        }
+        let (due_calm, _) = q.due_and_census_capped(1, 384);
+        assert_eq!(due_calm.fresh.len(), 0);
+        assert_eq!(due_calm.recheck.len(), 384, "rechecks must recover once surge drains");
     }
 }
 

@@ -45,6 +45,33 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether decoration bakes upload only the source slots parsed by
+/// [`State::bring_bake_sources`] (`VICTORY_BAKE_TARGETED=1` opt-in; default
+/// `0` keeps `flush_for_bake` + full `heap_textures` so indirect/secondary ped
+/// and scene textures never bake pitch-black or stall behind a 19k backlog).
+fn bake_targeted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_TARGETED").is_some_and(|v| v == "1"))
+}
+
+/// Pure decision helper for targeted vs. full-heap bake preparation.
+fn should_run_full_bake_pass(targeted: bool, sources: Option<[u64; BAKE_SOURCE_COUNTS]>) -> bool {
+    if !targeted {
+        return true;
+    }
+    !matches!(sources, Some(n) if n[1] > 0)
+}
+
+/// Whether mip-level upgrades (`shows_other`) of freshly created host textures
+/// may use the asynchronous copy queue (`VICTORY_AHEAD_MIP_UPGRADE=0` forces
+/// them through the pass's graphics list). `HostHeap::show_later` preserves
+/// `Kin::Same` views so the lower-mip texture stays visible until the higher
+/// mip finishes copying and flips atomically.
+fn ahead_mip_upgrade() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AHEAD_MIP_UPGRADE").is_none_or(|v| v != "0"))
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -856,42 +883,92 @@ impl State {
                 }
             }
             let exact = bake_exact();
+            let targeted = bake_targeted();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(exact);
-                self.flush_for_bake(bake_list, host, Some(&mut sync));
-                let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-                let run_pass = left > 0
-                    && (first
-                        || !exact
-                        || {
-                            let (writes, noted) = host.texture_news();
-                            noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
-                        });
+                let mut run_pass = false;
                 let mut served = false;
-                if run_pass {
-                    let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_power_of_two() {
-                        let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
-                        tracing::info!(
-                            frame,
-                            bakes = n,
-                            queued_at_the_last_pass = slots,
-                            due_at_the_last_pass = due,
-                            uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
-                            "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_TEXTURES_MS=0: not)"
-                        );
+                if targeted {
+                    // Publish any already-finished async uploads cheaply first so
+                    // `bring_bake_sources` hits the `current` fast-path without
+                    // stalling on unrelated scene-wide copy-queue traffic.
+                    host.texture_views_remade();
+                    host.texture_slots_flip();
+                    let targeted_sources = self.bring_bake_sources(bake_list, p, heap, host, &mut sync);
+                    if !should_run_full_bake_pass(true, targeted_sources) {
+                        if let Some(n) = targeted_sources {
+                            note_bake_sources(frame, n);
+                        }
+                    } else {
+                        // Fallback for unrecognized bake permutations with 0 parsed
+                        // candidates (or `VICTORY_BAKE_SOURCES=0`): flush deferred
+                        // stand-ins and run the full-heap synchronous pass.
+                        self.flush_for_bake(bake_list, host, Some(&mut sync));
+                        let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+                        run_pass = left > 0
+                            && (first
+                                || !exact
+                                || {
+                                    let (writes, noted) = host.texture_news();
+                                    noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
+                                });
+                        if run_pass {
+                            let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
+                            if n.is_power_of_two() {
+                                let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+                                tracing::info!(
+                                    frame,
+                                    bakes = n,
+                                    queued_at_the_last_pass = slots,
+                                    due_at_the_last_pass = due,
+                                    uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
+                                    "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_TEXTURES_MS=0: not)"
+                                );
+                            }
+                            BAKE_SERVED.store(0, Ordering::Relaxed);
+                            PASS_BUDGET.set(Some((left, 2 << 30, true)));
+                            served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                            PASS_BUDGET.set(None);
+                        }
+                        if let Some(n) = targeted_sources {
+                            note_bake_sources(frame, n);
+                        }
                     }
-                    BAKE_SERVED.store(0, Ordering::Relaxed);
-                    PASS_BUDGET.set(Some((left, 2 << 30, true)));
-                    served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
-                    PASS_BUDGET.set(None);
-                }
-                // Whatever the pass got to: the slots this very draw picks
-                // from are what title memory holds (still uploading with
-                // `BAKING`, on the bake's own list).
-                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
-                    note_bake_sources(frame, n);
+                } else {
+                    self.flush_for_bake(bake_list, host, Some(&mut sync));
+                    let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+                    run_pass = left > 0
+                        && (first
+                            || !exact
+                            || {
+                                let (writes, noted) = host.texture_news();
+                                noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
+                            });
+                    if run_pass {
+                        let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+                            tracing::info!(
+                                frame,
+                                bakes = n,
+                                queued_at_the_last_pass = slots,
+                                due_at_the_last_pass = due,
+                                uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
+                                "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_TEXTURES_MS=0: not)"
+                            );
+                        }
+                        BAKE_SERVED.store(0, Ordering::Relaxed);
+                        PASS_BUDGET.set(Some((left, 2 << 30, true)));
+                        served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                        PASS_BUDGET.set(None);
+                    }
+                    // Whatever the pass got to: the slots this very draw picks
+                    // from are what title memory holds (still uploading with
+                    // `BAKING`, on the bake's own list).
+                    if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
+                        note_bake_sources(frame, n);
+                    }
                 }
                 crate::texture::BAKING.set(false);
                 if bake_list.has_recorded_work() {
@@ -1178,7 +1255,13 @@ impl State {
                 }
                 None => 16,
             };
-            let max_cap = if prev_backlog >= TEXSPK_BACKLOG_THRESHOLD { 512 } else { 384 };
+            let max_cap = if prev_backlog >= TEXSPK_BACKLOG_THRESHOLD * 2 {
+                768
+            } else if prev_backlog >= TEXSPK_BACKLOG_THRESHOLD {
+                512
+            } else {
+                384
+            };
             ((budget_ms as usize).max(1) * 32).clamp(128, max_cap)
         } else if frame_pass {
             if prev_backlog >= TEXSPK_BACKLOG_THRESHOLD { 1024 } else { 512 }
@@ -1632,9 +1715,12 @@ impl State {
                 });
                 continue;
             }
-            // The first upload of a texture no list has used: on a queue of
-            // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            // The first upload of a texture no list has used (including mip-level
+            // upgrades via `shows_other`, whose lower-mip view stays visible
+            // through `show_later`'s `Kin::Same` check): on a copy queue of its
+            // own, and the slot flips as soon as that has run.
+            let ahead_eligible = late || (shows_other && ahead_mip_upgrade());
+            let ahead = if ahead_eligible && !tabled && texture.is_some_and(crate::pool::fresh) {
                 rest(3, || {
                     crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
                 })
@@ -1657,6 +1743,7 @@ impl State {
                 served = false;
                 break;
             }
+            let shows_other = shows_other && ahead.is_none();
             let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
             if let Some(view) = &view
@@ -1952,5 +2039,22 @@ mod tests {
         // Explicitly disabled (backlog_ms == 0 or <= base_cap_ms) stays at base.
         assert_eq!(effective_texspk_cap_ms(8, 0, 12_964), 8);
         assert_eq!(effective_texspk_cap_ms(16, 12, 12_964), 16);
+    }
+
+    #[test]
+    fn phase_sload_targeted_bake_decision_falls_back_only_when_needed() {
+        use super::{BAKE_SOURCE_COUNTS, should_run_full_bake_pass};
+        let mut parsed = [0u64; BAKE_SOURCE_COUNTS];
+        parsed[0] = 1;
+        parsed[1] = 12; // 12 source slots discovered
+        let mut empty = [0u64; BAKE_SOURCE_COUNTS];
+        empty[0] = 1;
+        // Targeted mode skips full-heap pass whenever at least 1 source slot is parsed.
+        assert!(!should_run_full_bake_pass(true, Some(parsed)));
+        // Unrecognized bake permutation (0 candidates) or disabled bake_sources falls back.
+        assert!(should_run_full_bake_pass(true, Some(empty)));
+        assert!(should_run_full_bake_pass(true, None));
+        // Legacy mode always runs full-heap pass.
+        assert!(should_run_full_bake_pass(false, Some(parsed)));
     }
 }

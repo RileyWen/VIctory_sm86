@@ -95,6 +95,14 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
     if on() { claim(resource, first, there) } else { None }
 }
 
+/// Whether mip-level upgrades (grown host textures with more levels) are
+/// allowed onto the asynchronous copy queue (`VICTORY_AHEAD_MIP_UPGRADE=0`
+/// falls back to the pass's graphics list).
+pub(crate) fn allow_grown() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AHEAD_MIP_UPGRADE").is_none_or(|v| v != "0"))
+}
+
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     workers()?;
     let turned_down = || {
@@ -111,7 +119,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
+        || (!allow_grown() && copy.grown.load(Relaxed))
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
@@ -205,16 +213,23 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
+            let worker0_normal = std::env::var_os("VICTORY_AHEAD_NORMAL").is_some_and(|v| v == "1");
             for n in 0..2 {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
                     .spawn(move || {
-                        if std::thread::available_parallelism().map_or(false, |c| c.get() <= 12) {
+                        // Lower background texture-detile workers to BELOW_NORMAL on
+                        // 6-core CPUs so heavy async uploads do not steal core time
+                        // from the single-threaded SUBMIT critical path
+                        // (`VICTORY_AHEAD_NORMAL=1` keeps worker 0 at NORMAL).
+                        if (!worker0_normal || n > 0)
+                            && std::thread::available_parallelism().map_or(false, |c| c.get() <= 12)
+                        {
                             use windows_sys::Win32::System::Threading::{
                                 GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
                             };
-                            // SAFETY: lowers this background texture-detile worker's priority on 6-core CPUs.
+                            // SAFETY: lowers background texture-detile worker's priority on 6-core CPUs.
                             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
                         }
                         worker.work()
@@ -332,6 +347,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
+        if job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed(job.staging.memory as u64);
+        }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {

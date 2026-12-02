@@ -556,14 +556,44 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
     }
 }
 
-/// Textures made in the last second ([`fresh`]), and when.
-static RECENT: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
+/// Textures made in the last second ([`fresh`]), indexed for O(1) lookup with
+/// FIFO eviction of entries older than 1 s.
+#[derive(Default)]
+struct RecentTextures {
+    order: VecDeque<(usize, u64)>,
+    latest: std::collections::HashMap<usize, u64>,
+}
+
+impl RecentTextures {
+    fn insert(&mut self, raw: usize, at: u64) {
+        while let Some(&(old_raw, old_at)) = self.order.front() {
+            if old_at + 1000 >= at {
+                break;
+            }
+            self.order.pop_front();
+            if self.latest.get(&old_raw).copied() == Some(old_at) {
+                self.latest.remove(&old_raw);
+            }
+        }
+        self.order.push_back((raw, at));
+        self.latest.insert(raw, at);
+    }
+
+    #[inline]
+    fn contains_since(&self, raw: usize, since: u64) -> bool {
+        self.latest.get(&raw).is_some_and(|&at| at >= since)
+    }
+}
+
+static RECENT: std::sync::LazyLock<Mutex<RecentTextures>> = std::sync::LazyLock::new(Default::default);
+/// Last `finished` submission number at which [`UNSEEN`] was pruned.
+static UNSEEN_PRUNED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `texture` was made in a block in the last second.
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
     let raw = texture.as_raw() as usize;
     let since = now().saturating_sub(1000);
-    RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
+    RECENT.lock().unwrap_or_else(|e| e.into_inner()).contains_since(raw, since)
 }
 
 fn made_now(texture: &ID3D12Resource) {
@@ -571,10 +601,7 @@ fn made_now(texture: &ID3D12Resource) {
     let raw = texture.as_raw() as usize;
     {
         let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-        while recent.front().is_some_and(|r| r.1 + 1000 < now) {
-            recent.pop_front();
-        }
-        recent.push_back((raw, now));
+        recent.insert(raw, now);
     }
     if !crate::descriptor::host::show_new_later() {
         return;
@@ -583,9 +610,13 @@ fn made_now(texture: &ID3D12Resource) {
     NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
     let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
     let finished = crate::host::submissions().1;
-    // Those every submission begun before them has left behind are no
-    // one's concern any more (and a raw pointer may come again).
-    unseen.retain(|_, b| *b > finished);
+    // Only scan `unseen` to prune expired entries when `finished` actually
+    // advanced (or the map grew large), avoiding O(N) scans per texture during
+    // scene-cut creation bursts.
+    if UNSEEN_PRUNED.load(Ordering::Relaxed) != finished || unseen.len() >= 256 {
+        unseen.retain(|_, b| *b > finished);
+        UNSEEN_PRUNED.store(finished, Ordering::Relaxed);
+    }
     unseen.insert(raw, begun);
 }
 
@@ -890,5 +921,31 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn phase_sload_recent_textures_o1_lookup_and_expiry() {
+        let mut recent = RecentTextures::default();
+        recent.insert(0x1000, 100);
+        recent.insert(0x2000, 500);
+        assert!(recent.contains_since(0x1000, 100));
+        assert!(recent.contains_since(0x2000, 200));
+        assert!(!recent.contains_since(0x1000, 101));
+        assert!(!recent.contains_since(0x3000, 0));
+
+        // Re-inserting an address refreshes its timestamp; expiring the older
+        // queue entry must not evict the newer timestamp from `latest`.
+        recent.insert(0x1000, 900);
+        recent.insert(0x3000, 1200);
+        assert!(recent.contains_since(0x1000, 800));
+        assert!(recent.contains_since(0x2000, 200));
+        assert!(recent.contains_since(0x3000, 1000));
+
+        // Advancing past 1 s expires 0x2000 (at 500) and 0x1000 (at 900).
+        recent.insert(0x4000, 2001);
+        assert!(!recent.contains_since(0x2000, 1001));
+        assert!(!recent.contains_since(0x1000, 1001));
+        assert!(recent.contains_since(0x3000, 1001));
+        assert!(recent.contains_since(0x4000, 1001));
     }
 }

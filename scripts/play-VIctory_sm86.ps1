@@ -100,10 +100,10 @@ if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
         if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
         elseif (-not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
-        # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
-        # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
-        # is left a fifth of the budget; ready but off, a little less is held back.
-        if ($settings.VICTORY_FRAMEGEN -eq '1') { $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' } }
+        # Frame generation takes 1.5 to 2 GB of the card's memory. Reserve a fixed headroom (2.25 GiB when active,
+        # 1.5 GiB when ready but off) instead of a flat 20% so 12 GB cards keep ~80% while 20-24 GB cards use ~88-90%
+        # without triggering premature `Held` texture stalls during scene cuts.
+        if ($settings.VICTORY_FRAMEGEN -eq '1') { $settings.VICTORY_TEXTURE_ROOM_RESERVE_MB = if ($FrameGen) { '2304' } else { '1536' } }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Install Streamline yourself"
         Write-Host "(README) and set VICTORY_STREAMLINE_DIR to its bin\x64 folder, or unpack it into nvidia-sdk\ here."

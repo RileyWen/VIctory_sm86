@@ -2157,17 +2157,51 @@ pub(crate) fn room_percent() -> u64 {
     })
 }
 
+/// Explicit MiB headroom reserved from the card's budget for Frame Generation /
+/// host allocations (`VICTORY_TEXTURE_ROOM_RESERVE_MB`, clamped to 256..=8192).
+/// Preferred over a flat percentage on >= 16 GiB cards so 20-24 GiB GPUs do not
+/// waste 3.7-4.8 GiB of VRAM and trigger premature `Held` texture stalls.
+#[cfg(windows)]
+fn room_reserve_bytes() -> Option<u64> {
+    static RESERVE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_ROOM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.clamp(256, 8192) << 20)
+    })
+}
+
+/// Pure helper computing the texture VRAM room line in bytes:
+/// 1. Explicit `VICTORY_TEXTURE_ROOM_PERCENT` wins when set.
+/// 2. Else `VICTORY_TEXTURE_ROOM_RESERVE_MB` subtracts fixed headroom from
+///    `budget`, bounded by `[budget / 2, line_for(budget)]`.
+/// 3. Else falls back to [`line_for`].
+#[cfg(any(windows, test))]
+fn room_line_for(budget: u64, explicit_percent: Option<u64>, reserve_bytes: Option<u64>) -> u64 {
+    if let Some(percent) = explicit_percent {
+        return budget / 100 * percent.clamp(50, 97);
+    }
+    let ceiling = line_for(budget);
+    if let Some(reserve) = reserve_bytes {
+        return budget.saturating_sub(reserve).max(budget / 2).min(ceiling);
+    }
+    ceiling
+}
+
 /// The line [`room`] weighs the card's use against, in bytes of a budget
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
-/// [`line_for`] it.
+/// `VICTORY_TEXTURE_ROOM_RESERVE_MB` subtracted from `budget` (capped by
+/// [`line_for`]), else [`line_for`] it.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
-        budget / 100 * room_percent()
+    let explicit_percent = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
+        Some(room_percent())
     } else {
-        line_for(budget)
-    }
+        None
+    };
+    room_line_for(budget, explicit_percent, room_reserve_bytes())
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -5451,5 +5485,32 @@ float4 lit() : SV_Target { return 1.0; }
         drop(held);
         assert!(!textures().contains(&(source as usize)), "the last reference frees it");
         resource_release(view);
+    }
+
+    #[test]
+    fn phase_sload_room_line_reserve_scales_across_vram_tiers() {
+        const MIB: u64 = 1 << 20;
+        let fg_reserve = Some(2304 * MIB);
+
+        // 12 GiB card (~11,200 MiB budget): fixed 2.25 GiB reserve matches ~80% safety line.
+        let b12 = 11_200 * MIB;
+        assert_eq!(room_line_for(b12, None, fg_reserve), (11_200 - 2304) * MIB);
+
+        // 20 GiB card (RTX 3080 20GB, 18,739 MiB budget): gives ~16,435 MiB (~87.7%)
+        // instead of 14,991 MiB (80%), +1.44 GiB headroom for scene-cut textures.
+        let b20 = 18_739 * MIB;
+        let l20 = room_line_for(b20, None, fg_reserve);
+        assert_eq!(l20, (18_739 - 2304) * MIB);
+        assert!(l20 > b20 / 100 * 87 && l20 < b20 / 100 * 89);
+
+        // Explicit VICTORY_TEXTURE_ROOM_PERCENT always overrides reserve.
+        assert_eq!(room_line_for(b20, Some(80), fg_reserve), b20 / 100 * 80);
+
+        // Very small card never drops below 50% of budget.
+        let b4 = 3_800 * MIB;
+        assert_eq!(room_line_for(b4, None, fg_reserve), b4 / 2);
+
+        // Tiny reserve is still capped by `line_for(budget)` safety ceiling.
+        assert_eq!(room_line_for(b20, None, Some(256 * MIB)), line_for(b20));
     }
 }
