@@ -2,10 +2,15 @@
 //! and BC7 (Opt B3).
 //!
 //! Operates on L1-resident 256-block record chunks emitted by [`super::lanes`]
-//! using thread-local reusable history ring buffers (zero per-call heap
-//! allocations), compile-time static lookup tables (`SPREAD4`, `SPREAD8`,
-//! `NIBBLES_EVEN`, `NIBBLES_ODD`), format-specialized plain decoders, and a
-//! two-`u64` branchless fast path for BC7 Mode 6.
+//! using:
+//! - thread-local reusable history ring buffers (zero per-call heap
+//!   allocations) written directly in place (zero per-block stack struct zeroing
+//!   and copying),
+//! - compile-time static lookup tables (`SPREAD4`, `SPREAD8`, `NIBBLES_ODD_U16`,
+//!   `NIBBLES_EVEN_U16`, pre-unpacked `rank*_quads`/`rank*_pairs`),
+//! - AVX2/SSSE3 SIMD index addition and `pmaddubsw`/`pmaddwd` bit-packing for
+//!   BC1, BC3, BC4, BC5 and BC7 (including a register-resident BC7 Mode 6 fast
+//!   path), with scalar fallbacks for non-AVX2 targets.
 
 use std::cell::RefCell;
 
@@ -46,7 +51,7 @@ const fn make_spread8() -> [u16; 256] {
     out
 }
 
-const fn make_nibbles(odd_first: bool) -> [[i16; 2]; 256] {
+const fn make_nibbles_i16(odd_first: bool) -> [[i16; 2]; 256] {
     let mut out = [[0i16; 2]; 256];
     let mut b = 0usize;
     while b < 256 {
@@ -66,10 +71,36 @@ const fn make_nibbles(odd_first: bool) -> [[i16; 2]; 256] {
     out
 }
 
+const fn make_nibbles_u16(odd_first: bool) -> [u16; 256] {
+    let mut out = [0u16; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut even_u = 0u8;
+        let mut odd_u = 0u8;
+        let mut k = 0;
+        while k < 4 {
+            even_u |= (((b >> (2 * k)) & 1) as u8) << k;
+            odd_u |= (((b >> (2 * k + 1)) & 1) as u8) << k;
+            k += 1;
+        }
+        let even = ((even_u >> 1) ^ (even_u & 1).wrapping_neg()) as i8 as u8;
+        let odd = ((odd_u >> 1) ^ (odd_u & 1).wrapping_neg()) as i8 as u8;
+        out[b] = if odd_first {
+            u16::from_le_bytes([odd, even])
+        } else {
+            u16::from_le_bytes([even, odd])
+        };
+        b += 1;
+    }
+    out
+}
+
 const SPREAD4: [u8; 16] = make_spread4();
 const SPREAD8: [u16; 256] = make_spread8();
-const NIBBLES_EVEN: [[i16; 2]; 256] = make_nibbles(false);
-const NIBBLES_ODD: [[i16; 2]; 256] = make_nibbles(true);
+const NIBBLES_EVEN: [[i16; 2]; 256] = make_nibbles_i16(false);
+const NIBBLES_ODD: [[i16; 2]; 256] = make_nibbles_i16(true);
+const NIBBLES_EVEN_U16: [u16; 256] = make_nibbles_u16(false);
+const NIBBLES_ODD_U16: [u16; 256] = make_nibbles_u16(true);
 
 /// Two 4-bit symbols, the first on the even bits.
 #[inline(always)]
@@ -92,7 +123,13 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
 /// block into the dictionary.
 #[inline(always)]
-fn pick<'a, T>(i: usize, r: usize, history: &'a [T; HISTORY], dictionary: &'a [T], zero: &'a T) -> &'a T {
+fn pick<'a, T>(
+    i: usize,
+    r: usize,
+    history: &'a [T; HISTORY],
+    dictionary: &'a [T],
+    zero: &'a T,
+) -> &'a T {
     if r == 0 {
         zero
     } else if r <= i {
@@ -109,26 +146,26 @@ fn zz(v: u8, bits: u32) -> u8 {
     ((v >> 1) ^ (v & 1).wrapping_neg()) & mask
 }
 
-/// 2-bit index residuals: one symbol per 2x2 quad.
+/// 2-bit index residuals (scalar fallback): one symbol per 2x2 quad.
 #[inline(always)]
-fn quads(rank: &[u8; 256], s: &[u8], ix: &mut [u8]) {
+fn quads_scalar(rank_quads: &[u32; 256], s: &[u8], ix: &mut [u8]) {
     for q in 0..4 {
-        let v = rank[usize::from(s[q])];
+        let bytes = rank_quads[usize::from(s[q])].to_le_bytes();
         let base = (q >> 1) * 8 + (q & 1) * 2;
-        ix[base] = v & 3;
-        ix[base + 1] = (v >> 2) & 3;
-        ix[base + 4] = (v >> 4) & 3;
-        ix[base + 5] = (v >> 6) & 3;
+        ix[base] = bytes[0];
+        ix[base + 1] = bytes[1];
+        ix[base + 4] = bytes[2];
+        ix[base + 5] = bytes[3];
     }
 }
 
-/// 3-bit index residuals: one symbol per two pixels in raster order.
+/// 3-bit index residuals (scalar fallback): one symbol per two pixels in raster order.
 #[inline(always)]
-fn pairs(rank: &[u8; 64], s: &[u8], ix: &mut [u8]) {
+fn pairs_scalar(rank_pairs: &[u16; 64], s: &[u8], ix: &mut [u8]) {
     for (k, &sym) in s.iter().enumerate() {
-        let v = rank[usize::from(sym & 63)];
-        ix[2 * k] = v & 7;
-        ix[2 * k + 1] = (v >> 4) & 7;
+        let bytes = rank_pairs[usize::from(sym & 63)].to_le_bytes();
+        ix[2 * k] = bytes[0];
+        ix[2 * k + 1] = bytes[1];
     }
 }
 
@@ -137,7 +174,7 @@ pub(super) const BC1_CODE: [u32; 4] = [0, 2, 3, 1];
 pub(super) const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
 
 #[inline(always)]
-fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
+fn bc1_color_scalar(ep: &[u8], ix: &[u8], out: &mut [u8]) {
     let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
     let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
     let mut bits = 0u32;
@@ -148,15 +185,86 @@ fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
     out[..8].copy_from_slice(&word.to_le_bytes());
 }
 
-/// BC4 half: endpoints are kept 128 below their stored value.
+/// BC4 half (scalar fallback): endpoints are kept 128 below their stored value.
 #[inline(always)]
-fn bc4_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
+fn bc4_alpha_scalar(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
     let mut bits = 0u64;
     for p in 0..16 {
         bits |= BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p);
     }
     let v = u64::from(e0 ^ 0x80) | (u64::from(e1 ^ 0x80) << 8) | bits;
     out[..8].copy_from_slice(&v.to_le_bytes());
+}
+
+// AVX2 / SSSE3 SIMD helpers for BC1 / BC3 / BC4 / BC5 index decode & packing.
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn unpack_quads_simd(rank_quads: &[u32; 256], s: *const u8) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    unsafe {
+        let q0 = *rank_quads.get_unchecked(usize::from(*s)) as i32;
+        let q1 = *rank_quads.get_unchecked(usize::from(*s.add(1))) as i32;
+        let q2 = *rank_quads.get_unchecked(usize::from(*s.add(2))) as i32;
+        let q3 = *rank_quads.get_unchecked(usize::from(*s.add(3))) as i32;
+        let v = _mm_setr_epi32(q0, q1, q2, q3);
+        let shuf = _mm_setr_epi8(0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15);
+        _mm_shuffle_epi8(v, shuf)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn unpack_pairs_simd(rank_pairs: &[u16; 64], s: *const u8) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    unsafe {
+        let lo = u64::from(*rank_pairs.get_unchecked(usize::from(*s & 63)))
+            | (u64::from(*rank_pairs.get_unchecked(usize::from(*s.add(1) & 63))) << 16)
+            | (u64::from(*rank_pairs.get_unchecked(usize::from(*s.add(2) & 63))) << 32)
+            | (u64::from(*rank_pairs.get_unchecked(usize::from(*s.add(3) & 63))) << 48);
+        let hi = u64::from(*rank_pairs.get_unchecked(usize::from(*s.add(4) & 63)))
+            | (u64::from(*rank_pairs.get_unchecked(usize::from(*s.add(5) & 63))) << 16)
+            | (u64::from(*rank_pairs.get_unchecked(usize::from(*s.add(6) & 63))) << 32)
+            | (u64::from(*rank_pairs.get_unchecked(usize::from(*s.add(7) & 63))) << 48);
+        _mm_set_epi64x(hi as i64, lo as i64)
+    }
+}
+
+/// Packs 16 2-bit BC1 indices (`0..=3` per byte in `vix`) into the 32-bit BC1
+/// index word using `pshufb` + `pmaddubsw` + `pmaddwd` (zero loop).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn pack_bc1_indices_simd(vix: std::arch::x86_64::__m128i) -> u32 {
+    use std::arch::x86_64::*;
+    let lut = _mm_setr_epi8(0, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let codes = _mm_shuffle_epi8(lut, vix);
+    let pairs = _mm_maddubs_epi16(codes, _mm_set1_epi16(0x0401));
+    let quads = _mm_madd_epi16(pairs, _mm_set1_epi32(0x0010_0001));
+    let pack = _mm_setr_epi8(
+        0, 4, 8, 12, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128,
+    );
+    _mm_cvtsi128_si32(_mm_shuffle_epi8(quads, pack)) as u32
+}
+
+/// Packs 16 3-bit BC4 indices (`0..=7` per byte in `vix`) into bits `16..64` of
+/// the 64-bit BC4 block word using `pshufb` + `pmaddubsw` + `pmaddwd` (zero loop).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn pack_bc4_indices_simd(vix: std::arch::x86_64::__m128i) -> u64 {
+    use std::arch::x86_64::*;
+    let lut = _mm_setr_epi8(0, 2, 3, 4, 5, 6, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    let codes = _mm_shuffle_epi8(lut, vix);
+    let v6 = _mm_maddubs_epi16(codes, _mm_set1_epi16(0x0801));
+    let v12 = _mm_madd_epi16(v6, _mm_set1_epi32(0x0040_0001));
+    let lo = _mm_cvtsi128_si64(v12) as u64;
+    let hi = _mm_extract_epi64::<1>(v12) as u64;
+    let w0 = (lo & 0xfff) | ((lo >> 20) & 0x00ff_f000);
+    let w1 = (hi & 0xfff) | ((hi >> 20) & 0x00ff_f000);
+    (w0 | (w1 << 24)) << 16
 }
 
 // Reusable thread-local history ring buffers (zero per-call heap allocations).
@@ -173,7 +281,17 @@ pub(super) fn decode_bc1_chunk(
     records: &[u8],
     out: &mut [u8],
     start_block: usize,
+    use_hw: bool,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if use_hw {
+        // SAFETY: caller verified AVX2 support.
+        unsafe {
+            decode_bc1_chunk_hw(t, records, out, start_block);
+        }
+        return;
+    }
+    let _ = use_hw;
     PLAIN_HIST.with_borrow_mut(|history| {
         let zero = Plain::default();
         let dict = &t.bc1;
@@ -186,19 +304,66 @@ pub(super) fn decode_bc1_chunk(
             let (ep_ref, ix_ref) = references(s, false);
             let er = pick(i, ep_ref, history, dict, &zero).ep;
             let ir = pick(i, ix_ref, history, dict, &zero).ix;
-            let mut v = Plain::default();
-            v.ep[0] = zz(s[2], 5).wrapping_add(er[0]) & 31;
-            v.ep[1] = zz(s[3], 6).wrapping_add(er[1]) & 63;
-            v.ep[2] = zz(s[4], 5).wrapping_add(er[2]) & 31;
-            v.ep[3] = zz(s[5], 5).wrapping_add(er[3]) & 31;
-            v.ep[4] = zz(s[6], 6).wrapping_add(er[4]) & 63;
-            v.ep[5] = zz(s[7], 5).wrapping_add(er[5]) & 31;
-            quads(&t.rank1, &s[8..12], &mut v.ix);
+            let dst = &mut history[i & (HISTORY - 1)];
+            dst.ep[0] = zz(s[2], 5).wrapping_add(er[0]) & 31;
+            dst.ep[1] = zz(s[3], 6).wrapping_add(er[1]) & 63;
+            dst.ep[2] = zz(s[4], 5).wrapping_add(er[2]) & 31;
+            dst.ep[3] = zz(s[5], 5).wrapping_add(er[3]) & 31;
+            dst.ep[4] = zz(s[6], 6).wrapping_add(er[4]) & 63;
+            dst.ep[5] = zz(s[7], 5).wrapping_add(er[5]) & 31;
+            quads_scalar(&t.rank1_quads, &s[8..12], &mut dst.ix);
             for p in 0..16 {
-                v.ix[p] = v.ix[p].wrapping_add(ir[p]) & 3;
+                dst.ix[p] = dst.ix[p].wrapping_add(ir[p]) & 3;
             }
-            history[i & (HISTORY - 1)] = v;
-            bc1_color(&v.ep, &v.ix, block);
+            bc1_color_scalar(&dst.ep, &dst.ix, block);
+        }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bc1_chunk_hw(t: &Tables, records: &[u8], out: &mut [u8], start_block: usize) {
+    use std::arch::x86_64::*;
+    PLAIN_HIST.with_borrow_mut(|history| {
+        let zero = Plain::default();
+        let dict = &t.bc1;
+        let v3 = _mm_set1_epi8(3);
+        for (k, (s, block)) in records
+            .chunks_exact(12)
+            .zip(out.chunks_exact_mut(8))
+            .enumerate()
+        {
+            let i = start_block + k;
+            let (ep_ref, ix_ref) = references(s, false);
+            let er = pick(i, ep_ref, history, dict, &zero).ep;
+            let ir_vec = unsafe {
+                _mm_loadu_si128(pick(i, ix_ref, history, dict, &zero).ix.as_ptr().cast())
+            };
+            let e0 = zz(s[2], 5).wrapping_add(er[0]) & 31;
+            let e1 = zz(s[3], 6).wrapping_add(er[1]) & 63;
+            let e2 = zz(s[4], 5).wrapping_add(er[2]) & 31;
+            let e3 = zz(s[5], 5).wrapping_add(er[3]) & 31;
+            let e4 = zz(s[6], 6).wrapping_add(er[4]) & 63;
+            let e5 = zz(s[7], 5).wrapping_add(er[5]) & 31;
+            let vix = unsafe {
+                let vcur = unpack_quads_simd(&t.rank1_quads, s.as_ptr().add(8));
+                _mm_and_si128(_mm_add_epi8(vcur, ir_vec), v3)
+            };
+            let dst = &mut history[i & (HISTORY - 1)];
+            dst.ep[0] = e0;
+            dst.ep[1] = e1;
+            dst.ep[2] = e2;
+            dst.ep[3] = e3;
+            dst.ep[4] = e4;
+            dst.ep[5] = e5;
+            unsafe {
+                _mm_storeu_si128(dst.ix.as_mut_ptr().cast(), vix);
+                let c0 = u16::from(e0) << 11 | u16::from(e1) << 5 | u16::from(e2);
+                let c1 = u16::from(e3) << 11 | u16::from(e4) << 5 | u16::from(e5);
+                let bits = pack_bc1_indices_simd(vix);
+                let word = u64::from(c0) | (u64::from(c1) << 16) | (u64::from(bits) << 32);
+                block.as_mut_ptr().cast::<u64>().write_unaligned(word.to_le());
+            }
         }
     });
 }
@@ -208,7 +373,16 @@ pub(super) fn decode_bc3_chunk(
     records: &[u8],
     out: &mut [u8],
     start_block: usize,
+    use_hw: bool,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if use_hw {
+        unsafe {
+            decode_bc3_chunk_hw(t, records, out, start_block);
+        }
+        return;
+    }
+    let _ = use_hw;
     PLAIN_HIST.with_borrow_mut(|history| {
         let zero = Plain::default();
         let dict = &t.bc3;
@@ -221,26 +395,81 @@ pub(super) fn decode_bc3_chunk(
             let (ep_ref, ix_ref) = references(s, true);
             let er = pick(i, ep_ref, history, dict, &zero).ep;
             let ir = pick(i, ix_ref, history, dict, &zero).ix;
-            let mut v = Plain::default();
-            v.ep[0] = zz(s[14], 5).wrapping_add(er[0]) & 31;
-            v.ep[1] = zz(s[16], 6).wrapping_add(er[1]) & 63;
-            v.ep[2] = zz(s[18], 5).wrapping_add(er[2]) & 31;
-            v.ep[3] = zz(s[15], 5).wrapping_add(er[3]) & 31;
-            v.ep[4] = zz(s[17], 6).wrapping_add(er[4]) & 63;
-            v.ep[5] = zz(s[19], 5).wrapping_add(er[5]) & 31;
-            v.ep[6] = zz(s[4], 8).wrapping_add(er[6]);
-            v.ep[7] = zz(s[5], 8).wrapping_add(er[7]);
-            pairs(&t.rank3a, &s[6..14], &mut v.ix[..16]);
-            quads(&t.rank3c, &s[20..24], &mut v.ix[16..]);
+            let dst = &mut history[i & (HISTORY - 1)];
+            dst.ep[0] = zz(s[14], 5).wrapping_add(er[0]) & 31;
+            dst.ep[1] = zz(s[16], 6).wrapping_add(er[1]) & 63;
+            dst.ep[2] = zz(s[18], 5).wrapping_add(er[2]) & 31;
+            dst.ep[3] = zz(s[15], 5).wrapping_add(er[3]) & 31;
+            dst.ep[4] = zz(s[17], 6).wrapping_add(er[4]) & 63;
+            dst.ep[5] = zz(s[19], 5).wrapping_add(er[5]) & 31;
+            dst.ep[6] = zz(s[4], 8).wrapping_add(er[6]);
+            dst.ep[7] = zz(s[5], 8).wrapping_add(er[7]);
+            pairs_scalar(&t.rank3a_pairs, &s[6..14], &mut dst.ix[..16]);
+            quads_scalar(&t.rank3c_quads, &s[20..24], &mut dst.ix[16..]);
             for p in 0..16 {
-                v.ix[p] = v.ix[p].wrapping_add(ir[p]) & 7;
+                dst.ix[p] = dst.ix[p].wrapping_add(ir[p]) & 7;
             }
             for p in 16..32 {
-                v.ix[p] = v.ix[p].wrapping_add(ir[p]) & 3;
+                dst.ix[p] = dst.ix[p].wrapping_add(ir[p]) & 3;
             }
-            history[i & (HISTORY - 1)] = v;
-            bc4_alpha(v.ep[6], v.ep[7], &v.ix[..16], &mut block[..8]);
-            bc1_color(&v.ep, &v.ix[16..], &mut block[8..]);
+            bc4_alpha_scalar(dst.ep[6], dst.ep[7], &dst.ix[..16], &mut block[..8]);
+            bc1_color_scalar(&dst.ep, &dst.ix[16..], &mut block[8..]);
+        }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bc3_chunk_hw(t: &Tables, records: &[u8], out: &mut [u8], start_block: usize) {
+    use std::arch::x86_64::*;
+    PLAIN_HIST.with_borrow_mut(|history| {
+        let zero = Plain::default();
+        let dict = &t.bc3;
+        let v7 = _mm_set1_epi8(7);
+        let v3 = _mm_set1_epi8(3);
+        for (k, (s, block)) in records
+            .chunks_exact(24)
+            .zip(out.chunks_exact_mut(16))
+            .enumerate()
+        {
+            let i = start_block + k;
+            let (ep_ref, ix_ref) = references(s, true);
+            let er = pick(i, ep_ref, history, dict, &zero).ep;
+            let (ir_a, ir_c) = unsafe {
+                let p = pick(i, ix_ref, history, dict, &zero).ix.as_ptr();
+                (_mm_loadu_si128(p.cast()), _mm_loadu_si128(p.add(16).cast()))
+            };
+            let e0 = zz(s[14], 5).wrapping_add(er[0]) & 31;
+            let e1 = zz(s[16], 6).wrapping_add(er[1]) & 63;
+            let e2 = zz(s[18], 5).wrapping_add(er[2]) & 31;
+            let e3 = zz(s[15], 5).wrapping_add(er[3]) & 31;
+            let e4 = zz(s[17], 6).wrapping_add(er[4]) & 63;
+            let e5 = zz(s[19], 5).wrapping_add(er[5]) & 31;
+            let e6 = zz(s[4], 8).wrapping_add(er[6]);
+            let e7 = zz(s[5], 8).wrapping_add(er[7]);
+            let (vix_a, vix_c) = unsafe {
+                let cur_a = unpack_pairs_simd(&t.rank3a_pairs, s.as_ptr().add(6));
+                let cur_c = unpack_quads_simd(&t.rank3c_quads, s.as_ptr().add(20));
+                (
+                    _mm_and_si128(_mm_add_epi8(cur_a, ir_a), v7),
+                    _mm_and_si128(_mm_add_epi8(cur_c, ir_c), v3),
+                )
+            };
+            let dst = &mut history[i & (HISTORY - 1)];
+            dst.ep = [e0, e1, e2, e3, e4, e5, e6, e7];
+            unsafe {
+                _mm_storeu_si128(dst.ix.as_mut_ptr().cast(), vix_a);
+                _mm_storeu_si128(dst.ix.as_mut_ptr().add(16).cast(), vix_c);
+                let alpha =
+                    u64::from(e6 ^ 0x80) | (u64::from(e7 ^ 0x80) << 8) | pack_bc4_indices_simd(vix_a);
+                let c0 = u16::from(e0) << 11 | u16::from(e1) << 5 | u16::from(e2);
+                let c1 = u16::from(e3) << 11 | u16::from(e4) << 5 | u16::from(e5);
+                let color =
+                    u64::from(c0) | (u64::from(c1) << 16) | (u64::from(pack_bc1_indices_simd(vix_c)) << 32);
+                let out_ptr = block.as_mut_ptr().cast::<u64>();
+                out_ptr.write_unaligned(alpha.to_le());
+                out_ptr.add(1).write_unaligned(color.to_le());
+            }
         }
     });
 }
@@ -250,7 +479,16 @@ pub(super) fn decode_bc4_chunk(
     records: &[u8],
     out: &mut [u8],
     start_block: usize,
+    use_hw: bool,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if use_hw {
+        unsafe {
+            decode_bc4_chunk_hw(t, records, out, start_block);
+        }
+        return;
+    }
+    let _ = use_hw;
     PLAIN_HIST.with_borrow_mut(|history| {
         let zero = Plain::default();
         let dict = &t.bc4;
@@ -263,15 +501,52 @@ pub(super) fn decode_bc4_chunk(
             let (ep_ref, ix_ref) = references(s, false);
             let er = pick(i, ep_ref, history, dict, &zero).ep;
             let ir = pick(i, ix_ref, history, dict, &zero).ix;
-            let mut v = Plain::default();
-            v.ep[0] = zz(s[2], 8).wrapping_add(er[0]);
-            v.ep[1] = zz(s[3], 8).wrapping_add(er[1]);
-            pairs(&t.rank4, &s[4..12], &mut v.ix[..16]);
+            let dst = &mut history[i & (HISTORY - 1)];
+            dst.ep[0] = zz(s[2], 8).wrapping_add(er[0]);
+            dst.ep[1] = zz(s[3], 8).wrapping_add(er[1]);
+            pairs_scalar(&t.rank4_pairs, &s[4..12], &mut dst.ix[..16]);
             for p in 0..16 {
-                v.ix[p] = v.ix[p].wrapping_add(ir[p]) & 7;
+                dst.ix[p] = dst.ix[p].wrapping_add(ir[p]) & 7;
             }
-            history[i & (HISTORY - 1)] = v;
-            bc4_alpha(v.ep[0], v.ep[1], &v.ix, block);
+            bc4_alpha_scalar(dst.ep[0], dst.ep[1], &dst.ix, block);
+        }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bc4_chunk_hw(t: &Tables, records: &[u8], out: &mut [u8], start_block: usize) {
+    use std::arch::x86_64::*;
+    PLAIN_HIST.with_borrow_mut(|history| {
+        let zero = Plain::default();
+        let dict = &t.bc4;
+        let v7 = _mm_set1_epi8(7);
+        for (k, (s, block)) in records
+            .chunks_exact(12)
+            .zip(out.chunks_exact_mut(8))
+            .enumerate()
+        {
+            let i = start_block + k;
+            let (ep_ref, ix_ref) = references(s, false);
+            let er = pick(i, ep_ref, history, dict, &zero).ep;
+            let ir_vec = unsafe {
+                _mm_loadu_si128(pick(i, ix_ref, history, dict, &zero).ix.as_ptr().cast())
+            };
+            let e0 = zz(s[2], 8).wrapping_add(er[0]);
+            let e1 = zz(s[3], 8).wrapping_add(er[1]);
+            let vix = unsafe {
+                let vcur = unpack_pairs_simd(&t.rank4_pairs, s.as_ptr().add(4));
+                _mm_and_si128(_mm_add_epi8(vcur, ir_vec), v7)
+            };
+            let dst = &mut history[i & (HISTORY - 1)];
+            dst.ep[0] = e0;
+            dst.ep[1] = e1;
+            unsafe {
+                _mm_storeu_si128(dst.ix.as_mut_ptr().cast(), vix);
+                let word =
+                    u64::from(e0 ^ 0x80) | (u64::from(e1 ^ 0x80) << 8) | pack_bc4_indices_simd(vix);
+                block.as_mut_ptr().cast::<u64>().write_unaligned(word.to_le());
+            }
         }
     });
 }
@@ -281,7 +556,16 @@ pub(super) fn decode_bc5_chunk(
     records: &[u8],
     out: &mut [u8],
     start_block: usize,
+    use_hw: bool,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if use_hw {
+        unsafe {
+            decode_bc5_chunk_hw(t, records, out, start_block);
+        }
+        return;
+    }
+    let _ = use_hw;
     PLAIN_HIST.with_borrow_mut(|history| {
         let zero = Plain::default();
         let dict = &t.bc5;
@@ -294,17 +578,68 @@ pub(super) fn decode_bc5_chunk(
             let (ep_ref, ix_ref) = references(s, true);
             let er = pick(i, ep_ref, history, dict, &zero).ep;
             let ir = pick(i, ix_ref, history, dict, &zero).ix;
-            let mut v = Plain::default();
+            let dst = &mut history[i & (HISTORY - 1)];
             for c in 0..4 {
-                v.ep[c] = zz(s[4 + c], 8).wrapping_add(er[c]);
+                dst.ep[c] = zz(s[4 + c], 8).wrapping_add(er[c]);
             }
-            pairs(&t.rank5, &s[8..24], &mut v.ix);
+            pairs_scalar(&t.rank5_pairs, &s[8..24], &mut dst.ix);
             for p in 0..32 {
-                v.ix[p] = v.ix[p].wrapping_add(ir[p]) & 7;
+                dst.ix[p] = dst.ix[p].wrapping_add(ir[p]) & 7;
             }
-            history[i & (HISTORY - 1)] = v;
-            bc4_alpha(v.ep[0], v.ep[1], &v.ix[..16], &mut block[..8]);
-            bc4_alpha(v.ep[2], v.ep[3], &v.ix[16..], &mut block[8..]);
+            bc4_alpha_scalar(dst.ep[0], dst.ep[1], &dst.ix[..16], &mut block[..8]);
+            bc4_alpha_scalar(dst.ep[2], dst.ep[3], &dst.ix[16..], &mut block[8..]);
+        }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bc5_chunk_hw(t: &Tables, records: &[u8], out: &mut [u8], start_block: usize) {
+    use std::arch::x86_64::*;
+    PLAIN_HIST.with_borrow_mut(|history| {
+        let zero = Plain::default();
+        let dict = &t.bc5;
+        let v7 = _mm_set1_epi8(7);
+        for (k, (s, block)) in records
+            .chunks_exact(24)
+            .zip(out.chunks_exact_mut(16))
+            .enumerate()
+        {
+            let i = start_block + k;
+            let (ep_ref, ix_ref) = references(s, true);
+            let er = pick(i, ep_ref, history, dict, &zero).ep;
+            let (ir0, ir1) = unsafe {
+                let p = pick(i, ix_ref, history, dict, &zero).ix.as_ptr();
+                (_mm_loadu_si128(p.cast()), _mm_loadu_si128(p.add(16).cast()))
+            };
+            let e0 = zz(s[4], 8).wrapping_add(er[0]);
+            let e1 = zz(s[5], 8).wrapping_add(er[1]);
+            let e2 = zz(s[6], 8).wrapping_add(er[2]);
+            let e3 = zz(s[7], 8).wrapping_add(er[3]);
+            let (vix0, vix1) = unsafe {
+                let c0 = unpack_pairs_simd(&t.rank5_pairs, s.as_ptr().add(8));
+                let c1 = unpack_pairs_simd(&t.rank5_pairs, s.as_ptr().add(16));
+                (
+                    _mm_and_si128(_mm_add_epi8(c0, ir0), v7),
+                    _mm_and_si128(_mm_add_epi8(c1, ir1), v7),
+                )
+            };
+            let dst = &mut history[i & (HISTORY - 1)];
+            dst.ep[0] = e0;
+            dst.ep[1] = e1;
+            dst.ep[2] = e2;
+            dst.ep[3] = e3;
+            unsafe {
+                _mm_storeu_si128(dst.ix.as_mut_ptr().cast(), vix0);
+                _mm_storeu_si128(dst.ix.as_mut_ptr().add(16).cast(), vix1);
+                let w0 =
+                    u64::from(e0 ^ 0x80) | (u64::from(e1 ^ 0x80) << 8) | pack_bc4_indices_simd(vix0);
+                let w1 =
+                    u64::from(e2 ^ 0x80) | (u64::from(e3 ^ 0x80) << 8) | pack_bc4_indices_simd(vix1);
+                let out_ptr = block.as_mut_ptr().cast::<u64>();
+                out_ptr.write_unaligned(w0.to_le());
+                out_ptr.add(1).write_unaligned(w1.to_le());
+            }
         }
     });
 }
@@ -423,12 +758,64 @@ pub(super) fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
+/// AVX2 16-wide BC7 `add_index`: loads 8 nibble-pair bytes from `s` at `offsets`
+/// (`[o0, o1, o2, o3]`), left-aligns `cur` (`b_cur`) and `rx` (`b_ref`) to 16
+/// bits, adds, and arithmetic-shifts back to `b_cur` signed bits in 16×`i8`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn bc7_add_index16_avx2(
+    s: *const u8,
+    offsets: [usize; 4],
+    b_cur: u8,
+    rx_set: std::arch::x86_64::__m128i,
+    b_ref: u8,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    unsafe {
+        let o0 = offsets[0];
+        let o1 = offsets[1];
+        let o2 = offsets[2];
+        let o3 = offsets[3];
+        let lo = u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(*s.add(o0))))
+            | (u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(*s.add(o0 + 1)))) << 16)
+            | (u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(*s.add(o1)))) << 32)
+            | (u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(*s.add(o1 + 1)))) << 48);
+        let hi = u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(*s.add(o2))))
+            | (u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(*s.add(o2 + 1)))) << 16)
+            | (u64::from(*NIBBLES_EVEN_U16.get_unchecked(usize::from(*s.add(o3)))) << 32)
+            | (u64::from(*NIBBLES_EVEN_U16.get_unchecked(usize::from(*s.add(o3 + 1)))) << 48);
+        let vcur8 = _mm_set_epi64x(hi as i64, lo as i64);
+        let sh_cur = _mm_cvtsi32_si128(16 - i32::from(b_cur));
+        let vcur16 = _mm256_sll_epi16(_mm256_cvtepi8_epi16(vcur8), sh_cur);
+        let vsum16 = if b_ref == 0 {
+            vcur16
+        } else {
+            let sh_ref = _mm_cvtsi32_si128(16 - i32::from(b_ref));
+            let vref16 = _mm256_sll_epi16(_mm256_cvtepi8_epi16(rx_set), sh_ref);
+            _mm256_add_epi16(vcur16, vref16)
+        };
+        let vres16 = _mm256_sra_epi16(vsum16, sh_cur);
+        _mm_packs_epi16(
+            _mm256_castsi256_si128(vres16),
+            _mm256_extracti128_si256(vres16, 1),
+        )
+    }
+}
+
 pub(super) fn decode_bc7_chunk(
     t: &Tables,
     records: &[u8],
     out: &mut [u8],
     start_block: usize,
+    use_hw: bool,
 ) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if use_hw {
+        // SAFETY: caller verified AVX2 support.
+        return unsafe { decode_bc7_chunk_hw(t, records, out, start_block) };
+    }
+    let _ = use_hw;
     BC7_HIST.with_borrow_mut(|history| {
         let zero = (Bc7Ep::default(), Bc7Ix::default());
         let dict = &t.bc7;
@@ -472,17 +859,25 @@ pub(super) fn decode_bc7_chunk(
                     0,
                 ],
             ];
-            let r = &pick(i, ep_ref, history, dict, &zero).0;
-            let mut ep = Bc7Ep {
-                ctrl,
-                ..Default::default()
-            };
+            let r = *(&pick(i, ep_ref, history, dict, &zero).0);
+            let rx = *(&pick(i, ix_ref, history, dict, &zero).1);
+            let dst = &mut history[i & (HISTORY - 1)];
+            dst.0.ctrl = ctrl;
             // Rows the reference lacks build on its first row.
             let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
             let columns = if prec[3] > 0 { 8 } else { 6 };
+            for row in 0..subsets {
+                if columns == 6 {
+                    dst.0.rows[row][6] = 0;
+                    dst.0.rows[row][7] = 0;
+                }
+            }
             for c in 0..columns {
                 let p = prec[c / 2];
                 if p == 0 {
+                    for row in 0..subsets {
+                        dst.0.rows[row][c] = 0;
+                    }
                     continue;
                 }
                 let sh = 16 - p;
@@ -492,15 +887,11 @@ pub(super) fn decode_bc7_chunk(
                     let residual =
                         (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << sh;
                     let base = r.rows[if row < common { row } else { 0 }][c] & mask;
-                    ep.rows[row][c] = base.wrapping_add(residual);
+                    dst.0.rows[row][c] = base.wrapping_add(residual);
                 }
             }
             let bits = BC7_INDEX[mode];
-            let rx = &pick(i, ix_ref, history, dict, &zero).1;
-            let mut ix = Bc7Ix {
-                bits,
-                ..Default::default()
-            };
+            dst.1.bits = bits;
             for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
                 let b_cur = bits[set];
                 if b_cur == 0 {
@@ -508,35 +899,236 @@ pub(super) fn decode_bc7_chunk(
                 }
                 let b_ref = rx.bits[set];
                 let rx_set = &rx.ix[set];
-                let dst_set = &mut ix.ix[set];
+                let dst_set = &mut dst.1.ix[set];
                 for (k, o) in offsets.into_iter().enumerate() {
                     let lut = if k < 3 { &NIBBLES_ODD } else { &NIBBLES_EVEN };
                     let p0 = lut[usize::from(s[o])];
                     let p1 = lut[usize::from(s[o + 1])];
                     let base = 4 * k;
-                    dst_set[base] = add_index(p0[0], b_cur, rx_set[base], b_ref);
-                    dst_set[base + 1] = add_index(p0[1], b_cur, rx_set[base + 1], b_ref);
-                    dst_set[base + 2] = add_index(p1[0], b_cur, rx_set[base + 2], b_ref);
-                    dst_set[base + 3] = add_index(p1[1], b_cur, rx_set[base + 3], b_ref);
+                    dst_set[base] = add_index(p0[0], b_cur, i16::from(rx_set[base]), b_ref) as i8;
+                    dst_set[base + 1] =
+                        add_index(p0[1], b_cur, i16::from(rx_set[base + 1]), b_ref) as i8;
+                    dst_set[base + 2] =
+                        add_index(p1[0], b_cur, i16::from(rx_set[base + 2]), b_ref) as i8;
+                    dst_set[base + 3] =
+                        add_index(p1[1], b_cur, i16::from(rx_set[base + 3]), b_ref) as i8;
                 }
             }
-            history[i & (HISTORY - 1)] = (ep, ix);
             if mode == 6 && subsets == 1 {
-                bc7_pack_mode6(&ep, &ix, block);
+                bc7_pack_mode6_scalar(&dst.0, &dst.1, block);
             } else {
-                bc7_pack(&ep, &ix, prec, block);
+                bc7_pack(&dst.0, &dst.1, prec, block);
             }
         }
         Ok(())
     })
 }
 
-/// Branchless two-`u64` fast packer for BC7 Mode 6 (1 subset, 7-bit RGBA +
-/// per-endpoint p-bit + 63-bit 4-bit indices).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bc7_chunk_hw(
+    t: &Tables,
+    records: &[u8],
+    out: &mut [u8],
+    start_block: usize,
+) -> Result<(), Error> {
+    use std::arch::x86_64::*;
+
+    BC7_HIST.with_borrow_mut(|history| {
+        let zero = (Bc7Ep::default(), Bc7Ix::default());
+        let dict = &t.bc7;
+
+        let vzero = _mm_setzero_si128();
+        let v1_16 = _mm_set1_epi16(1);
+        let vshift_m6 = _mm_setr_epi16(256, 256, 512, 512, 512, 512, 512, 512);
+        let vmask_m6 = _mm_setr_epi16(
+            0xff00u16 as i16,
+            0xff00u16 as i16,
+            0xfe00u16 as i16,
+            0xfe00u16 as i16,
+            0xfe00u16 as i16,
+            0xfe00u16 as i16,
+            0xfe00u16 as i16,
+            0xfe00u16 as i16,
+        );
+        let v0f_8 = _mm_set1_epi8(0x0f);
+        let v1001_16 = _mm_set1_epi16(0x1001);
+
+        for (k, (s, block)) in records
+            .chunks_exact(32)
+            .zip(out.chunks_exact_mut(16))
+            .enumerate()
+        {
+            let i = start_block + k;
+            let (ep_ref, ix_ref) = references(s, true);
+            let ctrl =
+                unsafe { *t.ctrl7.get_unchecked(usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)) };
+            if ctrl == 0 {
+                return Err(Error("unused BC7 control code"));
+            }
+            let mode = usize::from(ctrl & 7);
+            let subsets = usize::from((ctrl & 0xff) >> 6);
+
+            // Ultra-fast register-resident AVX2 path for Mode 6 (1 subset, 4-bit indices).
+            if mode == 6 && subsets == 1 {
+                let ref_row0 = unsafe {
+                    _mm_loadu_si128(pick(i, ep_ref, history, dict, &zero).0.rows[0].as_ptr().cast())
+                };
+                let (rx_bits0, rx_ix0) = unsafe {
+                    let rx = &pick(i, ix_ref, history, dict, &zero).1;
+                    (rx.bits[0], _mm_loadu_si128(rx.ix[0].as_ptr().cast()))
+                };
+
+                let row0 = unsafe {
+                    let vraw = _mm_cvtepu8_epi16(_mm_loadl_epi64(s.as_ptr().add(4).cast()));
+                    let half = _mm_srli_epi16(vraw, 1);
+                    let neg = _mm_sub_epi16(vzero, _mm_and_si128(vraw, v1_16));
+                    let zz = _mm_xor_si128(half, neg);
+                    let res = _mm_mullo_epi16(zz, vshift_m6);
+                    _mm_add_epi16(_mm_and_si128(ref_row0, vmask_m6), res)
+                };
+
+                let vix8 = unsafe {
+                    bc7_add_index16_avx2(s.as_ptr(), [22, 24, 26, 28], 4, rx_ix0, rx_bits0)
+                };
+
+                // Write ONLY active fields (36 B total) straight into the ring slot.
+                let dst = &mut history[i & (HISTORY - 1)];
+                dst.0.ctrl = ctrl;
+                dst.1.bits = [4, 0];
+                unsafe {
+                    _mm_storeu_si128(dst.0.rows[0].as_mut_ptr().cast(), row0);
+                    _mm_storeu_si128(dst.1.ix[0].as_mut_ptr().cast(), vix8);
+
+                    // Pack 16-byte Mode 6 block straight from `row0` and `vix8` registers.
+                    let a = _mm_cvtsi128_si64(row0) as u64;
+                    let b = _mm_extract_epi64::<1>(row0) as u64;
+                    let r0 = (a >> 8) & 0xff;
+                    let r1 = (a >> 24) & 0xff;
+                    let g0 = (a >> 41) & 0x7f;
+                    let g1 = a >> 57;
+                    let b0 = (b >> 9) & 0x7f;
+                    let b1 = (b >> 25) & 0x7f;
+                    let a0 = (b >> 41) & 0x7f;
+                    let a1 = b >> 57;
+                    let lo = (1u64 << 6)
+                        | ((r0 >> 1) << 7)
+                        | ((r1 >> 1) << 14)
+                        | (g0 << 21)
+                        | (g1 << 28)
+                        | (b0 << 35)
+                        | (b1 << 42)
+                        | (a0 << 49)
+                        | (a1 << 56)
+                        | ((r0 & 1) << 63);
+
+                    let nib = _mm_and_si128(vix8, v0f_8);
+                    let packed = _mm_packus_epi16(_mm_maddubs_epi16(nib, v1001_16), vzero);
+                    let packed64 = _mm_cvtsi128_si64(packed) as u64;
+                    let hi = (packed64 & !0xfu64) | ((packed64 & 7) << 1) | (r1 & 1);
+
+                    let out_ptr = block.as_mut_ptr().cast::<u64>();
+                    out_ptr.write_unaligned(lo.to_le());
+                    out_ptr.add(1).write_unaligned(hi.to_le());
+                }
+                continue;
+            }
+
+            // General BC7 modes (0..5, 7) with AVX2 16-wide index decode & in-place history write.
+            let prec = bc7_precision(ctrl);
+            let three = subsets == 3;
+            let or0 = |v: u8| if three { 0 } else { v };
+            let if3 = |v: u8| if three { v } else { 0 };
+            let stored = [
+                [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
+                [
+                    s[12],
+                    s[13],
+                    s[14],
+                    s[15],
+                    s[16],
+                    s[17],
+                    or0(s[18]),
+                    or0(s[19]),
+                ],
+                [
+                    s[20],
+                    s[21],
+                    if3(s[10]),
+                    if3(s[11]),
+                    if3(s[18]),
+                    if3(s[19]),
+                    0,
+                    0,
+                ],
+            ];
+            let r = *(&pick(i, ep_ref, history, dict, &zero).0);
+            let rx_bits = pick(i, ix_ref, history, dict, &zero).1.bits;
+            let (rx_ix0, rx_ix1) = unsafe {
+                let rx = &pick(i, ix_ref, history, dict, &zero).1;
+                (
+                    _mm_loadu_si128(rx.ix[0].as_ptr().cast()),
+                    _mm_loadu_si128(rx.ix[1].as_ptr().cast()),
+                )
+            };
+
+            let dst = &mut history[i & (HISTORY - 1)];
+            dst.0.ctrl = ctrl;
+            let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
+            let columns = if prec[3] > 0 { 8 } else { 6 };
+            for row in 0..subsets {
+                if columns == 6 {
+                    dst.0.rows[row][6] = 0;
+                    dst.0.rows[row][7] = 0;
+                }
+            }
+            for c in 0..columns {
+                let p = prec[c / 2];
+                if p == 0 {
+                    for row in 0..subsets {
+                        dst.0.rows[row][c] = 0;
+                    }
+                    continue;
+                }
+                let sh = 16 - p;
+                let mask = 0xffffu16 << sh;
+                for (row, st) in stored.iter().enumerate().take(subsets) {
+                    let v = st[c];
+                    let residual =
+                        (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << sh;
+                    let base = r.rows[if row < common { row } else { 0 }][c] & mask;
+                    dst.0.rows[row][c] = base.wrapping_add(residual);
+                }
+            }
+
+            let bits = BC7_INDEX[mode];
+            dst.1.bits = bits;
+            unsafe {
+                let ix0 =
+                    bc7_add_index16_avx2(s.as_ptr(), [22, 24, 26, 28], bits[0], rx_ix0, rx_bits[0]);
+                _mm_storeu_si128(dst.1.ix[0].as_mut_ptr().cast(), ix0);
+                if bits[1] != 0 {
+                    let ix1 = bc7_add_index16_avx2(
+                        s.as_ptr(),
+                        [12, 14, 16, 20],
+                        bits[1],
+                        rx_ix1,
+                        rx_bits[1],
+                    );
+                    _mm_storeu_si128(dst.1.ix[1].as_mut_ptr().cast(), ix1);
+                }
+            }
+            bc7_pack(&dst.0, &dst.1, prec, block);
+        }
+        Ok(())
+    })
+}
+
+/// Branchless two-`u64` scalar fast packer for BC7 Mode 6 (non-AVX2 fallback).
 #[inline(always)]
-fn bc7_pack_mode6(ep: &Bc7Ep, ix: &Bc7Ix, out: &mut [u8]) {
+fn bc7_pack_mode6_scalar(ep: &Bc7Ep, ix: &Bc7Ix, out: &mut [u8]) {
     let row = &ep.rows[0];
-    let r0 = u64::from(row[0] >> 8); // 8 bits: top 7 = field, bit 0 = p-bit
+    let r0 = u64::from(row[0] >> 8);
     let r1 = u64::from(row[1] >> 8);
     let g0 = u64::from(row[2] >> 9);
     let g1 = u64::from(row[3] >> 9);
@@ -556,9 +1148,9 @@ fn bc7_pack_mode6(ep: &Bc7Ep, ix: &Bc7Ix, out: &mut [u8]) {
         | ((r0 & 1) << 63);
 
     let idx = &ix.ix[0];
-    let mut hi = (r1 & 1) | ((u64::from(idx[0] as u16) & 7) << 1);
+    let mut hi = (r1 & 1) | ((u64::from(idx[0] as u8) & 7) << 1);
     for p in 1..16 {
-        hi |= (u64::from(idx[p] as u16) & 15) << (4 * p);
+        hi |= (u64::from(idx[p] as u8) & 15) << (4 * p);
     }
     out[..8].copy_from_slice(&lo.to_le_bytes());
     out[8..16].copy_from_slice(&hi.to_le_bytes());
@@ -621,7 +1213,7 @@ pub(super) fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
         let bits = u32::from(ix.bits[set]);
         for (p, &v) in ix.ix[set].iter().enumerate() {
             let n = bits - u32::from((anchor_mask >> p) & 1);
-            w.put_nonzero(u64::from(v as u16), n);
+            w.put_nonzero(u64::from(v as u8), n);
         }
     };
     match mode {
@@ -824,11 +1416,12 @@ pub(super) fn decode_bc6_chunk(
             } else {
                 (e0, e1)
             };
-            let r = &pick(i, ep_ref, history, dict, &zero).0;
-            let mut ep = Bc6Ep::default();
+            let r = *(&pick(i, ep_ref, history, dict, &zero).0);
+            let rx = *(&pick(i, ix_ref, history, dict, &zero).1);
+            let dst = &mut history[i & (HISTORY - 1)];
             let mask = |sh: u32| 0xffffu16 << sh;
             for c in 0..3 {
-                ep.e[0][c] = r.e[0][c].wrapping_add(e0[c] << shift[0]) & mask(shift[0]);
+                dst.0.e[0][c] = r.e[0][c].wrapping_add(e0[c] << shift[0]) & mask(shift[0]);
             }
             for (row_idx, res) in [e1, e2, e3]
                 .iter()
@@ -836,34 +1429,29 @@ pub(super) fn decode_bc6_chunk(
                 .take(if two { 3 } else { 1 })
             {
                 for c in 0..3 {
-                    ep.e[row_idx + 1][c] = r.e[row_idx + 1][c]
+                    dst.0.e[row_idx + 1][c] = r.e[row_idx + 1][c]
                         .wrapping_add(res[c] << shift[1 + c])
                         & mask(shift[1 + c]);
                 }
             }
             if !two {
                 for c in 0..3 {
-                    ep.e[2][c] = (ep.e[0][c] >> shift[0]) << shift[1];
+                    dst.0.e[2][c] = (dst.0.e[0][c] >> shift[0]) << shift[1];
                 }
-                ep.e[3] = ep.e[1];
+                dst.0.e[3] = dst.0.e[1];
             }
-            let rx = &pick(i, ix_ref, history, dict, &zero).1;
             let bits = bc6_index_bits(mode);
             let rx_bits = bc6_index_bits(rx.mode);
-            let mut ix = Bc6Ix {
-                mode,
-                ..Default::default()
-            };
+            dst.1.mode = mode;
             for k in 0..8 {
                 let lut = if k < 6 { &NIBBLES_ODD } else { &NIBBLES_EVEN };
                 let pair = lut[usize::from(s[22 + k])];
-                ix.ix[2 * k] = add_index(pair[0], bits, rx.ix[2 * k], rx_bits);
-                ix.ix[2 * k + 1] = add_index(pair[1], bits, rx.ix[2 * k + 1], rx_bits);
+                dst.1.ix[2 * k] = add_index(pair[0], bits, rx.ix[2 * k], rx_bits);
+                dst.1.ix[2 * k + 1] = add_index(pair[1], bits, rx.ix[2 * k + 1], rx_bits);
             }
-            history[i & (HISTORY - 1)] = (ep, ix);
             let field = |k: usize, c: usize| {
                 let sh = if k == 0 { shift[0] } else { shift[1 + c] };
-                u64::from((ep.e[k][c] ^ 0x8000) >> sh)
+                u64::from((dst.0.e[k][c] ^ 0x8000) >> sh)
             };
             let mut w = Bits::default();
             let (code, n) = BC6_CODE[usize::from(mode)];
@@ -880,7 +1468,7 @@ pub(super) fn decode_bc6_chunk(
                 }
             }
             let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
-            for (p, &v) in ix.ix.iter().enumerate() {
+            for (p, &v) in dst.1.ix.iter().enumerate() {
                 let short = p == 0 || p == usize::from(anchor);
                 let v = (v as u16).wrapping_add(1 << (bits - 1));
                 w.put_nonzero(v.into(), u32::from(bits) - u32::from(short));

@@ -32,7 +32,7 @@ pub(super) struct Bc7Ep {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Bc7Ix {
     pub bits: [u8; 2],
-    pub ix: [[i16; 16]; 2],
+    pub ix: [[i8; 16]; 2],
 }
 
 /// 16-byte aligned threshold block for SIMD `bucket_of` (`start[m][1..9] - 1`
@@ -59,8 +59,18 @@ pub(super) struct BucketEntry {
 pub struct Tables {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) freq: [[u32; BUCKETS]; MODELS],
-    /// Unified branchless bucket descriptors (`[model][bucket]`).
+    /// Unified branchless bucket descriptors (`[model][bucket]`) for scalar
+    /// fallback and tests.
     pub(super) entries: Box<[[BucketEntry; BUCKETS]; MODELS]>,
+    /// Flat SoA `(freq << 16) | start` table (`MODELS * BUCKETS = 1152` u32s,
+    /// 4.5 KiB) for 8-wide AVX2 `vpgatherdd` in `lanes.rs`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(super) sf_flat: Box<[u32; MODELS * BUCKETS]>,
+    /// Flat SoA 32-bit reciprocal table (`MODELS * BUCKETS = 1152` u32s,
+    /// 4.5 KiB): `0` for `b < 2`, `u32::MAX` sentinel for `b >= 2 && freq == 1`,
+    /// else `ceil(2^32 / freq)`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(super) recip32_flat: Box<[u32; MODELS * BUCKETS]>,
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
     #[cfg_attr(all(target_arch = "x86_64", not(test)), allow(dead_code))]
@@ -73,11 +83,11 @@ pub struct Tables {
     /// fallback on non-x86 targets).
     #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
     pub(super) bucket: Box<[[u8; 256]; MODELS]>,
-    pub(super) rank1: [u8; 256],
-    pub(super) rank3a: [u8; 64],
-    pub(super) rank3c: [u8; 256],
-    pub(super) rank4: [u8; 64],
-    pub(super) rank5: [u8; 64],
+    pub(super) rank1_quads: [u32; 256],
+    pub(super) rank3a_pairs: [u16; 64],
+    pub(super) rank3c_quads: [u32; 256],
+    pub(super) rank4_pairs: [u16; 64],
+    pub(super) rank5_pairs: [u16; 64],
     pub(super) ctrl7: [u16; 512],
     pub(super) bc1: Vec<Plain>,
     pub(super) bc3: Vec<Plain>,
@@ -123,6 +133,8 @@ impl Tables {
         let mut r = Reader(bytes);
         let mut freq = [[0u32; BUCKETS]; MODELS];
         let mut entries = Box::new([[BucketEntry::default(); BUCKETS]; MODELS]);
+        let mut sf_flat = Box::new([0u32; MODELS * BUCKETS]);
+        let mut recip32_flat = Box::new([0u32; MODELS * BUCKETS]);
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut thresh_i16 = [SimdThresholds([0i16; 8]); MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
@@ -138,7 +150,7 @@ impl Tables {
                     return Err(Error("a model has an empty bucket"));
                 }
                 start[m][b] = at;
-                entries[m][b] = match b {
+                let entry = match b {
                     0 => BucketEntry {
                         start: 1,
                         freq: freq[m][0].wrapping_sub(1),
@@ -154,6 +166,14 @@ impl Tables {
                         freq: freq[m][b],
                         recip: (1u64 << 32).div_ceil(u64::from(freq[m][b])),
                     },
+                };
+                entries[m][b] = entry;
+                let flat_idx = m * BUCKETS + b;
+                sf_flat[flat_idx] = (entry.freq << 16) | (entry.start & 0xffff);
+                recip32_flat[flat_idx] = if b >= 2 && entry.freq == 1 {
+                    u32::MAX
+                } else {
+                    entry.recip as u32
                 };
                 at += freq[m][b] << b.saturating_sub(1);
             }
@@ -173,11 +193,25 @@ impl Tables {
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
         }
-        let rank1 = r.bytes();
-        let rank3a = r.bytes();
-        let rank3c = r.bytes();
-        let rank4 = r.bytes();
-        let rank5 = r.bytes();
+        let unpack_quads = |rank: [u8; 256]| -> [u32; 256] {
+            let mut out = [0u32; 256];
+            for (dst, &v) in out.iter_mut().zip(&rank) {
+                *dst = u32::from_le_bytes([v & 3, (v >> 2) & 3, (v >> 4) & 3, (v >> 6) & 3]);
+            }
+            out
+        };
+        let unpack_pairs = |rank: [u8; 64]| -> [u16; 64] {
+            let mut out = [0u16; 64];
+            for (dst, &v) in out.iter_mut().zip(&rank) {
+                *dst = u16::from_le_bytes([v & 7, (v >> 4) & 7]);
+            }
+            out
+        };
+        let rank1_quads = unpack_quads(r.bytes());
+        let rank3a_pairs = unpack_pairs(r.bytes());
+        let rank3c_quads = unpack_quads(r.bytes());
+        let rank4_pairs = unpack_pairs(r.bytes());
+        let rank5_pairs = unpack_pairs(r.bytes());
         let mut ctrl7 = [0u16; 512];
         for c in &mut ctrl7 {
             *c = r.u16();
@@ -235,7 +269,7 @@ impl Tables {
                 r.u16();
                 // Only 15 slots for set 1, which no entry uses (0 bits).
                 for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                    *v = r.u16() as i8;
                 }
                 (ep, ix)
             })
@@ -243,14 +277,16 @@ impl Tables {
         Ok(Tables {
             freq,
             entries,
+            sf_flat,
+            recip32_flat,
             start,
             thresh_i16,
             bucket,
-            rank1,
-            rank3a,
-            rank3c,
-            rank4,
-            rank5,
+            rank1_quads,
+            rank3a_pairs,
+            rank3c_quads,
+            rank4_pairs,
+            rank5_pairs,
             ctrl7,
             bc1,
             bc3,

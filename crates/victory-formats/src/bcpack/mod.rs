@@ -86,6 +86,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     #[cfg(target_arch = "x86_64")]
     let use_hw = std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("bmi1")
+        && std::is_x86_feature_detected!("bmi2")
         && std::is_x86_feature_detected!("popcnt");
     #[cfg(not(target_arch = "x86_64"))]
     let use_hw = false;
@@ -96,12 +97,12 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         lane_dec.decode_chunk(tables, src, &mut src_pos, n, rec_slice, use_hw)?;
         let out_slice = &mut dst[done_blocks * block..(done_blocks + n) * block];
         match bc {
-            1 => blocks::decode_bc1_chunk(tables, rec_slice, out_slice, done_blocks),
-            3 => blocks::decode_bc3_chunk(tables, rec_slice, out_slice, done_blocks),
-            4 => blocks::decode_bc4_chunk(tables, rec_slice, out_slice, done_blocks),
-            5 => blocks::decode_bc5_chunk(tables, rec_slice, out_slice, done_blocks),
+            1 => blocks::decode_bc1_chunk(tables, rec_slice, out_slice, done_blocks, use_hw),
+            3 => blocks::decode_bc3_chunk(tables, rec_slice, out_slice, done_blocks, use_hw),
+            4 => blocks::decode_bc4_chunk(tables, rec_slice, out_slice, done_blocks, use_hw),
+            5 => blocks::decode_bc5_chunk(tables, rec_slice, out_slice, done_blocks, use_hw),
             6 => blocks::decode_bc6_chunk(tables, rec_slice, out_slice, done_blocks)?,
-            _ => blocks::decode_bc7_chunk(tables, rec_slice, out_slice, done_blocks)?,
+            _ => blocks::decode_bc7_chunk(tables, rec_slice, out_slice, done_blocks, use_hw)?,
         }
         done_blocks += n;
     }

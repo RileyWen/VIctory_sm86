@@ -1,4 +1,7 @@
-use super::blocks::{BC4_CODE, Bits, bc7_pack, bc7_precision};
+use super::blocks::{
+    BC4_CODE, Bits, bc7_pack, bc7_precision, decode_bc1_chunk, decode_bc3_chunk, decode_bc4_chunk,
+    decode_bc5_chunk, decode_bc7_chunk,
+};
 use super::lanes::{LaneDecoder, bucket_of, decode_symbol, lanes_with_fetch};
 use super::tables::{Bc7Ep, Bc7Ix};
 use super::*;
@@ -465,10 +468,11 @@ fn every_layout_round_trips_through_the_lanes() {
             }
             assert_eq!(got_scalar, want, "scalar {widths:?} x{per}, {blocks} blocks");
 
-            // AVX2+BMI1+POPCNT path (chunked by 256) when supported on this CPU.
+            // AVX2+BMI1+BMI2+POPCNT path (chunked by 256) when supported on this CPU.
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2")
                 && std::is_x86_feature_detected!("bmi1")
+                && std::is_x86_feature_detected!("bmi2")
                 && std::is_x86_feature_detected!("popcnt")
             {
                 let mut got_avx2 = vec![0u8; want.len()];
@@ -527,7 +531,7 @@ fn bc7_mode6_fast_packer_matches_generic() {
             ix: [[0; 16]; 2],
         };
         for p in 0..16 {
-            ix.ix[0][p] = (next_u16() & if p == 0 { 7 } else { 15 }) as i16;
+            ix.ix[0][p] = (next_u16() & if p == 0 { 7 } else { 15 }) as i8;
         }
         let mut want = [0u8; 16];
         bc7_pack(&ep, &ix, prec, &mut want);
@@ -542,9 +546,9 @@ fn bc7_mode6_fast_packer_matches_generic() {
         }
         w.put(u64::from((ep.rows[0][0] >> 8) & 1), 1);
         w.put(u64::from((ep.rows[0][1] >> 8) & 1), 1);
-        w.put(u64::from(ix.ix[0][0] as u16), 3);
+        w.put(u64::from(ix.ix[0][0] as u8), 3);
         for p in 1..16 {
-            w.put(u64::from(ix.ix[0][p] as u16), 4);
+            w.put(u64::from(ix.ix[0][p] as u8), 4);
         }
         assert_eq!(want, w.v.to_le_bytes());
     }
@@ -575,10 +579,40 @@ fn bcpack_throughput() {
             decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
         }
         let secs = started.elapsed().as_secs_f64() / f64::from(runs);
+        // Measure Stage 1 (`lanes`) alone vs full `decode` (Stage 1 + Stage 2).
+        let stride = widths.len() * per;
+        let mut rec_buf = vec![0u8; blocks * stride];
+        let use_hw = cfg!(target_arch = "x86_64")
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("bmi1")
+            && std::is_x86_feature_detected!("bmi2")
+            && std::is_x86_feature_detected!("popcnt");
+        let s1_start = std::time::Instant::now();
+        for _ in 0..runs {
+            let mut dec = LaneDecoder::new(widths, per);
+            let mut pos = 0;
+            let mut done = 0;
+            while done < blocks {
+                let n = (blocks - done).min(256);
+                dec.decode_chunk(
+                    &t,
+                    std::hint::black_box(&src),
+                    &mut pos,
+                    n,
+                    &mut rec_buf[done * stride..(done + n) * stride],
+                    use_hw,
+                )
+                .unwrap();
+                done += n;
+            }
+        }
+        let s1_secs = s1_start.elapsed().as_secs_f64() / f64::from(runs);
+        let total_ns = secs * 1e9 / blocks as f64;
+        let s1_ns = s1_secs * 1e9 / blocks as f64;
         println!(
-            "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
+            "BC{bc}: {blocks} blocks, {:.1} MB out/s, total={total_ns:.1} ns/blk (lanes={s1_ns:.1} ns, blocks~={:.1} ns)",
             (blocks * block) as f64 / secs / 1e6,
-            secs * 1e9 / blocks as f64
+            (total_ns - s1_ns).max(0.0),
         );
     }
 }
@@ -616,8 +650,189 @@ fn reference_chunks() {
 fn bc7_dictionary_indices_line_up() {
     let t = Tables::builtin().unwrap();
     for (k, (_, ix)) in t.bc7.iter().enumerate() {
-        let anchor = 0..1 << (ix.bits[0] - 1);
+        let anchor = 0..1i8 << (ix.bits[0] - 1);
         let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
         assert!(ok, "entry {k}: {:?}", ix.ix);
+    }
+}
+
+/// Verifies Stage 2 SIMD (`use_hw = true`) and scalar (`use_hw = false`)
+/// produce bit-identical outputs across BC1, BC3, BC4, BC5, and all BC7 modes
+/// (0..=7, rotations, 1/2/3 subsets, history & dictionary references).
+#[test]
+fn hw_and_scalar_stage2_match_bit_for_bit() {
+    #[cfg(target_arch = "x86_64")]
+    if !std::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let t = Tables::builtin().unwrap();
+    let mut seed = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u8 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as u8
+    };
+    let blocks = 512usize;
+
+    // BC1 (stride 12, out 8)
+    let rec1: Vec<u8> = (0..blocks * 12).map(|_| next_u8()).collect();
+    let (mut hw1, mut sc1) = (vec![0u8; blocks * 8], vec![0u8; blocks * 8]);
+    decode_bc1_chunk(&t, &rec1, &mut hw1, 0, true);
+    decode_bc1_chunk(&t, &rec1, &mut sc1, 0, false);
+    assert_eq!(hw1, sc1, "BC1 hw vs scalar mismatch");
+
+    // BC3 (stride 24, out 16)
+    let rec3: Vec<u8> = (0..blocks * 24).map(|_| next_u8()).collect();
+    let (mut hw3, mut sc3) = (vec![0u8; blocks * 16], vec![0u8; blocks * 16]);
+    decode_bc3_chunk(&t, &rec3, &mut hw3, 0, true);
+    decode_bc3_chunk(&t, &rec3, &mut sc3, 0, false);
+    assert_eq!(hw3, sc3, "BC3 hw vs scalar mismatch");
+
+    // BC4 (stride 12, out 8)
+    let rec4: Vec<u8> = (0..blocks * 12).map(|_| next_u8()).collect();
+    let (mut hw4, mut sc4) = (vec![0u8; blocks * 8], vec![0u8; blocks * 8]);
+    decode_bc4_chunk(&t, &rec4, &mut hw4, 0, true);
+    decode_bc4_chunk(&t, &rec4, &mut sc4, 0, false);
+    assert_eq!(hw4, sc4, "BC4 hw vs scalar mismatch");
+
+    // BC5 (stride 24, out 16)
+    let rec5: Vec<u8> = (0..blocks * 24).map(|_| next_u8()).collect();
+    let (mut hw5, mut sc5) = (vec![0u8; blocks * 16], vec![0u8; blocks * 16]);
+    decode_bc5_chunk(&t, &rec5, &mut hw5, 0, true);
+    decode_bc5_chunk(&t, &rec5, &mut sc5, 0, false);
+    assert_eq!(hw5, sc5, "BC5 hw vs scalar mismatch");
+
+    // BC7 (stride 32, out 16) cycling through every valid `ctrl7` code in builtin tables.
+    let valid_codes: Vec<usize> = t
+        .ctrl7
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &c)| (c != 0).then_some(idx))
+        .collect();
+    assert!(!valid_codes.is_empty());
+    let mut rec7 = vec![0u8; blocks * 32];
+    for b in 0..blocks {
+        for j in 0..30 {
+            rec7[b * 32 + j] = next_u8();
+        }
+        let code = valid_codes[b % valid_codes.len()];
+        rec7[b * 32 + 30] = (code & 31) as u8;
+        rec7[b * 32 + 31] = ((code >> 5) & 15) as u8;
+    }
+    let (mut hw7, mut sc7) = (vec![0u8; blocks * 16], vec![0u8; blocks * 16]);
+    decode_bc7_chunk(&t, &rec7, &mut hw7, 0, true).unwrap();
+    decode_bc7_chunk(&t, &rec7, &mut sc7, 0, false).unwrap();
+    assert_eq!(hw7, sc7, "BC7 hw vs scalar mismatch");
+}
+
+/// Verifies Stage 1 AVX2+BMI2 matches scalar bit-for-bit on narrow (`freq == 1`
+/// for all `b >= 1`) tables and on the shipped builtin tables.
+#[test]
+fn avx2_lanes_match_scalar_on_narrow_and_builtin_tables() {
+    #[cfg(target_arch = "x86_64")]
+    if !(std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("bmi1")
+        && std::is_x86_feature_detected!("bmi2")
+        && std::is_x86_feature_detected!("popcnt"))
+    {
+        return;
+    }
+    let mut narrow_raw = tables();
+    for m in 0..MODELS {
+        let used = m / 16 + 2;
+        let rest = (1u32 << 16) - (1..used).map(|b| 1u32 << (b - 1)).sum::<u32>();
+        for b in 0..used {
+            let f = if b == 0 { rest } else { 1 };
+            narrow_raw[(m * BUCKETS + b) * 2..][..2].copy_from_slice(&(f as u16).to_le_bytes());
+        }
+    }
+    let narrow = Tables::parse(&narrow_raw).unwrap();
+    let builtin = Tables::builtin().unwrap();
+
+    // Encode fragments using arbitrary table frequencies (including `freq == 1`).
+    let encode_frag = |t: &Tables, model: u8, symbols: &[u8]| -> Vec<u8> {
+        let m = usize::from(model);
+        let mut x = LOW;
+        let mut bytes = Vec::new();
+        for &s in symbols.iter().rev() {
+            let (freq, start) = if s == 0 {
+                (t.freq[m][0] - 1, 1)
+            } else {
+                let b = (8 - s.leading_zeros()) as usize;
+                let f = t.freq[m][b];
+                (f, t.start[m][b] + (u32::from(s) - (1 << (b - 1))) * f)
+            };
+            while x >= (freq << 16) {
+                bytes.push(x as u8);
+                x >>= 8;
+            }
+            x = ((x / freq) << 16) + x % freq + start;
+        }
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.reverse();
+        let mut out = vec![model & 15];
+        if bytes.len() > 256 {
+            out[0] |= 0x20;
+            let n = bytes.len() - 257;
+            out.extend_from_slice(&[n as u8, (n >> 8) as u8]);
+        } else {
+            out.push((bytes.len() - 1) as u8);
+        }
+        out.extend(bytes);
+        out
+    };
+
+    for (name, t) in [("narrow", &narrow), ("builtin", &builtin)] {
+        for (widths, per) in [
+            (&BC4_LANES[..], 1usize),
+            (&[3u8, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4][..], 2usize),
+        ] {
+            let blocks = 300;
+            let records = random_records(widths, per, blocks, false);
+            let want = records.concat();
+            let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
+                .map(|j| {
+                    let syms: Vec<u8> = records
+                        .iter()
+                        .flat_map(|r| r[j * per..j * per + per].to_vec())
+                        .collect();
+                    let model = widths[j] * 16 + (j as u8 & 15);
+                    let mut bytes = encode_frag(t, model, &syms);
+                    bytes.extend([0, 1, 0, 0]);
+                    bytes.into()
+                })
+                .collect();
+            let mut src = Vec::new();
+            let mut ref_out = vec![0u8; want.len()];
+            lanes_with_fetch(
+                t,
+                widths,
+                per,
+                blocks,
+                |j| {
+                    let b = queues[j].pop_front().expect("parked lane asked for input");
+                    src.push(b);
+                    Some(b)
+                },
+                &mut ref_out,
+            )
+            .unwrap();
+            assert_eq!(ref_out, want, "{name} ref");
+
+            let (mut got_sc, mut got_hw) = (vec![0u8; want.len()], vec![0u8; want.len()]);
+            let (mut dec_sc, mut dec_hw) =
+                (LaneDecoder::new(widths, per), LaneDecoder::new(widths, per));
+            let (mut pos_sc, mut pos_hw) = (0usize, 0usize);
+            dec_sc
+                .decode_chunk_impl(t, &src, &mut pos_sc, blocks, &mut got_sc, false)
+                .unwrap();
+            dec_hw
+                .decode_chunk_impl(t, &src, &mut pos_hw, blocks, &mut got_hw, true)
+                .unwrap();
+            assert_eq!(got_sc, want, "{name} scalar");
+            assert_eq!(got_hw, want, "{name} avx2");
+            assert_eq!(pos_hw, pos_sc, "{name} src_pos");
+        }
     }
 }
