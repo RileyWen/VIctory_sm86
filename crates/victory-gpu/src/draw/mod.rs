@@ -351,6 +351,87 @@ impl RootBindCache {
     }
 }
 
+/// Per-command-list cache of up to 8 pinned `Arc<Shadow>` instances, cleared
+/// immediately in `State::tables_done()`, `State::take_tables_done()`, and
+/// `State::reset()` (never held globally/in TLS, so `VBufPool` and `Shadow`
+/// reclamation is never blocked). Eliminates tens of thousands of cross-core
+/// atomic `Weak::upgrade()` / `Arc::clone()` / `Arc::drop()` RMWs per frame on
+/// GTA6's shared heap `Shadow`s across parallel `VICTORY_THIN=1` workers.
+#[derive(Default)]
+struct ShadowPinCache {
+    slots: [Option<(usize, std::sync::Arc<crate::shadow::Shadow>)>; 8],
+    next: u8,
+}
+
+impl ShadowPinCache {
+    #[inline]
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+        self.next = 0;
+    }
+
+    /// Returns `true` iff `ptr` is already pinned and not stale (zero atomics on strong count).
+    #[inline]
+    fn contains_live(&self, ptr: usize) -> bool {
+        if ptr == 0 {
+            return false;
+        }
+        for slot in &self.slots {
+            if let Some((p, s)) = slot
+                && *p == ptr
+            {
+                return !s.stale.load(Ordering::Relaxed);
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn get_live(&self, ptr: usize) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
+        if ptr == 0 {
+            return None;
+        }
+        for slot in &self.slots {
+            if let Some((p, s)) = slot
+                && *p == ptr
+            {
+                return (!s.stale.load(Ordering::Relaxed)).then_some(s);
+            }
+        }
+        None
+    }
+
+    /// Zero-atomic lookup via TLS `FOUND_RANGES` (`found_cached_ptr`) + pinned slot.
+    #[inline]
+    fn get_cached(&self, address: u64, bytes: u64) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
+        let ptr = crate::shadow::found_cached_ptr(address, bytes)?;
+        self.get_live(ptr)
+    }
+
+    /// Pins `shadow` into this list's cache and returns a borrow of the pinned `Arc`.
+    #[inline]
+    fn pin(&mut self, shadow: std::sync::Arc<crate::shadow::Shadow>) -> &std::sync::Arc<crate::shadow::Shadow> {
+        let ptr = std::sync::Arc::as_ptr(&shadow) as usize;
+        for i in 0..self.slots.len() {
+            if self.slots[i].as_ref().is_some_and(|(p, _)| *p == ptr) {
+                return &self.slots[i].as_ref().unwrap().1;
+            }
+        }
+        for i in 0..self.slots.len() {
+            if self.slots[i].is_none() {
+                self.slots[i] = Some((ptr, shadow));
+                return &self.slots[i].as_ref().unwrap().1;
+            }
+        }
+        let idx = (self.next as usize) & 7;
+        self.next = self.next.wrapping_add(1);
+        self.slots[idx] = Some((ptr, shadow));
+        &self.slots[idx].as_ref().unwrap().1
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -361,6 +442,23 @@ pub(crate) struct State {
     compute: Vec<Root>,
     vertex: [VertexView; 32],
     index: IndexView,
+    /// Dirty / cached host VB views (`vb_valid_mask` tracks slots resolved and
+    /// bound on `vb_host_list` at `vb_cache_bgen`).
+    vb_dirty_mask: u32,
+    vb_valid_mask: u32,
+    vb_cache_bgen: u64,
+    vb_host_list: usize,
+    vb_host_views: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    vb_host_shadow_ptrs: [usize; 32],
+    /// Dirty / cached host IB view bound on `ib_host_list` at `ib_cache_bgen`.
+    ib_dirty: bool,
+    ib_host_valid: bool,
+    ib_cache_bgen: u64,
+    ib_host_list: usize,
+    ib_host_view: D3D12_INDEX_BUFFER_VIEW,
+    ib_host_shadow_ptr: usize,
+    /// Per-list pinned `Shadow`s (cleared on `tables_done` / `reset`).
+    shadow_pin: ShadowPinCache,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
@@ -482,6 +580,11 @@ impl State {
         self.fresh_tables.clear();
         self.direct_ready.clear();
         self.buf_refreshed.clear();
+        self.shadow_pin.clear();
+        self.vb_valid_mask = 0;
+        self.vb_host_list = 0;
+        self.ib_host_valid = false;
+        self.ib_host_list = 0;
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -505,6 +608,11 @@ impl State {
         self.fresh_tables.clear();
         self.direct_ready.clear();
         self.buf_refreshed.clear();
+        self.shadow_pin.clear();
+        self.vb_valid_mask = 0;
+        self.vb_host_list = 0;
+        self.ib_host_valid = false;
+        self.ib_host_list = 0;
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -628,29 +736,14 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+fn root_view_limit() -> u64 {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
+    *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
-    });
-    let shadow = crate::shadow::find(address, 1)?;
-    let len = shadow
-        .left(address)
-        .min(if srv { limit } else { 1 << 16 });
-    let gpu = shadow.gpu(address);
-    if srv || gpu % 256 == 0 {
-        shadow.refresh(list, address, len);
-        #[cfg(feature = "diagnostics")]
-        crate::book::root(gpu, len);
-        return Some(gpu);
-    }
-    if let Some((_, gpu)) = list.place_constant(address as usize, len as usize) {
-        return Some(gpu);
-    }
-    list.fill_scratch(address as *const u8, len)
+    })
 }
 
 /// Sets root argument `slot`: whether that changed it.
@@ -764,9 +857,15 @@ impl State {
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         let mut changed = false;
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                changed |= *slot != *v;
+            let idx = start as usize + i;
+            if let Some(slot) = self.vertex.get_mut(idx)
+                && *slot != *v
+            {
+                changed = true;
                 *slot = *v;
+                let bit = 1u32 << idx;
+                self.vb_dirty_mask |= bit;
+                self.vb_valid_mask &= !bit;
             }
         }
         self.rebound(OTHERS, changed);
@@ -774,17 +873,29 @@ impl State {
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         let mut changed = false;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            changed |= *slot != VertexView::default();
-            *slot = VertexView::default();
+        let first = start as usize;
+        let last = first.saturating_add(count as usize).min(self.vertex.len());
+        for idx in first..last {
+            if self.vertex[idx] != VertexView::default() {
+                changed = true;
+                self.vertex[idx] = VertexView::default();
+                let bit = 1u32 << idx;
+                self.vb_dirty_mask |= bit;
+                self.vb_valid_mask &= !bit;
+            }
         }
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
-        self.rebound(OTHERS, self.index != index);
-        self.index = index;
+        let changed = self.index != index;
+        self.rebound(OTHERS, changed);
+        if changed {
+            self.index = index;
+            self.ib_dirty = true;
+            self.ib_host_valid = false;
+        }
     }
 
     /// Render targets and depth, set on the host list at once, unless it has
@@ -935,6 +1046,10 @@ impl State {
         self.host_sampler_tables = [[(0, 0); 2]; 2];
         self.root_cache[0].clear();
         self.root_cache[1].clear();
+        self.vb_valid_mask = 0;
+        self.vb_host_list = 0;
+        self.ib_host_valid = false;
+        self.ib_host_list = 0;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1183,49 +1298,132 @@ impl State {
             return false;
         }
         let l = &list.list;
+        let list_ptr = std::ptr::from_ref(list) as usize;
+        let refresh_epoch = list.refresh_epoch();
         // Vertex buffers the input layout reads (mesh pipelines have `slots == 0`).
+        // Dirty-mask caching skips `shadow::find_any`, `list.deferred.lock()`, and
+        // redundant `IASetVertexBuffers` across draws that reuse the same VBs.
         if p.slots != 0 {
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
+            let bgen = crate::shadow::buffer_views_gen();
+            if self.vb_host_list != list_ptr || self.vb_cache_bgen != bgen {
+                self.vb_valid_mask = 0;
+                self.vb_host_list = list_ptr;
+                self.vb_cache_bgen = bgen;
+            }
+            let need_resolve = p.slots & (!self.vb_valid_mask | self.vb_dirty_mask);
+            let mut dirty_min = 32usize;
+            let mut dirty_max = 0usize;
             let mut slots_mask = p.slots;
             while slots_mask != 0 {
                 let slot = slots_mask.trailing_zeros() as usize;
                 slots_mask &= slots_mask - 1;
-                count = slot + 1;
+                let bit = 1u32 << slot;
                 let v = self.vertex[slot];
-                if v.address == 0 || v.size == 0 {
-                    continue;
+                if need_resolve & bit != 0 {
+                    if v.address == 0 || v.size == 0 {
+                        self.vb_host_views[slot] = D3D12_VERTEX_BUFFER_VIEW::default();
+                        self.vb_host_shadow_ptrs[slot] = 0;
+                    } else {
+                        let size_u64 = u64::from(v.size);
+                        let shadow = if let Some(s) = self.shadow_pin.get_cached(v.address, size_u64) {
+                            Some(s)
+                        } else if let Some(s) = crate::shadow::find_any(v.address, size_u64) {
+                            Some(self.shadow_pin.pin(s))
+                        } else {
+                            None
+                        };
+                        if let Some(shadow) = shadow {
+                            let sptr = std::sync::Arc::as_ptr(shadow) as usize;
+                            if !self.buf_refreshed.hit_or_insert(sptr, v.address, size_u64, refresh_epoch) {
+                                shadow.refresh(list, v.address, size_u64);
+                            }
+                            self.vb_host_views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                                BufferLocation: shadow.gpu(v.address),
+                                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                                StrideInBytes: v.stride,
+                            };
+                            self.vb_host_shadow_ptrs[slot] = sptr;
+                        } else {
+                            self.vb_host_views[slot] = D3D12_VERTEX_BUFFER_VIEW::default();
+                            self.vb_host_shadow_ptrs[slot] = 0;
+                        }
+                    }
+                    self.vb_valid_mask |= bit;
+                    self.vb_dirty_mask &= !bit;
+                    dirty_min = dirty_min.min(slot);
+                    dirty_max = dirty_max.max(slot);
+                } else {
+                    let sptr = self.vb_host_shadow_ptrs[slot];
+                    if sptr != 0 {
+                        let size_u64 = u64::from(v.size);
+                        if !self.buf_refreshed.hit_or_insert(sptr, v.address, size_u64, refresh_epoch) {
+                            if let Some(shadow) = self.shadow_pin.get_live(sptr) {
+                                shadow.refresh(list, v.address, size_u64);
+                            } else if let Some(shadow) = crate::shadow::find_any(v.address, size_u64) {
+                                let shadow = self.shadow_pin.pin(shadow);
+                                shadow.refresh(list, v.address, size_u64);
+                            }
+                        }
+                    }
                 }
-                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                    continue;
-                };
-                shadow.refresh(list, v.address, u64::from(v.size));
-                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                    StrideInBytes: v.stride,
-                };
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+            if dirty_min <= dirty_max {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe {
+                    l.IASetVertexBuffers(
+                        dirty_min as u32,
+                        Some(&self.vb_host_views[dirty_min..=dirty_max]),
+                    );
                 }
             }
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                Format: DXGI_FORMAT(v.format as i32),
-            };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            let bgen = crate::shadow::buffer_views_gen();
+            let size_u64 = u64::from(v.size);
+            if self.ib_host_valid
+                && !self.ib_dirty
+                && self.ib_host_list == list_ptr
+                && self.ib_cache_bgen == bgen
+            {
+                let sptr = self.ib_host_shadow_ptr;
+                if sptr != 0
+                    && !self.buf_refreshed.hit_or_insert(sptr, v.address, size_u64, refresh_epoch)
+                {
+                    if let Some(shadow) = self.shadow_pin.get_live(sptr) {
+                        shadow.refresh(list, v.address, size_u64);
+                    } else if let Some(shadow) = crate::shadow::find_any(v.address, size_u64) {
+                        let shadow = self.shadow_pin.pin(shadow);
+                        shadow.refresh(list, v.address, size_u64);
+                    }
+                }
+            } else {
+                let shadow = if let Some(s) = self.shadow_pin.get_cached(v.address, size_u64) {
+                    s
+                } else if let Some(s) = crate::shadow::find_any(v.address, size_u64) {
+                    self.shadow_pin.pin(s)
+                } else {
+                    self.ib_host_valid = false;
+                    return false;
+                };
+                let sptr = std::sync::Arc::as_ptr(shadow) as usize;
+                if !self.buf_refreshed.hit_or_insert(sptr, v.address, size_u64, refresh_epoch) {
+                    shadow.refresh(list, v.address, size_u64);
+                }
+                let view = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    Format: DXGI_FORMAT(v.format as i32),
+                };
+                self.ib_host_view = view;
+                self.ib_host_shadow_ptr = sptr;
+                self.ib_host_valid = true;
+                self.ib_dirty = false;
+                self.ib_host_list = list_ptr;
+                self.ib_cache_bgen = bgen;
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&self.ib_host_view)) };
+            }
         }
         let depth_read_as_srv = self.depth != 0
             && self.depth_state == DEPTH_READ
@@ -1233,7 +1431,6 @@ impl State {
                 let (tested, read) = TESTED_DEPTH.get();
                 read && tested == self.depth
             };
-        let list_ptr = std::ptr::from_ref(list) as usize;
         let epoch = list.epoch();
         if epoch == 0 || self.targets_ready != (list_ptr, epoch, depth_read_as_srv) {
             const RENDER_TARGET: u32 = 0x4;
@@ -1519,18 +1716,36 @@ impl State {
                         &mut more
                     }
                 };
+                // O(1) lookup table for freshly materialized table offsets
+                // instead of an O(U * M) `made.iter().find(...)` per user-data dword.
+                let mut made_mask = 0u64;
+                let mut made_off = [0u32; 64];
+                for &(slot, offset) in made.iter() {
+                    let s = slot as usize;
+                    if s < 64 && (made_mask & (1u64 << s)) == 0 {
+                        made_mask |= 1u64 << s;
+                        made_off[s] = offset;
+                    }
+                }
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref(), Some(list));
                         continue;
                     }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match fresh {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                    values[u.index as usize] = if u.root == RootType::Table && (u.slot as usize) < 64 {
+                        if (made_mask >> u.slot) & 1 != 0 {
+                            made_off[u.slot as usize]
+                        } else {
+                            self.user_value(compute, u.slot, u.root, u.dword)
+                        }
+                    } else if u.root == RootType::Table {
+                        match made.iter().find(|m| m.0 == u.slot) {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                        }
+                    } else {
+                        self.user_value(compute, u.slot, u.root, u.dword)
                     };
                 }
                 #[cfg(feature = "diagnostics")]
@@ -1692,7 +1907,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = self.root_view(list, address, srv) else {
                         continue;
                     };
                     if biased {
@@ -1929,6 +2144,33 @@ impl State {
         true
     }
 
+    fn root_view(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
+        let limit = root_view_limit();
+        let shadow = if let Some(s) = self.shadow_pin.get_cached(address, 1) {
+            s
+        } else {
+            let s = crate::shadow::find(address, 1)?;
+            self.shadow_pin.pin(s)
+        };
+        let len = shadow
+            .left(address)
+            .min(if srv { limit } else { 1 << 16 });
+        let gpu = shadow.gpu(address);
+        if srv || gpu % 256 == 0 {
+            let sptr = std::sync::Arc::as_ptr(shadow) as usize;
+            if !self.buf_refreshed.hit_or_insert(sptr, address, len, list.refresh_epoch()) {
+                shadow.refresh(list, address, len);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::book::root(gpu, len);
+            return Some(gpu);
+        }
+        if let Some((_, gpu)) = list.place_constant(address as usize, len as usize) {
+            return Some(gpu);
+        }
+        list.fill_scratch(address as *const u8, len)
+    }
+
     /// Binds a root SRV as a one-view table
     /// ([`crate::pipeline::host::bounded_root_srvs`]): a raw view of the
     /// title buffer's host copy from `address` to the copy's end, or a null
@@ -1957,52 +2199,67 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
-                    return false;
-                };
-                self.dynamic.push((key.0, host.id(), index, 1));
-                self.root_srv_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                match &shadow {
-                    Some((a, s)) => {
-                        // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                        let offset = s.gpu(*a) - base;
-                        if biased {
-                            // From the 16 bytes below; the shader adds the
-                            // rest (`victory_shader::emit::USER_VIEW_BIAS`).
-                            let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
-                        } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
-                        } else {
-                            // Raw views start on 16 bytes; one from the
-                            // aligned start would shift every read.
-                            once!(
-                                address = format_args!("{a:#x}"),
-                                "a root SRV not on 16 bytes reads zeros"
-                            );
-                            host.null_raw_at(index);
-                        }
-                    }
-                    None => host.null_raw_at(index),
+        let refresh_epoch = list.refresh_epoch();
+        let index = if let Some((index, shadow)) = self.root_srv_slots.get(&key) {
+            let index = *index;
+            if let (Some(a), Some(s)) = (address, shadow) {
+                let len = s.left(a);
+                if !self.buf_refreshed.hit_or_insert(
+                    std::sync::Arc::as_ptr(s) as usize,
+                    a,
+                    len,
+                    refresh_epoch,
+                ) {
+                    s.refresh(list, a, len);
                 }
-                (index, shadow)
             }
+            index
+        } else {
+            let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+            let Some(index) = host.dynamic(1).or_else(|| {
+                crate::host::settle_for_fence();
+                host.dynamic(1)
+            }) else {
+                return false;
+            };
+            self.dynamic.push((key.0, host.id(), index, 1));
+            match &shadow {
+                Some((a, s)) => {
+                    // SAFETY: a live buffer.
+                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    let offset = s.gpu(*a) - base;
+                    if biased {
+                        // From the 16 bytes below; the shader adds the
+                        // rest (`victory_shader::emit::USER_VIEW_BIAS`).
+                        let bias = offset & 15;
+                        host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                    } else if offset.is_multiple_of(16) {
+                        host.raw_at(index, &s.buffer, offset, s.left(*a));
+                    } else {
+                        // Raw views start on 16 bytes; one from the
+                        // aligned start would shift every read.
+                        once!(
+                            address = format_args!("{a:#x}"),
+                            "a root SRV not on 16 bytes reads zeros"
+                        );
+                        host.null_raw_at(index);
+                    }
+                    let len = s.left(*a);
+                    if !self.buf_refreshed.hit_or_insert(
+                        std::sync::Arc::as_ptr(s) as usize,
+                        *a,
+                        len,
+                        refresh_epoch,
+                    ) {
+                        s.refresh(list, *a, len);
+                    }
+                }
+                None => host.null_raw_at(index),
+            }
+            self.root_srv_slots
+                .insert(key, (index, shadow.map(|(_, s)| s)));
+            index
         };
-        // As for root descriptors (`root_view`): all that is left of the
-        // buffer is brought up to date. The first 1 MiB only left what lay
-        // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
-        }
         let handle = host.gpu_handle(index);
         if !root_bind_cache_on()
             || !self.root_cache[usize::from(compute)]
@@ -3032,16 +3289,29 @@ impl State {
                 }
             });
             if let Some((address, size)) = cbv {
-                if let Some((shadow, offset, bytes)) =
-                    crate::descriptor::host::resolve_virtual_cbv(address, size)
-                    && host.mirror_virtual_cbv(index, words, &shadow, offset, bytes)
+                let req_bytes = u64::from(size.min(64 << 10)).next_multiple_of(4);
+                // Zero-atomic fast path: 16B-aligned offset in a verified non-overlapped
+                // pinned shadow guarantees `view_home` is a no-op.
+                let resolved_cbv = if size > 0
+                    && let Some(pinned) = self.shadow_pin.get_cached(address, req_bytes)
+                    && let Some(offset) = pinned.offset_in(address).map(|_| pinned.offset(address))
+                    && offset.is_multiple_of(16)
                 {
-                    if !self.buf_refreshed.hit_or_insert(
-                        std::sync::Arc::as_ptr(&shadow) as usize,
-                        address,
-                        bytes,
-                        refresh_epoch,
-                    ) {
+                    Some((std::sync::Arc::as_ptr(pinned) as usize, offset, req_bytes))
+                } else {
+                    crate::descriptor::host::resolve_virtual_cbv(address, size).map(|(s, off, b)| {
+                        let s = self.shadow_pin.pin(s);
+                        (std::sync::Arc::as_ptr(s) as usize, off, b)
+                    })
+                };
+                if let Some((sptr, offset, bytes)) = resolved_cbv
+                    && let Some(shadow) = self.shadow_pin.get_live(sptr)
+                    && host.mirror_virtual_cbv(index, words, shadow, offset, bytes)
+                {
+                    if !self
+                        .buf_refreshed
+                        .hit_or_insert(sptr, address, bytes, refresh_epoch)
+                    {
                         shadow.refresh(list, address, bytes);
                     }
                     host.slot_tabled_in(index, ctx.frame);
@@ -3183,16 +3453,21 @@ impl State {
             if !crate::descriptor::is_view_record(words) {
                 host.write_vcbv_null(index);
             } else {
-                match crate::descriptor::host::resolve_virtual_buf_srv_words(words) {
-                    crate::descriptor::host::VirtualBufSrv::VirtualOnly {
-                        shadow,
+                use crate::descriptor::host::VirtualBufSrvLookup;
+                match crate::descriptor::host::lookup_virtual_buf_srv_words(words, |ptr| {
+                    self.shadow_pin.contains_live(ptr)
+                }) {
+                    VirtualBufSrvLookup::VirtualOnlyPinned {
+                        shadow_ptr,
                         address,
                         offset,
                         bytes,
                     } => {
-                        if host.mirror_virtual_buf(index, words, &shadow, offset, bytes) {
+                        if let Some(shadow) = self.shadow_pin.get_live(shadow_ptr)
+                            && host.mirror_virtual_buf(index, words, shadow, offset, bytes)
+                        {
                             if !self.buf_refreshed.hit_or_insert(
-                                std::sync::Arc::as_ptr(&shadow) as usize,
+                                shadow_ptr,
                                 address,
                                 bytes,
                                 refresh_epoch,
@@ -3220,7 +3495,43 @@ impl State {
                         ctx.record_xray(3, t0);
                         return;
                     }
-                    crate::descriptor::host::VirtualBufSrv::VirtualNull => {
+                    VirtualBufSrvLookup::VirtualOnly {
+                        shadow,
+                        address,
+                        offset,
+                        bytes,
+                    } => {
+                        let sptr = std::sync::Arc::as_ptr(&shadow) as usize;
+                        let shadow = self.shadow_pin.pin(shadow);
+                        if host.mirror_virtual_buf(index, words, shadow, offset, bytes) {
+                            if !self
+                                .buf_refreshed
+                                .hit_or_insert(sptr, address, bytes, refresh_epoch)
+                            {
+                                shadow.refresh(list, address, bytes);
+                            }
+                            host.slot_tabled_in(index, ctx.frame);
+                            if dedup {
+                                self.direct_ready.insert(
+                                    handle,
+                                    words,
+                                    refresh_epoch,
+                                    gens,
+                                    0,
+                                    false,
+                                    true,
+                                    QUICK_VIRTUAL,
+                                );
+                            }
+                            ctx.record_xray(3, t0);
+                            return;
+                        }
+                        host.mirror_virtual_buf_null(index, words);
+                        host.slot_tabled_in(index, ctx.frame);
+                        ctx.record_xray(3, t0);
+                        return;
+                    }
+                    VirtualBufSrvLookup::VirtualNull => {
                         host.mirror_virtual_buf_null(index, words);
                         host.slot_tabled_in(index, ctx.frame);
                         if dedup {
@@ -3238,13 +3549,14 @@ impl State {
                         ctx.record_xray(3, t0);
                         return;
                     }
-                    crate::descriptor::host::VirtualBufSrv::TypedAlso {
-                        shadow,
+                    VirtualBufSrvLookup::TypedAlsoPinned {
+                        shadow_ptr,
                         offset,
                         bytes,
                     } => {
-                        if let Some((copy_slot, local_off, clamped)) =
-                            host.vbuf_slot_for_shadow(&shadow, offset, bytes)
+                        if let Some(shadow) = self.shadow_pin.get_live(shadow_ptr)
+                            && let Some((copy_slot, local_off, clamped)) =
+                                host.vbuf_slot_for_shadow(shadow, offset, bytes)
                         {
                             host.write_vcbv(index, copy_slot, local_off, clamped);
                             let key = u64::from(words[2]) << 32 | u64::from(words[1]);
@@ -3257,7 +3569,27 @@ impl State {
                         }
                         // Fall through to standard D3D12 Typed SRV mirroring.
                     }
-                    crate::descriptor::host::VirtualBufSrv::NotBuffer => {}
+                    VirtualBufSrvLookup::TypedAlso {
+                        shadow,
+                        offset,
+                        bytes,
+                    } => {
+                        let shadow = self.shadow_pin.pin(shadow);
+                        if let Some((copy_slot, local_off, clamped)) =
+                            host.vbuf_slot_for_shadow(shadow, offset, bytes)
+                        {
+                            host.write_vcbv(index, copy_slot, local_off, clamped);
+                            let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+                            host.v_quick_is(index, key);
+                            quick_mask = QUICK_BOTH;
+                            crate::descriptor::host::VBUF_SRV_STATS[3]
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            host.write_vcbv_null(index);
+                        }
+                        // Fall through to standard D3D12 Typed SRV mirroring.
+                    }
+                    VirtualBufSrvLookup::NotBuffer => {}
                 }
             }
         }

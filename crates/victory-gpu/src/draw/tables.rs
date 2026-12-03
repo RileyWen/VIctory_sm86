@@ -716,7 +716,12 @@ impl State {
                                 host.write_vcbv_null(index);
                             }
                             if can_skip_d3d {
-                                if let Some(title) = title_first {
+                                // `n <= 64` already batched `slots_tabled_batch(title, n)`, and
+                                // `n > 64` already marked `group.entry(k).is_some()` ahead of the loop.
+                                if n > 64
+                                    && let Some(title) = title_first
+                                    && group.entry(k).is_none()
+                                {
                                     host.slot_tabled(title + k);
                                 }
                                 if let Some(t) = t_vb {
@@ -730,7 +735,10 @@ impl State {
                             let t_vb = can_skip_d3d.then(|| xray.then(std::time::Instant::now)).flatten();
                             host.write_vcbv_null(index);
                             if can_skip_d3d {
-                                if let Some(title) = title_first {
+                                if n > 64
+                                    && let Some(title) = title_first
+                                    && group.entry(k).is_none()
+                                {
                                     host.slot_tabled(title + k);
                                 }
                                 if let Some(t) = t_vb {

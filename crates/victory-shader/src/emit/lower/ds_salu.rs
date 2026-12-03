@@ -971,15 +971,27 @@ impl<'a> Lower<'a> {
                     Ok(())
                 }
                 "s_bcnt1_i32_b64" => {
-                    let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let i32t = self.s.t.i32;
-                    let na = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[a]);
-                    let nb = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
-                    let r = self.s.m.bin(c, Bin::Add, na, nb);
+                    let mask32 = self.local_native32
+                        && matches!(
+                            src.first(),
+                            Some(&Operand::Scalar { code, .. })
+                                if inst.read(Reg::S(code)).is_some_and(|v| self.x.st.masks.contains_key(&v))
+                        );
+                    let r = if mask32 {
+                        let a = half(self, 0, 0)?;
+                        self.s
+                            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[a])
+                    } else {
+                        let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
+                        let na = self
+                            .s
+                            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[a]);
+                        let nb = self
+                            .s
+                            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
+                        self.s.m.bin(c, Bin::Add, na, nb)
+                    };
                     self.set(lo, Val::I32(r));
                     let z = self.s.m.i32(0);
                     let s = self.s.m.cmp(c, pred::NE, r, z);
@@ -988,20 +1000,32 @@ impl<'a> Lower<'a> {
                 }
                 "s_ff1_i32_b64" => {
                     // The lowest set bit; -1 for none (as DXIL's first bit low).
-                    let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let i32t = self.s.t.i32;
-                    let fa = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[a]);
-                    let fb = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[b]);
-                    let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
-                    let fb32 = self.s.m.bin(c, Bin::Add, fb, k32);
-                    let none = self.s.m.cmp(c, pred::EQ, b, z);
-                    let fb = self.s.m.select(c, none, fb, fb32);
-                    let low = self.s.m.cmp(c, pred::NE, a, z);
-                    let r = self.s.m.select(c, low, fa, fb);
+                    let mask32 = self.local_native32
+                        && matches!(
+                            src.first(),
+                            Some(&Operand::Scalar { code, .. })
+                                if inst.read(Reg::S(code)).is_some_and(|v| self.x.st.masks.contains_key(&v))
+                        );
+                    let r = if mask32 {
+                        let a = half(self, 0, 0)?;
+                        self.s
+                            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[a])
+                    } else {
+                        let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
+                        let fa = self
+                            .s
+                            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[a]);
+                        let fb = self
+                            .s
+                            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[b]);
+                        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+                        let fb32 = self.s.m.bin(c, Bin::Add, fb, k32);
+                        let none = self.s.m.cmp(c, pred::EQ, b, z);
+                        let fb = self.s.m.select(c, none, fb, fb32);
+                        let low = self.s.m.cmp(c, pred::NE, a, z);
+                        self.s.m.select(c, low, fa, fb)
+                    };
                     self.set(lo, Val::I32(r));
                     Ok(())
                 }

@@ -12,29 +12,120 @@ pub(super) fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// 64 × 64 KiB pages = 4 MiB per two-level journal chunk.
+/// Each chunk fits its `present`/`has_parts`/`sub_max` header in a single cache
+/// line and its `written: [u64; 64]` table in 512 bytes, keeping lookups and
+/// writes strictly O(1) regardless of session length or total pages ever touched.
+pub(super) const CHUNK_SHIFT: usize = 6;
+pub(super) const CHUNK_PAGES: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_PAGES - 1;
+
+/// Bitmask covering `[lo, hi)` inside a 64-page chunk (`0 <= lo < hi <= 64`).
+#[inline]
+fn chunk_range_mask(lo: usize, hi: usize) -> u64 {
+    debug_assert!(lo < hi && hi <= CHUNK_PAGES);
+    let width = hi - lo;
+    if width >= CHUNK_PAGES {
+        u64::MAX
+    } else {
+        ((1u64 << width) - 1) << lo
+    }
+}
+
+pub(super) struct JournalChunk {
+    /// Maximum asking of any page in this 4 MiB chunk (O(1) whole-chunk skip).
+    pub(super) max_asking: u64,
+    /// Per-1 MiB sub-block watermark (16 × 64 KiB pages each, zero hash aliasing).
+    pub(super) sub_max: [u64; 4],
+    /// Bit `idx` is set iff `written[idx] != 0`.
+    pub(super) present: u64,
+    /// Bit `idx` is set iff `parts` holds fine-grained 4 KiB timestamps for `idx`.
+    pub(super) has_parts: u64,
+    /// Latest write asking per 64 KiB page (`0` = never written).
+    pub(super) written: [u64; CHUNK_PAGES],
+    /// Lazily allocated 4 KiB part timestamps for pages written in part.
+    pub(super) parts: Option<Box<[[u64; PARTS]; CHUNK_PAGES]>>,
+}
+
+impl JournalChunk {
+    fn new() -> Self {
+        Self {
+            max_asking: 0,
+            sub_max: [0; 4],
+            present: 0,
+            has_parts: 0,
+            written: [0; CHUNK_PAGES],
+            parts: None,
+        }
+    }
+
+    /// The parts of local page `idx` written by an asking after `taken`.
+    #[inline]
+    pub(super) fn parts_since(&self, idx: usize, taken: u64) -> u16 {
+        if (self.has_parts >> idx) & 1 == 0 {
+            return WHOLE;
+        }
+        let Some(table) = self.parts.as_deref() else {
+            return WHOLE;
+        };
+        let mut mask = 0u16;
+        for (k, &at) in table[idx].iter().enumerate() {
+            if at > taken {
+                mask |= 1u16 << k;
+            }
+        }
+        mask
+    }
+}
+
 impl Journal {
+    /// Creates an empty chunked journal (used in tests).
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        Self {
+            chunks: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            bucket_max: [0; Self::BUCKETS],
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        }
+    }
+
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
+    /// Strictly O(1): direct chunk array write with zero tree rebalancing or
+    /// global sorted-vector merges.
     pub(super) fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let bucket = (page >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1);
         if now > self.bucket_max[bucket] {
             self.bucket_max[bucket] = now;
         }
-        let before = self.written.insert(page, now).unwrap_or(0);
-        if self.written_flat_valid {
-            if before != 0
-                && let Ok(idx) = self.written_flat.binary_search_by_key(&page, |&(p, _)| p)
-            {
-                self.written_flat[idx].1 = now;
-            } else {
-                self.written_pending.push((page, now));
-            }
+        let cid = page >> CHUNK_SHIFT;
+        let idx = page & CHUNK_MASK;
+        let bit = 1u64 << idx;
+        let chunk = self.chunks.entry(cid).or_insert_with(|| Box::new(JournalChunk::new()));
+        let before = chunk.written[idx];
+        chunk.written[idx] = now;
+        chunk.present |= bit;
+        if now > chunk.max_asking {
+            chunk.max_asking = now;
+        }
+        let sub = idx >> 4;
+        if now > chunk.sub_max[sub] {
+            chunk.sub_max[sub] = now;
         }
         if parts == WHOLE || !parts_on() {
-            self.parts.remove(&page);
+            chunk.has_parts &= !bit;
             return before;
         }
-        let all = self.parts.entry(page).or_insert([before; PARTS]);
+        let table = chunk
+            .parts
+            .get_or_insert_with(|| Box::new([[0u64; PARTS]; CHUNK_PAGES]));
+        let all = &mut table[idx];
+        if chunk.has_parts & bit == 0 {
+            *all = [before; PARTS];
+            chunk.has_parts |= bit;
+        }
         for (k, at) in all.iter_mut().enumerate() {
             if parts >> k & 1 != 0 {
                 *at = now;
@@ -43,88 +134,50 @@ impl Journal {
         before
     }
 
-    /// Rebuilds the contiguous sorted mirror of `written` from scratch.
-    pub(super) fn rebuild_flat(&mut self) {
-        self.written_pending.clear();
-        self.written_flat.clear();
-        self.written_flat.extend(self.written.iter().map(|(&p, &w)| (p, w)));
-        self.written_flat_valid = true;
-    }
-
-    /// Incrementally merges newly written pages (`written_pending`) into the
-    /// sorted `written_flat` slice in-place (back-to-front), avoiding an O(N)
-    /// `BTreeMap` walk across hundreds of thousands of pages on every submission.
-    pub(super) fn flush_flat(&mut self) {
-        if !self.written_flat_valid || self.written_pending.len() >= self.written_flat.len().max(256) {
-            self.rebuild_flat();
-            return;
-        }
-        if self.written_pending.is_empty() {
-            return;
-        }
-        self.written_pending
-            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut unique = 0usize;
-        for read in 0..self.written_pending.len() {
-            let entry = self.written_pending[read];
-            if unique > 0 && self.written_pending[unique - 1].0 == entry.0 {
-                self.written_pending[unique - 1].1 = entry.1;
-            } else {
-                self.written_pending[unique] = entry;
-                unique += 1;
-            }
-        }
-        self.written_pending.truncate(unique);
-
-        let old_len = self.written_flat.len();
-        let add = self.written_pending.len();
-        self.written_flat.resize(old_len + add, (0, 0));
-        let mut i = old_len;
-        let mut j = add;
-        let mut dst = old_len + add;
-        while j > 0 {
-            let pj = self.written_pending[j - 1];
-            if i > 0 && self.written_flat[i - 1].0 > pj.0 {
-                i -= 1;
-                dst -= 1;
-                self.written_flat[dst] = self.written_flat[i];
-            } else {
-                j -= 1;
-                dst -= 1;
-                self.written_flat[dst] = pj;
-            }
-        }
-        self.written_pending.clear();
-    }
-
-    /// Returns the sorted slice of `(page, write)` entries in `first..last`
-    /// when the flat mirror is current.
-    #[inline]
-    pub(super) fn range_slice(&self, first: usize, last: usize) -> Option<&[(usize, u64)]> {
-        if !self.written_flat_valid || !self.written_pending.is_empty() {
-            return None;
-        }
-        let lo = self.written_flat.partition_point(|&(p, _)| p < first);
-        let tail = &self.written_flat[lo..];
-        // Most ranges have 0 or very few written pages; scan short tails before
-        // paying a second binary search.
-        let mut hi = 0;
-        while hi < tail.len() && hi < 8 && tail[hi].0 < last {
-            hi += 1;
-        }
-        if hi == 8 && hi < tail.len() && tail[hi].0 < last {
-            hi += tail[hi..].partition_point(|&(p, _)| p < last);
-        }
-        Some(&tail[..hi])
-    }
-
     /// Collects `(page, write)` entries in `first..last` into `out` in page order.
     #[inline]
     pub(super) fn range_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
         out.clear();
-        match self.range_slice(first, last) {
-            Some(slice) => out.extend_from_slice(slice),
-            None => out.extend(self.written.range(first..last).map(|(&p, &w)| (p, w))),
+        if first >= last || self.chunks.is_empty() {
+            return;
+        }
+        let c_first = first >> CHUNK_SHIFT;
+        let c_last = (last - 1) >> CHUNK_SHIFT;
+        let span = c_last - c_first;
+        // Guard against huge sparse virtual spans (e.g. artificial whole-space queries).
+        if span >= 2048 && self.chunks.len() < span / 4 {
+            let mut matching: Vec<usize> = self
+                .chunks
+                .keys()
+                .copied()
+                .filter(|&cid| cid >= c_first && cid <= c_last)
+                .collect();
+            matching.sort_unstable();
+            for cid in matching {
+                let Some(chunk) = self.chunks.get(&cid) else { continue };
+                let lo = if cid == c_first { first & CHUNK_MASK } else { 0 };
+                let hi = if cid == c_last { ((last - 1) & CHUNK_MASK) + 1 } else { CHUNK_PAGES };
+                let mut bits = chunk.present & chunk_range_mask(lo, hi);
+                let base_page = cid << CHUNK_SHIFT;
+                while bits != 0 {
+                    let idx = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    out.push((base_page + idx, chunk.written[idx]));
+                }
+            }
+            return;
+        }
+        for cid in c_first..=c_last {
+            let Some(chunk) = self.chunks.get(&cid) else { continue };
+            let lo = if cid == c_first { first & CHUNK_MASK } else { 0 };
+            let hi = if cid == c_last { ((last - 1) & CHUNK_MASK) + 1 } else { CHUNK_PAGES };
+            let mut bits = chunk.present & chunk_range_mask(lo, hi);
+            let base_page = cid << CHUNK_SHIFT;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                out.push((base_page + idx, chunk.written[idx]));
+            }
         }
     }
 
@@ -137,11 +190,21 @@ impl Journal {
     }
 
     /// The parts of `page` written by an asking after `taken`.
+    #[inline]
     pub(super) fn parts_since(&self, page: usize, taken: u64) -> u16 {
-        match self.parts.get(&page) {
-            Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
+        let cid = page >> CHUNK_SHIFT;
+        let idx = page & CHUNK_MASK;
+        match self.chunks.get(&cid) {
+            Some(chunk) => chunk.parts_since(idx, taken),
             None => WHOLE,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn written_at(&self, page: usize) -> Option<u64> {
+        let chunk = self.chunks.get(&(page >> CHUNK_SHIFT))?;
+        let w = chunk.written[page & CHUNK_MASK];
+        (w != 0).then_some(w)
     }
 }
 
@@ -190,24 +253,15 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 }
 
 pub(super) struct Journal {
-    /// Page number → the asking that last found it written.
-    pub(super) written: BTreeMap<usize, u64>,
-    /// Contiguous sorted mirror of `written` maintained incrementally by
-    /// `flush_flat` so thousands of per-submission `nothing_new` queries avoid
-    /// pointer-chasing through `BTreeMap`.
-    pub(super) written_flat: Vec<(usize, u64)>,
-    /// Newly seen pages queued since the last `flush_flat` merge.
-    pub(super) written_pending: Vec<(usize, u64)>,
-    pub(super) written_flat_valid: bool,
+    /// Two-level O(1) chunked page table (`page >> CHUNK_SHIFT` -> 4 MiB chunk).
+    /// Eliminates `BTreeMap` pointer-chasing and unbounded `written_flat` O(W)
+    /// merges as long sessions explore the map.
+    pub(super) chunks: std::collections::HashMap<usize, Box<JournalChunk>, std::hash::BuildHasherDefault<PageHash>>,
     /// L2-resident coarse watermark per 1 MiB address bucket (16 × 64 KiB
     /// pages): `bucket_max[(page >> 4) & 16383]` covers 16 GiB without modulo
     /// aliasing and holds an upper bound on the latest write asking of any
     /// page in that bucket.
     pub(super) bucket_max: [u64; Self::BUCKETS],
-    /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
-    /// the parts are known ([`parts_on`]); a page that is not here was
-    /// written whole, as far as anyone knows.
-    pub(super) parts: std::collections::HashMap<usize, [u64; PARTS], std::hash::BuildHasherDefault<PageHash>>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
@@ -231,12 +285,8 @@ impl Journal {
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
 pub(super) static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
-    written: BTreeMap::new(),
-    written_flat: Vec::new(),
-    written_pending: Vec::new(),
-    written_flat_valid: true,
+    chunks: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     bucket_max: [0; Journal::BUCKETS],
-    parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
@@ -501,7 +551,6 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    j.flush_flat();
 }
 
 /// Normalizes `ahead` into sorted, disjoint page ranges so lookups run in O(log n).
@@ -745,29 +794,59 @@ pub(super) fn group_disjoint_pieces_with_regions(
     groups: &mut Vec<(usize, usize)>,
 ) {
     groups.clear();
+    if pieces.is_empty() {
+        return;
+    }
+    let Some(cache) = cache else {
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + gap
+                && last.max(pieces[k].1) - first <= AHEAD_MAX
+            {
+                last = last.max(pieces[k].1);
+                k += 1;
+            }
+            groups.push((i, k));
+            i = k;
+        }
+        return;
+    };
+
+    let entries = cache.entries();
     let wide_on = regions::watch_region_wide_on();
-    let mut i = 0;
+    // Single O(P + R) two-pointer sweep over sorted `pieces` and sorted `entries`.
+    let mut start_idx = 0usize;
+    let mut i = 0usize;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
-        let first_reg = cache.and_then(|c| c.lookup(first));
-        let first_base = first_reg.map(|(_, e)| e.alloc_base);
+        while start_idx < entries.len() && entries[start_idx].1.end <= first {
+            start_idx += 1;
+        }
+        let first_reg = (start_idx < entries.len() && entries[start_idx].0 <= first)
+            .then(|| entries[start_idx]);
+        let mut group_base = first_reg.map(|(_, e)| e.alloc_base);
+        let mut scan_idx = start_idx;
         let mut k = i + 1;
         while k < pieces.len() {
             let p_start = pieces[k].0;
             let span_end = last.max(pieces[k].1);
             let end_probe = span_end.saturating_sub(1);
             let within_gap = p_start <= last + gap && span_end - first <= AHEAD_MAX;
-            // Fast path: if `first_reg` already spans `end_probe`, all pages in
-            // `[first, span_end)` belong to the exact same contiguous region
-            // without any additional BTreeMap lookups.
-            let in_first_reg = first_reg.is_some_and(|(s, e)| p_start >= s && end_probe < e.end);
-            if in_first_reg {
-                let (_, e) = first_reg.unwrap();
+            // Fast path: `first_reg` already covers the entire candidate span `[first, span_end)`.
+            if let Some((s, e)) = first_reg
+                && p_start >= s
+                && end_probe < e.end
+            {
                 if e.alloc_base == 0 {
                     break;
                 }
-                let same_verified = wide_on && e.verified_watched && span_end - first <= WIDE_REGION_MAX;
+                let same_verified =
+                    wide_on && e.verified_watched && span_end - first <= WIDE_REGION_MAX;
                 if same_verified || within_gap {
                     last = span_end;
                     k += 1;
@@ -775,25 +854,41 @@ pub(super) fn group_disjoint_pieces_with_regions(
                 }
                 break;
             }
-            let same_verified = wide_on
-                && span_end - first <= WIDE_REGION_MAX
-                && first_reg.is_some_and(|(s, e)| {
-                    e.alloc_base != 0 && e.verified_watched && p_start >= s && end_probe < e.end
-                });
-            if same_verified
-                || (within_gap
-                    && cache.is_none_or(|c| {
-                        if first_base == Some(0) {
-                            return false;
-                        }
-                        let ok = |page: usize| match (first_base, c.alloc_base(page)) {
-                            (_, Some(0)) => false,
-                            (Some(a), Some(b)) => a == b,
-                            _ => true,
-                        };
-                        ok(p_start) && (end_probe == p_start || ok(end_probe))
-                    }))
-            {
+            if !within_gap || group_base == Some(0) {
+                break;
+            }
+            // Sweep entries overlapping `[first, span_end)` monotonically to catch
+            // intervening reservation boundaries or uncommitted/unwatchable holes.
+            let mut probe = scan_idx;
+            let mut candidate_base = group_base;
+            let mut ok = true;
+            while probe < entries.len() && entries[probe].0 < span_end {
+                let (_, ee) = entries[probe];
+                if ee.end <= first {
+                    probe += 1;
+                    continue;
+                }
+                if ee.alloc_base == 0 {
+                    ok = false;
+                    break;
+                }
+                match candidate_base {
+                    Some(b) if b != ee.alloc_base => {
+                        ok = false;
+                        break;
+                    }
+                    None => candidate_base = Some(ee.alloc_base),
+                    _ => {}
+                }
+                if ee.end <= span_end {
+                    probe += 1;
+                } else {
+                    break;
+                }
+            }
+            if ok {
+                group_base = candidate_base;
+                scan_idx = probe;
                 last = span_end;
                 k += 1;
             } else {
@@ -848,7 +943,17 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     pieces.dedup();
     regions::with_regions(|cache| {
         if let Some(c) = cache {
-            pieces.retain(|&(s, e)| !c.is_unwatchable_span(s, e));
+            let entries = c.entries();
+            let mut r = 0usize;
+            pieces.retain(|&(s, e)| {
+                while r < entries.len() && entries[r].1.end <= s {
+                    r += 1;
+                }
+                !(r < entries.len()
+                    && entries[r].0 <= s
+                    && entries[r].1.alloc_base == 0
+                    && entries[r].1.end >= e)
+            });
         }
         group_disjoint_pieces_with_regions(&pieces, ahead_gap(), cache, &mut groups);
     });
@@ -919,7 +1024,6 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         for &(page, parts) in &written {
             j.note(page, parts, now);
         }
-        j.flush_flat();
         let kept = !ahead.is_empty();
         j.kept = kept;
         KEPT.store(kept, std::sync::atomic::Ordering::Release);
@@ -965,7 +1069,6 @@ pub(crate) fn wrote(at: usize, len: usize) {
             j.note(other / PAGE, WHOLE, now);
         }
     }
-    j.flush_flat();
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -1131,13 +1234,82 @@ pub(crate) fn writes_into(
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        j.flush_flat();
         j.range_into(first, last, out);
         now
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)
+    if guards_asked && light() {
+        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    }
+    Some(now)
+}
+
+/// Slow-path range asking without materializing a caller `(page, write)` vector:
+/// used by `Shadow::update_free` when a range was neither covered by `ask_once`
+/// nor `published` under the fast single-lock path.
+pub(crate) fn ask_range(start: usize, end: usize, guarded: bool) -> Option<u64> {
+    if guarded && soft().is_none() {
+        materialize(start, end.saturating_sub(start));
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let _range = Asking::hold(first, last);
+    {
+        let j = journal();
+        if ahead_holds(&j.ahead, first, last) {
+            return Some(j.ahead_asked);
+        }
+    }
+    if guarded && published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        return Some(next_asking());
+    }
+    let mut guards_asked = false;
+    let refused = (light() && PROTECTED.any(first, last)) || regions::is_unwatchable_span(first, last);
+    let pages = match if refused { None } else { kernel_written(first, last) } {
+        Some(pages) => pages,
+        None => {
+            if !refused {
+                regions::note_unwatchable_span(first, last);
+            }
+            guards_asked = true;
+            if !guarded {
+                return None;
+            }
+            #[cfg(feature = "diagnostics")]
+            let guarding = std::time::Instant::now();
+            let written = guard(first * PAGE, last * PAGE)
+                .map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                let us = guarding.elapsed().as_micros() as u64;
+                add(C::GuardUs, us);
+                if written.is_some() {
+                    add(C::Watches, 1);
+                    add(C::WatchUs, us);
+                    slow(us);
+                }
+            }
+            written?
+        }
+    };
+    if pages.is_empty() {
+        return Some(next_asking());
+    }
+    let now = {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &(page, parts) in &pages {
+            j.note(page, parts, now);
+        }
+        now
+    };
     if guards_asked && light() {
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
@@ -1157,6 +1329,39 @@ impl JournalView {
     pub(crate) fn covers(&self, start: usize, end: usize) -> bool {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         published(start, end) || ahead_holds(&self.0.ahead, first, last)
+    }
+
+    /// Kind-specialized [`JournalView::covers`]: kernel-watched buffers check
+    /// `ahead_holds` directly (skipping the `PUBLISHED` guard bitmap); guarded
+    /// view buffers check `published` first.
+    #[inline]
+    pub(crate) fn covers_kind(&self, start: usize, end: usize, guarded: bool) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if guarded {
+            published(start, end) || ahead_holds(&self.0.ahead, first, last)
+        } else {
+            ahead_holds(&self.0.ahead, first, last) || published(start, end)
+        }
+    }
+
+    /// Returns the active asking number if `[start, end)` is already covered by
+    /// `ask_once`/`ask_ahead` or guard `published` bits without needing a kernel
+    /// or `guard()` call.
+    #[inline]
+    pub(crate) fn covered_asking(&self, start: usize, end: usize, guarded: bool) -> Option<u64> {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if ahead_holds(&self.0.ahead, first, last) {
+            return Some(self.0.ahead_asked);
+        }
+        if guarded && published(start, end) {
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(2, 1);
+                crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+            }
+            return Some(next_asking());
+        }
+        None
     }
 
     /// Conservative O(1) bucket watermark check: returns `true` only when every
@@ -1196,10 +1401,31 @@ impl JournalView {
             return true;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        match self.0.range_slice(first, last) {
-            Some(slice) => slice.iter().all(|&(_, write)| write <= since),
-            None => self.0.written.range(first..last).all(|(_, &write)| write <= since),
+        let c_first = first >> CHUNK_SHIFT;
+        let c_last = (last - 1) >> CHUNK_SHIFT;
+        for cid in c_first..=c_last {
+            let Some(chunk) = self.0.chunks.get(&cid) else { continue };
+            if chunk.max_asking <= since {
+                continue;
+            }
+            let lo = if cid == c_first { first & CHUNK_MASK } else { 0 };
+            let hi = if cid == c_last { ((last - 1) & CHUNK_MASK) + 1 } else { CHUNK_PAGES };
+            let mut sub_mask = 0u64;
+            for s in (lo >> 4)..=((hi - 1) >> 4) {
+                if chunk.sub_max[s] > since {
+                    sub_mask |= 0xFFFFu64 << (s * 16);
+                }
+            }
+            let mut bits = chunk.present & chunk_range_mask(lo, hi) & sub_mask;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if chunk.written[idx] > since {
+                    return false;
+                }
+            }
         }
+        true
     }
 
     /// As [`nothing_new`], reusing this already-held `JOURNAL` read lock.
@@ -1219,6 +1445,175 @@ impl JournalView {
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
         }
         nothing_new_in(&self.0, known, first, last, base, copied, ranged)
+    }
+
+    /// Single-pass stale-run collector directly over the chunked journal:
+    /// updates `copied` to `now` for wholly-covered stale pages and cuts
+    /// already-known dirty pages straight to their dirty 4 KiB parts from the
+    /// same L1-hot `JournalChunk` — eliminating `writes_into`, `again_at`,
+    /// `parts_written_into`, and the second `JOURNAL` read lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collect_stale_runs(
+        &self,
+        shadow_start: usize,
+        shadow_end: usize,
+        from: usize,
+        to: usize,
+        now: u64,
+        copied: &mut [u64],
+        ranged: u64,
+        all_copied: bool,
+        runs: &mut Vec<(usize, usize, bool)>,
+    ) {
+        self.0.collect_stale_runs_in(
+            shadow_start,
+            shadow_end,
+            from,
+            to,
+            now,
+            copied,
+            ranged,
+            all_copied,
+            runs,
+        );
+    }
+}
+
+impl Journal {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_stale_runs_in(
+        &self,
+        shadow_start: usize,
+        shadow_end: usize,
+        from: usize,
+        to: usize,
+        now: u64,
+        copied: &mut [u64],
+        ranged: u64,
+        all_copied: bool,
+        runs: &mut Vec<(usize, usize, bool)>,
+    ) {
+        runs.clear();
+        if from >= to {
+            return;
+        }
+        let base = shadow_start / PAGE;
+        let first_page = from / PAGE;
+        let last_page = (to - 1) / PAGE;
+        let c_first = first_page >> CHUNK_SHIFT;
+        let c_last = last_page >> CHUNK_SHIFT;
+
+        #[inline(always)]
+        fn push_run(runs: &mut Vec<(usize, usize, bool)>, a: usize, b: usize, known: bool) {
+            if a >= b {
+                return;
+            }
+            match runs.last_mut() {
+                Some((_, end, k)) if *k == known && *end == a => *end = b,
+                _ => runs.push((a, b, known)),
+            }
+        }
+
+        #[inline(always)]
+        fn push_known_parts(
+            runs: &mut Vec<(usize, usize, bool)>,
+            page: usize,
+            from: usize,
+            to: usize,
+            mut parts: u16,
+        ) {
+            if parts == WHOLE {
+                push_run(runs, (page * PAGE).max(from), ((page + 1) * PAGE).min(to), true);
+                return;
+            }
+            let page_base = page * PAGE;
+            while parts != 0 {
+                let first_k = parts.trailing_zeros() as usize;
+                let count = (parts >> first_k).trailing_ones() as usize;
+                let a = (page_base + first_k * KERNEL_PAGE).max(from);
+                let b = (page_base + (first_k + count) * KERNEL_PAGE).min(to);
+                push_run(runs, a, b, true);
+                if first_k + count >= PARTS {
+                    break;
+                }
+                parts &= u16::MAX << (first_k + count);
+            }
+        }
+
+        let sparse_ok = all_copied || ranged != 0;
+        for cid in c_first..=c_last {
+            let lo = if cid == c_first { first_page & CHUNK_MASK } else { 0 };
+            let hi = if cid == c_last { (last_page & CHUNK_MASK) + 1 } else { CHUNK_PAGES };
+            let base_page = cid << CHUNK_SHIFT;
+            let chunk = self.chunks.get(&cid).map(Box::as_ref);
+
+            if sparse_ok {
+                let Some(ch) = chunk else {
+                    continue;
+                };
+                if ranged != 0 && ch.max_asking <= ranged {
+                    continue;
+                }
+                let sub_mask = if ranged != 0 {
+                    let mut m = 0u64;
+                    for s in (lo >> 4)..=((hi - 1) >> 4) {
+                        if ch.sub_max[s] > ranged {
+                            m |= 0xFFFFu64 << (s * 16);
+                        }
+                    }
+                    m
+                } else {
+                    u64::MAX
+                };
+                let mut bits = ch.present & chunk_range_mask(lo, hi) & sub_mask;
+                while bits != 0 {
+                    let idx = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let page = base_page + idx;
+                    let write = ch.written[idx];
+                    let at = &mut copied[page - base];
+                    let taken = (*at).max(ranged);
+                    if write > taken {
+                        if (page * PAGE).max(shadow_start) >= from
+                            && ((page + 1) * PAGE).min(shadow_end) <= to
+                        {
+                            *at = now;
+                        }
+                        if taken == 0 {
+                            push_run(runs, (page * PAGE).max(from), ((page + 1) * PAGE).min(to), false);
+                        } else {
+                            let parts = ch.parts_since(idx, taken);
+                            push_known_parts(runs, page, from, to, parts);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Cold path: some pages in `[lo, hi)` may never have been copied (`copied == 0`).
+            for idx in lo..hi {
+                let page = base_page + idx;
+                let write = chunk.map_or(0, |ch| ch.written[idx]);
+                let at = &mut copied[page - base];
+                let taken = *at;
+                if taken == 0 {
+                    if (page * PAGE).max(shadow_start) >= from
+                        && ((page + 1) * PAGE).min(shadow_end) <= to
+                    {
+                        *at = now;
+                    }
+                    push_run(runs, (page * PAGE).max(from), ((page + 1) * PAGE).min(to), false);
+                } else if write > taken {
+                    if (page * PAGE).max(shadow_start) >= from
+                        && ((page + 1) * PAGE).min(shadow_end) <= to
+                    {
+                        *at = now;
+                    }
+                    let parts = chunk.map_or(WHOLE, |ch| ch.parts_since(idx, taken));
+                    push_known_parts(runs, page, from, to, parts);
+                }
+            }
+        }
     }
 }
 
@@ -1242,10 +1637,30 @@ pub(super) fn nothing_new_in(j: &Journal, known: bool, first: usize, last: usize
     if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
         return false;
     }
-    match j.range_slice(first, last) {
-        Some(slice) => slice.iter().all(|&(page, write)| write <= taken[page - first].max(ranged)),
-        None => j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged)),
+    if first >= last || j.chunks.is_empty() {
+        return true;
     }
+    let c_first = first >> CHUNK_SHIFT;
+    let c_last = (last - 1) >> CHUNK_SHIFT;
+    for cid in c_first..=c_last {
+        let Some(chunk) = j.chunks.get(&cid) else { continue };
+        if ranged != 0 && chunk.max_asking <= ranged {
+            continue;
+        }
+        let lo = if cid == c_first { first & CHUNK_MASK } else { 0 };
+        let hi = if cid == c_last { ((last - 1) & CHUNK_MASK) + 1 } else { CHUNK_PAGES };
+        let mut bits = chunk.present & chunk_range_mask(lo, hi);
+        let base_page = cid << CHUNK_SHIFT;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let page = base_page + idx;
+            if chunk.written[idx] > taken[page - first].max(ranged) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl Tracked {

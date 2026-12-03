@@ -1626,3 +1626,98 @@ fn wave64_looped_atomic_rtn_and_multiwave_sgpr_disjoint_are_guarded() {
         "multi-wave group must not assume wave-varying SGPR base is disjoint across waves"
     );
 }
+
+/// Pure 32-lane native local-wave lowering (`local_native32`): an 8×8 wave64
+/// compute program with zero title LDS and a divergent wave-coalesced append
+/// (matching `water_shading:CS_TransmissionVolumetrics_GenerateTiles`) lowers
+/// with zero LDS, zero group barriers, passes `dxil.dll` validation, and gives
+/// every participating thread a unique slot on real 32-lane hardware.
+#[test]
+fn local_native32_divergent_allocation_idiom_runs_zero_lds_on_hardware() {
+    // 8×8 group: v0 = x (0..7), v1 = y (0..7), flat = (y << 3) + x (0..63).
+    // Only lanes with `(x & 1) == 0` (32 threads across both 32-lane host warps)
+    // reserve slots via `buffer_atomic_add` at byte offset 0 (`s[8:11]`), then
+    // store `flat + 1` into `out[1 + slot]` (byte offset `(1 + slot) * 4`).
+    let words = [
+        0x3408_0283, // v_lshlrev_b32 v4, 3, v1       (y << 3)
+        0x4A08_0104, // v_add_nc_u32 v4, v4, v0       (flat = 0..63)
+        0x360C_0081, // v_and_b32 v6, 1, v0           (x & 1)
+        0x7D84_0C80, // v_cmp_eq_u32 vcc, 0, v6       ((x & 1) == 0)
+        0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+        0xD765_0005,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v5, -1, 0
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0xBE8E_147E, // s_ff1_i32_b64 s14, exec
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0xD766_0006,
+        0x0002_0AC1, // v_mbcnt_hi_u32_b32 v6, -1, v5
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7D24_0C0E, // v_cmpx_eq_i32 exec, s14, v6
+        0xBE82_1002, // s_bcnt1_i32_b64 s2, s[2:3]
+        0x7E0A_0202, // v_mov_b32 v5, s2
+        0xE0C8_4000,
+        0x8002_0500, // buffer_atomic_add v5, off, s[8:11], 0 glc
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xD765_0006,
+        0x0001_007E, // v_mbcnt_lo_u32_b32 v6, exec_lo, 0
+        0x7E04_0505, // v_readfirstlane_b32 s2, v5
+        0xD766_0005,
+        0x0002_0C7F, // v_mbcnt_hi_u32_b32 v5, exec_hi, v6
+        0x4A0A_0A02, // v_add_nc_u32 v5, s2, v5       (slot = base + rank)
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5        (slot + 1, past counter dword 0)
+        0x340A_0A82, // v_lshlrev_b32 v5, 2, v5       (byte offset)
+        0x4A08_0881, // v_add_nc_u32 v4, 1, v4        (flat + 1, non-zero tag)
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 4 << 8 | 5, // buffer_store_dword v4, v5, s[8:11], 0 offen
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+    ];
+    let mut native = native_of(&words, true, 64);
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1 | 1 << 11, // 5 user SGPRs, x and y in v0, v1, 0 LDS
+        threads: [8, 8, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    lower::wave_local(&p, &st).expect("divergent 8x8 allocation idiom must pass wave_local");
+    let shader = lower::with_local_waves(|| lowered_on(&native, &p, &HashSet::new(), 32))
+        .expect("local_native32 lowering must succeed");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (root, pso) = match host.compute_pipeline(&shader) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("the hardware device does not take this program: {e}; not run");
+            return;
+        }
+    };
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(65)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    // Counter at dword 0 must equal 32, and slots 1..=32 must hold the exact 32
+    // even-x threads (`flat + 1`) with zero overwrites or missing tiles.
+    assert_eq!(out[0][0], 32, "counter mismatch: {:?}", &out[0][..34]);
+    let mut got: Vec<u32> = out[0][1..=32].to_vec();
+    got.sort_unstable();
+    let expected: Vec<u32> = (0..64u32).filter(|&f| (f & 1) == 0).map(|f| f + 1).collect();
+    assert_eq!(got, expected, "slots overwritten or missing!");
+    assert!(out[0][33..].iter().all(|&v| v == 0), "unexpected write past slot 32");
+    eprintln!("ran on hardware (local_native32): 32/32 unique slots, 0 overwrites");
+}

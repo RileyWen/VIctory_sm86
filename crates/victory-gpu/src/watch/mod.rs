@@ -65,8 +65,8 @@ use guard::*;
 #[cfg(feature = "diagnostics")]
 pub(crate) use journal::{early_asks, lock_waits, slow_asks};
 pub(crate) use journal::{
-    JournalView, Tracked, XRAY_KERNEL, ask_ahead, ask_ahead_done, ask_once, ask_once_end, asked, is_kept,
-    once, parts_written_into, track, with_journal, writes, writes_into, wrote,
+    JournalView, Tracked, XRAY_KERNEL, ask_ahead, ask_ahead_done, ask_once, ask_once_end, ask_range,
+    asked, is_kept, once, track, with_journal, writes, wrote,
 };
 use journal::*;
 
@@ -80,6 +80,19 @@ pub(crate) use mapping::{
     soft_runs,
 };
 use mapping::*;
+
+pub(crate) use regions::note_upload_watched;
+
+/// Registers a newly reserved title allocation from `XMemVirtualAlloc` (`base == null`)
+/// so `watch::ask_once` knows reservation boundaries and unwatchable placeholders upfront.
+pub fn title_memory_reserved(at: usize, len: usize, watched: bool, committed: bool) {
+    regions::note_title_reservation(at, len, watched, committed);
+}
+
+/// Registers committed pages inside an existing title reservation from `XMemVirtualAlloc`.
+pub fn title_memory_committed(at: usize, len: usize) {
+    regions::note_title_commit(at, len);
+}
 
 #[cfg(test)]
 pub(crate) use tests::test_books;

@@ -42,8 +42,9 @@ pub(crate) use wide::{land_as_before, set_passes_hot};
 use wide::*;
 pub(crate) use directory::{
     OWN_MADE, buffer_views_gen, bump_buffer_views_gen, by_address, exact, exact_line, find,
-    find_any, fine_buffer_invalidation, in_buffer, in_place_let_go, mark_shadow_stale, near, peek,
-    register, small_buffer_in, spans, stale_buffer_events, unregister,
+    find_any, fine_buffer_invalidation, found_cached_ptr, in_buffer, in_place_let_go,
+    mark_shadow_stale, near, peek, register, small_buffer_in, spans, stale_buffer_events,
+    unregister,
 };
 #[cfg(feature = "diagnostics")]
 pub(crate) use directory::{extent, window_cover};
@@ -291,6 +292,7 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
+#[cfg(test)]
 fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
     const PART: usize = PAGE / 16;
     if parts.iter().all(|&p| p == u16::MAX) {
@@ -1652,12 +1654,13 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+        let watched = self.watched.load(Ordering::Relaxed);
+        if !matches!(watched, 1 | GUARDED) {
             return false;
         }
         // Fast bail before taking `self.pending` or `self.copied` locks if the
         // journal/guards do not cover `[from, to)`.
-        if !j.covers(from, to) {
+        if !j.covers_kind(from, to, watched == GUARDED) {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
@@ -1672,15 +1675,14 @@ impl Shadow {
         {
             return false;
         }
-        // O(1) lock-free clean watermark fast path: if every page of this copy
-        // was already copied at `clean` (or `[from, to)` lies inside a recently
-        // whole-refreshed range in `ranged_fast`) and no page in its 1 MiB
-        // address buckets was written after that asking, skip `self.copied.lock()`,
-        // `self.ranged.lock()`, and `written_flat`.
+        // Lock-free exact clean watermark fast path: checks O(1) 1 MiB bucket
+        // watermark first, and on bucket collision checks exact L1-hot 4 MiB
+        // `JournalChunk` bitmasks — skipping `self.copied.lock()`,
+        // `self.ranged.lock()`, and `copied` scans even when a neighboring
+        // buffer in the same 1 MiB bucket was dirtied.
         let clean = self.clean_all_at.load(Ordering::Acquire);
-        if (clean != 0 && j.bucket_clean_since(from, to, clean))
-            || self.ranged_clean_lockfree(from, to, j)
-        {
+        let watermark = clean.max(self.ranged_watermark_lockfree(from, to));
+        if watermark != 0 && j.range_clean_since(from, to, watermark) {
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1690,7 +1692,7 @@ impl Shadow {
             return true;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = j.nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = j.nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to).max(clean));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -1700,14 +1702,13 @@ impl Shadow {
         same
     }
 
-    /// Lock-free seqlock read of `ranged_fast` (4 slots): returns `true` only
-    /// when `[from, to)` is contained in a previously whole-refreshed range
-    /// whose 1 MiB write-watch buckets have not been written since that asking.
+    /// Lock-free seqlock read of `ranged_fast` (4 slots): returns the highest
+    /// whole-refresh asking covering `[from, to)`, or `0` if none.
     #[inline]
-    fn ranged_clean_lockfree(&self, from: usize, to: usize, j: &crate::watch::JournalView) -> bool {
+    fn ranged_watermark_lockfree(&self, from: usize, to: usize) -> u64 {
         let seq1 = self.ranged_seq.load(Ordering::Acquire);
         if seq1 == 0 || (seq1 & 1) != 0 {
-            return false;
+            return 0;
         }
         let mut snap = [(0usize, 0usize, 0u64); 4];
         for (i, slot) in snap.iter_mut().enumerate() {
@@ -1720,7 +1721,7 @@ impl Shadow {
         }
         std::sync::atomic::fence(Ordering::Acquire);
         if self.ranged_seq.load(Ordering::Relaxed) != seq1 {
-            return false;
+            return 0;
         }
         let mut best = 0u64;
         for &(f, t, n) in &snap {
@@ -1728,7 +1729,7 @@ impl Shadow {
                 best = best.max(n);
             }
         }
-        best != 0 && j.bucket_clean_since(from, to, best)
+        best
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -1745,19 +1746,32 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            thread_local! {
-                // Re-entrancy-safe TLS scratch for `writes_into` (avoiding per-copy
-                // heap allocations across ~900 dirty refreshes/frame).
-                static WRITTEN_SCRATCH: std::cell::Cell<Vec<(usize, u64)>> =
-                    const { std::cell::Cell::new(Vec::new()) };
+            if crate::watch::soft().is_none() {
+                crate::watch::materialize(from, to.saturating_sub(from));
             }
-            let mut written = WRITTEN_SCRATCH.take();
-            if let Some(now) = crate::watch::writes_into(from, to, true, &mut written) {
+            // Fast single-lock path: when `ask_once` or `published` already
+            // covers `[from, to)`, collect stale runs + 4 KiB dirty parts
+            // directly from `JournalChunk`s under ONE `JOURNAL.read()` lock,
+            // then release `JOURNAL` before copying while keeping `self.copied`
+            // held across `take_all` and `ranged` updates.
+            let fast = crate::watch::with_journal(|j| {
+                let now = j.covered_asking(from, to, true)?;
+                let (copied_guard, runs) = self.copy_stale_collect(j, from, to, now);
+                Some((now, copied_guard, runs))
+            });
+            let collected = match fast {
+                Some(hit) => Some(hit),
+                None => crate::watch::ask_range(from, to, true).map(|now| {
+                    let (copied_guard, runs) =
+                        crate::watch::with_journal(|j| self.copy_stale_collect(j, from, to, now));
+                    (now, copied_guard, runs)
+                }),
+            };
+            if let Some((now, copied_guard, runs)) = collected {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
-                WRITTEN_SCRATCH.set(written);
+                let copied = self.finish_copy_stale(from, to, now, copied_guard, runs);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -1767,7 +1781,6 @@ impl Shadow {
                 }
                 return copied;
             }
-            WRITTEN_SCRATCH.set(written);
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
@@ -1837,73 +1850,44 @@ impl Shadow {
         }
     }
 
-    /// Copies the pages of `[from, to)` written after their last copy
-    /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
-        let base = self.start as usize / PAGE;
+    /// Collects stale byte runs (already cut to dirty 4 KiB parts) under a
+    /// caller-held `JournalView`, returning the locked `copied` guard so
+    /// `JOURNAL` is released before [`Shadow::take_all`] copies bytes.
+    fn copy_stale_collect<'a>(
+        &'a self,
+        j: &crate::watch::JournalView,
+        from: usize,
+        to: usize,
+        now: u64,
+    ) -> (std::sync::MutexGuard<'a, Vec<u64>>, Vec<(usize, usize, bool)>) {
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
-        // Pages the range holds in part are never noted in `copied`, and
-        // were copied again at every refresh of the range, written or not:
-        // of the heap's buffer views alone two ends for each of 4,400
-        // copies, every frame. A range that was taken whole, and not written
-        // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
-                    again_at.push((page, taken));
-                }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
-                }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-            }
-        }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
-        }
-        let runs = if again_at.is_empty() {
-            runs
-        } else {
-            thread_local! {
-                static PARTS_SCRATCH: std::cell::Cell<Vec<u16>> =
-                    const { std::cell::Cell::new(Vec::new()) };
-            }
-            let mut parts = PARTS_SCRATCH.take();
-            crate::watch::parts_written_into(&again_at, &mut parts);
-            let cut = by_parts(runs, &again_at, &parts);
-            PARTS_SCRATCH.set(parts);
-            cut
-        };
+        let all_copied = self.clean_all_at.load(Ordering::Relaxed) != 0;
+        let mut runs = Vec::new();
+        j.collect_stale_runs(
+            self.start as usize,
+            (self.start + self.len) as usize,
+            from,
+            to,
+            now,
+            &mut copied,
+            ranged,
+            all_copied,
+            &mut runs,
+        );
+        (copied, runs)
+    }
+
+    /// Finishes copying `runs` while holding `copied` and updates `clean_all_at`
+    /// and `ranged` / `ranged_fast`.
+    fn finish_copy_stale(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        copied: std::sync::MutexGuard<'_, Vec<u64>>,
+        runs: Vec<(usize, usize, bool)>,
+    ) -> usize {
         let bytes = self.take_all(runs);
         let (full_start, full_end) = (self.start as usize, (self.start + self.len) as usize);
         if from <= full_start && to >= full_end {

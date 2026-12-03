@@ -99,6 +99,33 @@ pub(super) fn found_set(address: u64, len: u64) -> usize {
     ((h >> 55) as usize) & (FOUND_SETS - 1)
 }
 
+/// Zero-atomic check against TLS `FOUND_RANGES`: returns `Weak::as_ptr` as
+/// `usize` when `[address, address + len)` hits a verified non-overlapped
+/// buffer at the current `BUFFERS_CHANGED` generation, WITHOUT calling
+/// `Weak::upgrade()`. Callers that already pin an `Arc<Shadow>` for that
+/// pointer (e.g. `draw::State::shadow_pin`) can borrow `&Arc<Shadow>` with
+/// zero cross-core atomic refcount bouncing.
+#[inline]
+pub(crate) fn found_cached_ptr(address: u64, len: u64) -> Option<usize> {
+    if !quick_find() {
+        return None;
+    }
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let req_end = address.checked_add(len.max(1))?;
+    FOUND_RANGES.with(|r| {
+        let r = r.borrow();
+        for e in r.iter() {
+            if e.2 == changed && e.0 <= address && req_end <= e.1 {
+                let ptr = e.3.as_ptr() as usize;
+                if ptr != 0 {
+                    return Some(ptr);
+                }
+            }
+        }
+        None
+    })
+}
+
 /// What this thread remembers of an ask, if nothing changed since.
 pub(super) fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::Acquire);

@@ -2459,14 +2459,38 @@ impl<'a> Lower<'a> {
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                if self.local_native32 {
+                    let b = s(self, 1)?;
+                    let zero_add = matches!(v.src.get(1), Some(&Operand::Const(128)));
+                    if name == "v_mbcnt_hi_u32_b32" {
+                        // In native 32-lane local-wave mode `lane < 32` always, so no
+                        // bits of the high 32-lane half lie below this lane.
+                        return Ok(b);
+                    }
+                    let lane = self.lane_index();
+                    self.s.flags |= flags::WAVE_OPS;
+                    let n = if matches!(v.src.first(), Some(&Operand::Const(193))) {
+                        // All-ones mask (`-1`): count of bits below `lane` is `lane`.
+                        lane
+                    } else {
+                        let a = s(self, 0)?;
+                        let one = k(self, 1);
+                        let m = self.s.m.bin(c, Bin::Shl, one, lane);
+                        let m = self.s.m.bin(c, Bin::Sub, m, one);
+                        let x = self.s.m.bin(c, Bin::And, a, m);
+                        self.s
+                            .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x])
+                    };
+                    return Ok(if zero_add { n } else { self.s.m.bin(c, Bin::Add, n, b) });
+                }
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
-                    };
                     let host = match v.src.first() {
                         Some(&Operand::Const(193)) => true,
                         Some(&Operand::Scalar { code, .. }) => {

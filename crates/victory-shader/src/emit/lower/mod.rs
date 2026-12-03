@@ -369,6 +369,12 @@ struct Lower<'a> {
     /// With `local`: every mask read and lane read is taken per host wave
     /// ([`with_local_waves_any`]).
     local_any: bool,
+    /// Pure 32-lane native local-wave mode: proven allocation-idiom shader with
+    /// zero title LDS and no layout-sensitive intra-wave ops, so each 32-lane
+    /// host warp uses hardware `ThreadIdInGroup` + `WaveGetLaneIndex()` (`0..31`)
+    /// directly with zero LDS, zero `wave_base()` barrier/atomic, and single-word
+    /// 32-bit ballot/popcnt/firstbit/mbcnt lowering.
+    local_native32: bool,
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
@@ -781,6 +787,61 @@ enum Wave {
     Base,
     /// A mix the idiom does not make.
     Mixed,
+}
+
+/// Returns `true` iff every `v_mbcnt_*` reading the all-ones mask (`-1`, i.e.,
+/// the lane index) is consumed solely by `v_mbcnt_hi_u32_b32(-1, ...)` or
+/// first-lane equality checks (`v_cmp_eq_*` / `v_cmpx_eq_*`), guaranteeing no
+/// code treats `v_mbcnt(-1)` as a 0..63 group thread ID or memory offset.
+fn mbcnt_lane_only_for_first(p: &Program) -> bool {
+    let mut lane_vals: HashSet<Value> = HashSet::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            if matches!(inst.name(), "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32")
+                && let Fields::Valu(v) = &inst.fields
+                && matches!(v.src.first(), Some(&Operand::Const(193)))
+            {
+                for &(r, w) in &inst.writes {
+                    if matches!(r, Reg::V(_)) {
+                        lane_vals.insert(w);
+                    }
+                }
+            }
+        }
+    }
+    if lane_vals.is_empty() {
+        return true;
+    }
+    for block in &p.blocks {
+        for phi in &block.phis {
+            if phi.args.iter().any(|a| lane_vals.contains(a)) {
+                return false;
+            }
+        }
+        for inst in &block.insts {
+            let name = inst.name();
+            let allowed = matches!(
+                name,
+                "v_cmp_eq_i32" | "v_cmp_eq_u32" | "v_cmpx_eq_i32" | "v_cmpx_eq_u32"
+            ) || (name == "v_mbcnt_hi_u32_b32"
+                && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193)))));
+            if allowed {
+                continue;
+            }
+            for &(r, v) in &inst.reads {
+                if !lane_vals.contains(&v) {
+                    continue;
+                }
+                // Guarded writes keep the old value of their destination VGPR for
+                // inactive lanes; that self-read is not a semantic consumer.
+                let self_kept = matches!(r, Reg::V(_)) && inst.writes.iter().any(|w| w.0 == r);
+                if !self_kept {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Whether a console wave64 program may run with each host wave as a wave of its own
@@ -1879,6 +1940,7 @@ impl<'a> Lower<'a> {
         let mut exchange_stride: u32 = 2;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut local_native32 = false;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
         let mut ticket: Option<u32> = None;
         // its host waves meet per console wave (`with_pair_meetings`): the first counter's dword
@@ -2058,13 +2120,50 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
+                // In proven exact `LOCAL_WAVES` mode (`!LOCAL_ANY`) with zero title LDS,
+                // no layout-sensitive intra-wave ops, and `v_mbcnt(-1)` only feeding
+                // first-lane comparisons, each 32-lane host warp is completely independent:
+                // skip `halves` (`wave_base()` LDS counter + barrier) and lower directly to
+                // hardware `ThreadIdInGroup` + 32-bit native wave intrinsics.
+                let has_layout_op = insts().any(|i| {
+                    let n = i.name();
+                    n.starts_with("ds_swizzle")
+                        || n.contains("permute")
+                        || n.starts_with("v_permlane")
+                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                        || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+                });
+                let mbcnt_ok = mbcnt_lane_only_for_first(p);
+                let lcm = lane_constant_masks(x.st);
+                let console_wide = x.st.wide.iter().any(|b| !x.st.host_wide.contains(b));
+                local_native32 = LOCAL_WAVES.get()
+                    && !LOCAL_ANY.get()
+                    && exchange.is_some()
+                    && s.title_lds_dwords == 0
+                    && !split_lds
+                    && !has_layout_op
+                    && !lcm
+                    && !console_wide
+                    && mbcnt_ok;
+                if LOCAL_WAVES.get() && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!(
+                        "WAVE64-LOCAL-NATIVE32 active={local_native32} any={} exch={} lds={} split={} layout={} lcm={} cwide={console_wide} hwide={} mbcnt_ok={mbcnt_ok}",
+                        LOCAL_ANY.get(),
+                        exchange.is_some(),
+                        s.title_lds_dwords,
+                        split_lds,
+                        has_layout_op,
+                        lcm,
+                        x.st.host_wide.len(),
+                    );
+                }
                 // console threads go to host waves in the order the waves take them (`wave_base`);
                 // in local-wave mode for a 1-D group with a full 32 KiB LDS (8,192 dwords) no
                 // exchange happens and host waves already hold 32-aligned runs of flat ids, so
                 // skip `halves` to stay within D3D12's 32 KiB TGSM limit (`console_thread`
                 // falls back to `waveReadLaneFirst(flat) & !31 + lane`).
                 let one_dim = cs.threads[1] == 1 && cs.threads[2] == 1;
-                if !(LOCAL_WAVES.get() && one_dim && s.lds_dwords >= 8192) {
+                if !local_native32 && !(LOCAL_WAVES.get() && one_dim && s.lds_dwords >= 8192) {
                     halves = Some(s.lds_dwords);
                     s.lds_dwords += 1;
                 }
@@ -2240,6 +2339,7 @@ impl<'a> Lower<'a> {
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
+            local_native32,
             uniform: match &exchange {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => {
                     let mut u = lane_uniform(
@@ -4407,7 +4507,7 @@ impl<'a> Lower<'a> {
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.exchange.is_none() || self.local_native32 {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -4623,6 +4723,9 @@ impl<'a> Lower<'a> {
         if small {
             let z = self.s.m.i32(0);
             return Ok((mine, z));
+        }
+        if self.local_native32 {
+            return Ok((mine, self.s.m.i32(0)));
         }
         if self.local {
             // each host wave on its own: its half holds `mine`, the other nothing
@@ -5073,7 +5176,7 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
-        if !self.console_lanes {
+        if !self.console_lanes || self.local_native32 {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
         let [x, y, _] = self.s.threads.expect("compute");

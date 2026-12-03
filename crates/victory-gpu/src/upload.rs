@@ -133,7 +133,10 @@ fn from_early(len: usize) -> Option<usize> {
     let at = EARLY.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
     // SAFETY: a reservation of our own, not committed before.
     let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) } as usize;
-    (done == at).then_some(at)
+    (done == at).then(|| {
+        crate::watch::note_upload_watched(at, at, len);
+        at
+    })
 }
 
 /// The address space every run reserves first thing ([`reserve_space`]),
@@ -185,6 +188,7 @@ fn from_pool(len: usize) -> Option<usize> {
     let at = unsafe { VirtualAlloc(want as *const _, len, MEM_COMMIT, PAGE_READWRITE) } as usize;
     (at == want).then(|| {
         *used += len;
+        crate::watch::note_upload_watched(*start, at, len);
         at
     })
 }
@@ -212,7 +216,10 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
         return None;
     }
     match allocate_in_window(len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH) {
-        Ok(at) => Some(at),
+        Ok(at) => {
+            crate::watch::note_upload_watched(at, at, len);
+            Some(at)
+        }
         Err(error) => {
             FAILED_AT_MS.store(now, Relaxed);
             let n = FAILURES.fetch_add(1, Relaxed) + 1;

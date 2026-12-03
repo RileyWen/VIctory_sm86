@@ -5,53 +5,99 @@ mod flat_written_tests {
     use super::*;
 
     #[test]
-    fn flat_written_snapshot_matches_btree_across_updates_and_invalidations() {
-        let mut j = Journal {
-            written: BTreeMap::new(),
-            written_flat: Vec::new(),
-            written_pending: Vec::new(),
-            written_flat_valid: true,
-            bucket_max: [0; Journal::BUCKETS],
-            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-            ahead: Vec::new(),
-            ahead_asked: 0,
-            kept: false,
-        };
-        for p in [10usize, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 100, 101] {
-            j.note(p, WHOLE, (p as u64) * 2);
+    fn chunked_journal_matches_reference_across_updates_and_stale_collection() {
+        let mut j = Journal::new();
+        let mut expected_map: BTreeMap<usize, u64> = BTreeMap::new();
+        for p in [10usize, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 63, 64, 100, 101, 512] {
+            let w = (p as u64) * 2;
+            j.note(p, WHOLE, w);
+            expected_map.insert(p, w);
         }
-        assert!(j.range_slice(0, 200).is_none());
-        j.flush_flat();
-        assert!(j.written_flat_valid && j.written_pending.is_empty());
 
-        // Existing-page update keeps flat mirror valid in place and updates bucket watermark.
+        // Existing-page update updates chunk & bucket watermarks in place in O(1).
         j.note(15, WHOLE, 999);
-        assert!(j.written_flat_valid && j.written_pending.is_empty());
+        expected_map.insert(15, 999);
         assert_eq!(j.bucket_max[(15 >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1)], 999);
         assert_eq!(j.bucket_max[(100 >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1)], 202);
         assert_eq!(j.bucket_max[(500 >> Journal::BUCKET_SHIFT) & (Journal::BUCKETS - 1)], 0);
 
-        for (a, b) in [(0, 5), (0, 10), (10, 11), (10, 21), (12, 100), (15, 16), (99, 200), (200, 300)] {
-            let expected: Vec<(usize, u64)> = j.written.range(a..b).map(|(&p, &w)| (p, w)).collect();
-            assert_eq!(j.range_slice(a, b).unwrap(), expected.as_slice(), "range {a}..{b}");
+        for (a, b) in [
+            (0, 5),
+            (0, 10),
+            (10, 11),
+            (10, 21),
+            (12, 100),
+            (15, 16),
+            (60, 70),
+            (99, 200),
+            (200, 600),
+        ] {
+            let expected: Vec<(usize, u64)> = expected_map.range(a..b).map(|(&p, &w)| (p, w)).collect();
             assert_eq!(j.range_vec(a, b), expected, "range_vec {a}..{b}");
         }
 
-        // Brand-new pages queue in `written_pending` (range_vec falls back cleanly),
-        // duplicate updates to a pending page coalesce, and `flush_flat` merges in-place.
-        j.note(50, WHOLE, 777);
-        j.note(5, WHOLE, 111);
-        j.note(50, WHOLE, 888);
-        j.note(200, WHOLE, 900);
-        assert!(j.range_slice(0, 100).is_none());
-        let expected: Vec<(usize, u64)> = j.written.range(10..60).map(|(&p, &w)| (p, w)).collect();
-        assert_eq!(j.range_vec(10, 60), expected);
+        // Brand-new pages across multiple 4 MiB chunks are immediately visible without any flush.
+        for (p, w) in [(50, 777), (5, 111), (50, 888), (200, 900)] {
+            j.note(p, WHOLE, w);
+            expected_map.insert(p, w);
+        }
+        let all_expected: Vec<(usize, u64)> = expected_map.iter().map(|(&p, &w)| (p, w)).collect();
+        assert_eq!(j.range_vec(0, 600), all_expected);
 
-        j.flush_flat();
-        assert!(j.written_flat_valid && j.written_pending.is_empty());
-        let all_expected: Vec<(usize, u64)> = j.written.iter().map(|(&p, &w)| (p, w)).collect();
-        assert_eq!(j.written_flat, all_expected);
-        assert_eq!(j.range_slice(0, 300).unwrap(), all_expected.as_slice());
+        // Verify `nothing_new_in` across chunk boundaries and ranged watermarks.
+        let mut copied = vec![0u64; 128];
+        j.ahead = vec![(0, 200)];
+        assert!(!nothing_new_in(&j, false, 10, 20, 0, &copied, 0));
+        for p in 10..20 {
+            copied[p] = 1000;
+        }
+        assert!(nothing_new_in(&j, false, 10, 20, 0, &copied, 0));
+        j.note(15, 0b100, 1005);
+        assert!(!nothing_new_in(&j, false, 10, 20, 0, &copied, 0));
+        assert!(nothing_new_in(&j, false, 10, 20, 0, &copied, 1005));
+    }
+
+    #[test]
+    fn collect_stale_runs_in_handles_cold_pages_partial_4k_and_chunk_skips() {
+        let mut j = Journal::new();
+        // Shadow covers pages 60..140 (spanning chunk 0 [0..64), chunk 1 [64..128), chunk 2 [128..192)).
+        let shadow_start = 60 * PAGE;
+        let shadow_end = 140 * PAGE;
+        let mut copied = vec![0u64; 80];
+        let mut runs = Vec::new();
+
+        // 1. Cold pass over pages 62..66 with unaligned edges (+0x100 .. -0x200).
+        let from = 62 * PAGE + 0x100;
+        let to = 66 * PAGE - 0x200;
+        j.collect_stale_runs_in(shadow_start, shadow_end, from, to, 10, &mut copied, 0, false, &mut runs);
+        assert_eq!(runs, vec![(from, to, false)]);
+        // Partial edge pages 62 and 65 stay 0; whole inner pages 63 and 64 become 10.
+        assert_eq!(copied[62 - 60], 0);
+        assert_eq!(copied[63 - 60], 10);
+        assert_eq!(copied[64 - 60], 10);
+        assert_eq!(copied[65 - 60], 0);
+
+        // 2. Mark all pages copied at asking 10, then write specific 4 KiB parts across page boundary 63->64.
+        copied.fill(10);
+        j.note(63, 0b1000_0000_0000_0011, 15); // parts 0, 1, and 15 of page 63
+        j.note(64, 0b0000_0000_0000_0011, 15); // parts 0, 1 of page 64 (touches part 15 of page 63!)
+        j.note(130, WHOLE, 15);                // whole page in chunk 2
+        j.collect_stale_runs_in(shadow_start, shadow_end, shadow_start, shadow_end, 20, &mut copied, 0, true, &mut runs);
+        assert_eq!(
+            runs,
+            vec![
+                (63 * PAGE, 63 * PAGE + 2 * KERNEL_PAGE, true),
+                (63 * PAGE + 15 * KERNEL_PAGE, 64 * PAGE + 2 * KERNEL_PAGE, true),
+                (130 * PAGE, 131 * PAGE, true),
+            ]
+        );
+        assert_eq!(copied[63 - 60], 20);
+        assert_eq!(copied[64 - 60], 20);
+        assert_eq!(copied[130 - 60], 20);
+
+        // 3. Re-running with no new writes returns empty runs via O(1) chunk skip.
+        j.collect_stale_runs_in(shadow_start, shadow_end, shadow_start, shadow_end, 25, &mut copied, 0, true, &mut runs);
+        assert!(runs.is_empty());
     }
 
     #[test]
@@ -124,17 +170,7 @@ mod parts_tests {
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
-        let mut j = Journal {
-            written: BTreeMap::new(),
-            written_flat: Vec::new(),
-            written_pending: Vec::new(),
-            written_flat_valid: true,
-            bucket_max: [0; Journal::BUCKETS],
-            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-            ahead: Vec::new(),
-            ahead_asked: 0,
-            kept: false,
-        };
+        let mut j = Journal::new();
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3), 0);
         // Parts 0 and 5 at 4, part 5 again at 6: at 2 the whole page is due.
@@ -544,7 +580,7 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_once(&ranges);
-        let last = journal().written.get(&(p / PAGE + 1)).copied();
+        let last = journal().written_at(p / PAGE + 1);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.

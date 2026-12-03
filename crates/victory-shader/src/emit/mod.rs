@@ -757,6 +757,17 @@ pub fn emit(
                 false
             }
         };
+        // Exact local-wave allocation idiom FIRST on 32-lane hosts: runs each
+        // host warp independently with zero LDS exchange, zero barriers, full
+        // immunity to NVIDIA ITS divergence, and original early-outs/skips
+        // intact (e.g. `water_shading:CS_TransmissionVolumetrics_GenerateTiles`).
+        if local_on && !exact_only && idiom(p, st) {
+            let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+            report("local waves (idiom, direct)", &local);
+            if done(&local) {
+                return local.map(|(shader, _)| shader);
+            }
+        }
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
         let form = |label: &str, p: Option<ir::Program>| {
