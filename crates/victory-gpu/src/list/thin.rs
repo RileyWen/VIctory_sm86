@@ -593,6 +593,19 @@ pub(crate) fn line(frames: f64) {
             mm[0], mc[0], mm[1], mc[1], mm[2], mc[2], mm[3], mc[3], mm[4], mc[4], uav_miss, uav_fresh,
         );
     }
+    let dm = [0, 1, 2, 3, 4, 5, 6, 7]
+        .map(|i| crate::draw::DIRECT_SPLIT_NS[i].swap(0, Relaxed) as f64 / 1e6 / frames);
+    let dc = [0, 1, 2, 3, 4, 5, 6, 7]
+        .map(|i| crate::draw::DIRECT_SPLIT_CNT[i].swap(0, Relaxed) as f64 / frames);
+    let dw = [0, 1, 2, 3]
+        .map(|i| crate::draw::DIRECT_MISS_WHY[i].swap(0, Relaxed) as f64 / frames);
+    if dc.iter().sum::<f64>() > 0.0 {
+        tracing::info!(
+            "State::tables direct split per frame (all threads): ready_hit={:.1}ms ({:.0}), cbv={:.1}ms ({:.0}), l1_hit={:.1}ms ({:.0}), mirror_buf_srv={:.1}ms ({:.0}), mirror_tex_srv={:.1}ms ({:.0}), mirror_uav={:.1}ms ({:.0}), mirror_other={:.1}ms ({:.0}), mirror_none={:.1}ms ({:.0}); miss_why: non_dedup={:.0}, quick_miss={:.0}, ready_miss={:.0}, mirror_quick_hit={:.0}",
+            dm[0], dc[0], dm[1], dc[1], dm[2], dc[2], dm[3], dc[3], dm[4], dc[4], dm[5], dc[5], dm[6], dc[6], dm[7], dc[7],
+            dw[0], dw[1], dw[2], dw[3],
+        );
+    }
     let rb_skip = crate::draw::ROOT_BIND_STATS[0].swap(0, Relaxed) as f64 / frames;
     let rb_iss = crate::draw::ROOT_BIND_STATS[1].swap(0, Relaxed) as f64 / frames;
     if rb_skip + rb_iss > 0.0 {

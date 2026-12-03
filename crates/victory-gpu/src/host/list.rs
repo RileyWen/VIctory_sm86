@@ -65,6 +65,12 @@ pub(crate) struct HostList {
     /// (`HostList::reset` or `deferred.title_written()`), allowing read-only
     /// Buffer SRVs to stay deduplicated across RT/texture `epoch` bumps.
     pub(super) refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic token that advances ONLY when a texture may leave
+    /// `SHADER_RESOURCE` (non-SRV state transition, twin write/copy/settle,
+    /// title-memory write, or list reset) — NOT when another texture is first
+    /// read as an SRV. Prevents O(N^2) invalidation of read-only Texture SRVs
+    /// in `DirectReadyCache`, `FreshTable`, and `Listed.ready`.
+    pub(super) tex_srv_epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     pub(super) title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -1820,16 +1826,32 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
-    /// Advances `refresh_epoch` whenever `deferred.refreshed` is cleared.
+    /// Advances `refresh_epoch` (and `tex_srv_epoch`) whenever
+    /// `deferred.refreshed` is cleared or title memory is written.
     #[inline]
     pub(crate) fn bump_refresh_epoch(&self) {
-        self.refresh_epoch.store(next_epoch(), Ordering::Relaxed);
+        let next = next_epoch();
+        self.refresh_epoch.store(next, Ordering::Relaxed);
+        self.tex_srv_epoch.store(next, Ordering::Relaxed);
     }
 
     /// Monotonic generation matching the lifetime of `deferred.refreshed`.
     #[inline]
     pub(crate) fn refresh_epoch(&self) -> u64 {
         self.refresh_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Advances `tex_srv_epoch` whenever a texture may leave `SHADER_RESOURCE`
+    /// or its depth twin / title memory is modified.
+    #[inline]
+    pub(crate) fn bump_tex_srv_epoch(&self) {
+        self.tex_srv_epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// Monotonic generation for read-only Texture SRV readiness within this list.
+    #[inline]
+    pub(crate) fn tex_srv_epoch(&self) -> u64 {
+        self.tex_srv_epoch.load(Ordering::Relaxed)
     }
 
     /// A title call that may record into the list (all but indirect
@@ -1898,19 +1920,27 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+        const SRV_READ: u32 = 0x40 | 0x80;
         let wanted = legal_for(copy.flags(), wanted);
+        let leaves_srv = wanted & SRV_READ != SRV_READ;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.has_states.store(true, Ordering::Relaxed);
                 self.changed_something();
+                if leaves_srv {
+                    self.bump_tex_srv_epoch();
+                }
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    if leaves_srv {
+                        self.bump_tex_srv_epoch();
+                    }
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -1924,6 +1954,7 @@ impl HostList {
     pub(super) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
+        self.bump_tex_srv_epoch();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -2008,6 +2039,9 @@ impl HostList {
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
+            if write || colour || copy {
+                self.bump_tex_srv_epoch();
+            }
         }
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
@@ -2149,6 +2183,7 @@ impl HostList {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
+            self.bump_tex_srv_epoch();
         }
     }
 

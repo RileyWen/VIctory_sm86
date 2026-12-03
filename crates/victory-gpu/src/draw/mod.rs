@@ -40,7 +40,8 @@ pub(crate) use heap_buffers::{
     BufferSweep, HEAP_BUFFER_MICROS, HEAP_BUFFER_PASSES,
 };
 pub(crate) use tables::{
-    MISS_LOOP_SPLIT_CNT, MISS_LOOP_SPLIT_NS, TABLES_SPLIT_CNT, TABLES_SPLIT_NS, overflow_slots_line,
+    DIRECT_MISS_WHY, DIRECT_SPLIT_CNT, DIRECT_SPLIT_NS, MISS_LOOP_SPLIT_CNT, MISS_LOOP_SPLIT_NS,
+    TABLES_SPLIT_CNT, TABLES_SPLIT_NS, overflow_slots_line,
 };
 #[cfg(feature = "diagnostics")]
 pub(crate) use heap_buffers::{HEAP_SPLIT, HEAP_VIEWS_ELSEWHERE};
@@ -2964,11 +2965,14 @@ impl State {
         declared_kind: Option<ResourceType>,
         ctx: &mut DirectBatchCtx,
     ) {
+        let t0 = ctx.xray.then(std::time::Instant::now);
         let Some(index) = heap.index(handle) else {
+            ctx.record_xray(7, t0);
             return;
         };
         let step = if heap.samplers() { 16u64 } else { 32u64 };
         if index >= host.count() || (handle - heap.start) % step + 12 > step {
+            ctx.record_xray(7, t0);
             return;
         }
         // SAFETY: `handle` lies within a validated descriptor slot of `heap`
@@ -2985,17 +2989,27 @@ impl State {
             if quick_hit
                 && let Some(depth_hit) =
                     self.direct_ready
-                        .hit(handle, words, ctx.list_epoch, refresh_epoch, gens, tested.0)
+                        .hit(handle, words, ctx.tex_srv_epoch, refresh_epoch, gens, tested.0)
             {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
                 }
+                ctx.record_xray(0, t0);
                 return;
             }
             (gens, tested)
         } else {
             (0, (0, false))
         };
+        if ctx.xray {
+            if !dedup {
+                ctx.xray_why[0] += 1;
+            } else if !quick_hit {
+                ctx.xray_why[1] += 1;
+            } else {
+                ctx.xray_why[2] += 1;
+            }
+        }
         if ctx.virtual_cbv {
             let cbv = crate::descriptor::constant_from_words(words).or_else(|| {
                 if declared_kind == Some(ResourceType::Cbv)
@@ -3027,11 +3041,13 @@ impl State {
                         self.direct_ready
                             .insert(handle, words, refresh_epoch, gens, 0, false, true);
                     }
+                    ctx.record_xray(1, t0);
                     return;
                 }
                 if size == 0 {
                     host.write_vcbv_null(index);
                     host.slot_tabled_in(index, ctx.frame);
+                    ctx.record_xray(1, t0);
                     return;
                 }
                 if let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size))
@@ -3042,16 +3058,19 @@ impl State {
                     host.write_vcbv(index, copy_slot, local_off, clamped);
                     crate::descriptor::host::VCBV_STATS[1].fetch_add(1, Ordering::Relaxed);
                     host.slot_tabled_in(index, ctx.frame);
+                    ctx.record_xray(1, t0);
                     return;
                 }
                 host.write_vcbv_null(index);
                 host.slot_tabled_in(index, ctx.frame);
+                ctx.record_xray(1, t0);
                 return;
             } else if declared_kind == Some(ResourceType::Cbv)
                 && !crate::descriptor::is_view_record(words)
             {
                 host.write_vcbv_null(index);
                 host.slot_tabled_in(index, ctx.frame);
+                ctx.record_xray(1, t0);
                 return;
             }
         }
@@ -3073,6 +3092,7 @@ impl State {
                 if dedup {
                     self.direct_ready.insert(handle, words, refresh_epoch, gens, 0, false, true);
                 }
+                ctx.record_xray(1, t0);
                 return;
             }
             // Fallback for zero-sized, unbacked, or non-16B-aligned CBVs: copy
@@ -3084,10 +3104,56 @@ impl State {
                 list.defer_constants_batch(&[(to as usize, address as usize, size as usize, (heap_ptr, index))]);
                 host.constant_at_title_slot(index, &buffer, Some(base_gpu), gpu, size);
                 host.slot_tabled_in(index, ctx.frame);
+                ctx.record_xray(1, t0);
                 return;
             }
             let _ = host.mirror_words(index, handle, words, true);
             host.slot_tabled_in(index, ctx.frame);
+            ctx.record_xray(1, t0);
+            return;
+        }
+        // Ultra-fast lock-free thread-local metadata cache for already-mirrored
+        // direct Texture SRVs (`quick_hit == true`): avoids `mirror_words` ->
+        // `view_at` -> `View::clone` -> `placed_texture` -> `host_copy` locks
+        // on the first read of each texture in a new command list.
+        if dedup
+            && quick_hit
+            && declared_kind == Some(ResourceType::Srv)
+            && let Some(meta) = direct_tex_meta_lookup(words, gens)
+            && meta.kept_raw != 0
+            && host.slot_kept_matches(index, meta.kept_raw)
+        {
+            let _ = crate::residency::take_staging_deferred();
+            TESTED_DEPTH.set((tested.0, false));
+            let info = crate::descriptor::host::ReadableInfo::TextureSrv {
+                resource: meta.resource,
+                title_written: meta.title_written,
+                first_mip: meta.first_mip,
+            };
+            readable_fast_cached(
+                list,
+                ResourceType::Srv,
+                &info,
+                &mut self.buf_refreshed,
+                refresh_epoch,
+            );
+            ctx.tex_srv_epoch = list.tex_srv_epoch();
+            ctx.refresh_epoch = list.refresh_epoch();
+            host.texture_slot_tabled_in(index, true, ctx.frame);
+            let depth_hit = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((tested.0, tested.1 || depth_hit));
+            if !crate::residency::take_staging_deferred() {
+                self.direct_ready.insert(
+                    handle,
+                    words,
+                    ctx.tex_srv_epoch,
+                    gens,
+                    tested.0,
+                    depth_hit,
+                    false,
+                );
+            }
+            ctx.record_xray(2, t0);
             return;
         }
         // Fast path through lock-free `THREAD_VIEW_L1` / `SharedViewPool`:
@@ -3104,7 +3170,7 @@ impl State {
             if let Some(k) = kind {
                 readable_fast_cached(list, k, &info, &mut self.buf_refreshed, refresh_epoch);
                 if is_tex || !is_readonly(k) {
-                    ctx.list_epoch = list.epoch();
+                    ctx.tex_srv_epoch = list.tex_srv_epoch();
                     ctx.refresh_epoch = list.refresh_epoch();
                 }
             }
@@ -3118,7 +3184,7 @@ impl State {
                 TESTED_DEPTH.set((tested.0, tested.1 || depth_hit));
                 if !crate::residency::take_staging_deferred() {
                     let is_buffer = !is_tex;
-                    let store_epoch = if is_buffer { ctx.refresh_epoch } else { ctx.list_epoch };
+                    let store_epoch = if is_buffer { ctx.refresh_epoch } else { ctx.tex_srv_epoch };
                     self.direct_ready.insert(
                         handle,
                         words,
@@ -3130,18 +3196,24 @@ impl State {
                     );
                 }
             }
+            ctx.record_xray(2, t0);
             return;
         }
         if let Some(view) = host.mirror_words(index, handle, words, true) {
+            if ctx.xray && quick_hit {
+                ctx.xray_why[3] += 1;
+            }
             if dedup {
                 let _ = crate::residency::take_staging_deferred();
                 TESTED_DEPTH.set((tested.0, false));
             }
             let kind = declared_kind.or_else(|| view_kind(&view));
             let is_tex = crate::descriptor::host::is_texture_view(&view);
+            let mut has_buf_copy = false;
             if !is_tex
                 && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view)
             {
+                has_buf_copy = true;
                 host.ensure_shows(index, handle, words, &shadow.buffer);
                 if kind.is_some_and(is_readonly) {
                     if !self.buf_refreshed.hit_or_insert(
@@ -3154,12 +3226,42 @@ impl State {
                     }
                 } else if let Some(k) = kind {
                     readable(list, k, &view);
-                    ctx.list_epoch = list.epoch();
+                    ctx.tex_srv_epoch = list.tex_srv_epoch();
                     ctx.refresh_epoch = list.refresh_epoch();
+                }
+            } else if is_tex && kind == Some(ResourceType::Srv) {
+                let info = crate::descriptor::host::ReadableInfo::resolve(&view);
+                readable_fast_cached(
+                    list,
+                    ResourceType::Srv,
+                    &info,
+                    &mut self.buf_refreshed,
+                    refresh_epoch,
+                );
+                ctx.tex_srv_epoch = list.tex_srv_epoch();
+                ctx.refresh_epoch = list.refresh_epoch();
+                if dedup
+                    && let crate::descriptor::host::ReadableInfo::TextureSrv {
+                        resource,
+                        title_written,
+                        first_mip,
+                    } = info
+                {
+                    let kept_raw = host.slot_kept_raw(index);
+                    if kept_raw != 0 {
+                        direct_tex_meta_insert(
+                            words,
+                            gens,
+                            kept_raw,
+                            resource,
+                            title_written,
+                            first_mip,
+                        );
+                    }
                 }
             } else if let Some(k) = kind {
                 readable(list, k, &view);
-                ctx.list_epoch = list.epoch();
+                ctx.tex_srv_epoch = list.tex_srv_epoch();
                 ctx.refresh_epoch = list.refresh_epoch();
             }
             // Up to date by this draw: not the texture pass's to make.
@@ -3173,7 +3275,7 @@ impl State {
                 TESTED_DEPTH.set((tested.0, tested.1 || depth_hit));
                 if !crate::residency::take_staging_deferred() {
                     let is_buffer = !is_tex;
-                    let store_epoch = if is_buffer { ctx.refresh_epoch } else { ctx.list_epoch };
+                    let store_epoch = if is_buffer { ctx.refresh_epoch } else { ctx.tex_srv_epoch };
                     self.direct_ready.insert(
                         handle,
                         words,
@@ -3185,6 +3287,20 @@ impl State {
                     );
                 }
             }
+            if ctx.xray {
+                let bucket = if !is_tex && has_buf_copy && kind.is_some_and(is_readonly) {
+                    3
+                } else if is_tex && kind.is_some_and(is_readonly) {
+                    4
+                } else if kind.is_some_and(|k| !is_readonly(k)) {
+                    5
+                } else {
+                    6
+                };
+                ctx.record_xray(bucket, t0);
+            }
+        } else if ctx.xray {
+            ctx.record_xray(7, t0);
         }
     }
 
@@ -4099,12 +4215,12 @@ struct DirectReadyEntry {
     is_buffer: bool,
 }
 
-/// 2-way set-associative (512 sets × 2 ways = 1,024 entries) per-list cache of
+/// 4-way set-associative (512 sets × 4 ways = 2,048 entries) per-list cache of
 /// direct descriptor slots already verified in this recording, with O(1)
 /// generational `clear()` and multiplicative hashing to avoid power-of-2 ring
 /// buffer thrashing.
 struct DirectReadyCache {
-    sets: Vec<[DirectReadyEntry; 2]>,
+    sets: Vec<[DirectReadyEntry; 4]>,
     victims: Vec<u8>,
     clear_gen: u32,
 }
@@ -4134,8 +4250,9 @@ impl DirectReadyCache {
         if self.clear_gen == 0 {
             self.clear_gen = 1;
             for set in &mut self.sets {
-                set[0].clear_gen = 0;
-                set[1].clear_gen = 0;
+                for slot in set {
+                    slot.clear_gen = 0;
+                }
             }
         }
     }
@@ -4145,7 +4262,7 @@ impl DirectReadyCache {
         &self,
         handle: u64,
         words: [u32; 3],
-        list_epoch: u64,
+        tex_srv_epoch: u64,
         refresh_epoch: u64,
         gens: u64,
         tested_depth: usize,
@@ -4161,7 +4278,7 @@ impl DirectReadyCache {
                 return if slot.is_buffer {
                     (slot.epoch == refresh_epoch).then_some(false)
                 } else {
-                    (slot.epoch == list_epoch && slot.tested_depth == tested_depth)
+                    (slot.epoch == tex_srv_epoch && slot.tested_depth == tested_depth)
                         .then_some(slot.depth_hit)
                 };
             }
@@ -4181,7 +4298,7 @@ impl DirectReadyCache {
         is_buffer: bool,
     ) {
         if self.sets.is_empty() {
-            self.sets.resize(Self::SETS, [DirectReadyEntry::default(); 2]);
+            self.sets.resize(Self::SETS, [DirectReadyEntry::default(); 4]);
             self.victims.resize(Self::SETS, 0);
         }
         let idx = Self::set_idx(handle);
@@ -4197,16 +4314,114 @@ impl DirectReadyCache {
             depth_hit,
             is_buffer,
         };
-        if set[0].clear_gen != cg || set[0].handle == handle {
-            set[0] = entry;
-        } else if set[1].clear_gen != cg || set[1].handle == handle {
-            set[1] = entry;
-        } else {
-            let v = (self.victims[idx] & 1) as usize;
-            self.victims[idx] = self.victims[idx].wrapping_add(1);
-            set[v] = entry;
+        for slot in set.iter_mut() {
+            if slot.clear_gen != cg || slot.handle == handle {
+                *slot = entry;
+                return;
+            }
+        }
+        let v = (self.victims[idx] & 3) as usize;
+        self.victims[idx] = self.victims[idx].wrapping_add(1);
+        set[v] = entry;
+    }
+}
+
+/// Zero-allocation per-thread L1 metadata cache (256 sets × 4 ways = 1,024
+/// entries) for already-mirrored direct Texture SRVs (`quick_hit == true`).
+/// Avoids `mirror_words` -> `view_at` -> `View::clone` -> `placed_texture` ->
+/// `host_copy` locks on the first read of a texture in each command list.
+#[derive(Clone, Copy, Default)]
+struct DirectTexMetaEntry {
+    words: [u32; 3],
+    gens: u64,
+    kept_raw: usize,
+    resource: usize,
+    first_mip: u32,
+    title_written: bool,
+}
+
+struct DirectTexMetaL1 {
+    sets: Vec<[DirectTexMetaEntry; 4]>,
+    victims: Vec<u8>,
+}
+
+impl DirectTexMetaL1 {
+    const SETS: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            sets: Vec::new(),
+            victims: Vec::new(),
         }
     }
+
+    #[inline]
+    fn set_idx(words: [u32; 3]) -> usize {
+        let key = (u64::from(words[2]) << 32) | u64::from(words[1]);
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h ^ (h >> 24)) as usize) & (Self::SETS - 1)
+    }
+
+    #[inline]
+    fn lookup(&self, words: [u32; 3], gens: u64) -> Option<DirectTexMetaEntry> {
+        let set = self.sets.get(Self::set_idx(words))?;
+        for &e in set {
+            if e.resource != 0 && e.words == words && e.gens == gens {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, entry: DirectTexMetaEntry) {
+        if self.sets.is_empty() {
+            self.sets.resize(Self::SETS, [DirectTexMetaEntry::default(); 4]);
+            self.victims.resize(Self::SETS, 0);
+        }
+        let idx = Self::set_idx(entry.words);
+        let set = &mut self.sets[idx];
+        for slot in set.iter_mut() {
+            if slot.resource == 0 || slot.words == entry.words || slot.gens != entry.gens {
+                *slot = entry;
+                return;
+            }
+        }
+        let v = (self.victims[idx] & 3) as usize;
+        self.victims[idx] = self.victims[idx].wrapping_add(1);
+        set[v] = entry;
+    }
+}
+
+thread_local! {
+    static DIRECT_TEX_META_L1: std::cell::RefCell<DirectTexMetaL1> =
+        std::cell::RefCell::new(DirectTexMetaL1::new());
+}
+
+#[inline]
+fn direct_tex_meta_lookup(words: [u32; 3], gens: u64) -> Option<DirectTexMetaEntry> {
+    DIRECT_TEX_META_L1.with(|cell| cell.borrow().lookup(words, gens))
+}
+
+#[inline]
+fn direct_tex_meta_insert(
+    words: [u32; 3],
+    gens: u64,
+    kept_raw: usize,
+    resource: usize,
+    title_written: bool,
+    first_mip: u32,
+) {
+    DIRECT_TEX_META_L1.with(|cell| {
+        cell.borrow_mut().insert(DirectTexMetaEntry {
+            words,
+            gens,
+            kept_raw,
+            resource,
+            first_mip,
+            title_written,
+        });
+    });
 }
 
 /// Lock-free per-recording 256-slot cache of read-only Buffer SRV ranges
@@ -4301,13 +4516,17 @@ pub(super) struct DirectBatchCtx {
     pub(super) dedup_enabled: bool,
     pub(super) gens: u64,
     pub(super) frame: u64,
-    pub(super) list_epoch: u64,
+    pub(super) tex_srv_epoch: u64,
     pub(super) refresh_epoch: u64,
+    pub(super) xray: bool,
+    pub(super) xray_ns: [u64; 8],
+    pub(super) xray_cnt: [u64; 8],
+    pub(super) xray_why: [u64; 4],
 }
 
 impl DirectBatchCtx {
     #[inline]
-    pub(super) fn new(list: &HostList, raw_cbv: bool, virtual_cbv: bool) -> Self {
+    pub(super) fn new(list: &HostList, raw_cbv: bool, virtual_cbv: bool, xray: bool) -> Self {
         static DIRECT_DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let dedup_enabled = *DIRECT_DEDUP.get_or_init(|| {
             std::env::var_os("VICTORY_DIRECT_EPOCH_DEDUP").is_none_or(|v| v != "0")
@@ -4318,8 +4537,20 @@ impl DirectBatchCtx {
             dedup_enabled,
             gens: if dedup_enabled { view_validity_token() } else { 0 },
             frame: crate::frame::current(),
-            list_epoch: list.epoch(),
+            tex_srv_epoch: list.tex_srv_epoch(),
             refresh_epoch: list.refresh_epoch(),
+            xray,
+            xray_ns: [0; 8],
+            xray_cnt: [0; 8],
+            xray_why: [0; 4],
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_xray(&mut self, bucket: usize, t0: Option<std::time::Instant>) {
+        if let Some(t0) = t0 {
+            self.xray_ns[bucket] += t0.elapsed().as_nanos() as u64;
+            self.xray_cnt[bucket] += 1;
         }
     }
 }

@@ -2123,10 +2123,18 @@ impl HostHeap {
     /// resource pointer `raw` (`0` for `None`), allowing [`SharedViewPool`] and
     /// [`ThreadViewL1`] hits to skip COM `AddRef`/`Release` and slot locking.
     #[inline]
-    fn slot_kept_matches(&self, index: u32, raw: usize) -> bool {
+    pub(crate) fn slot_kept_matches(&self, index: u32, raw: usize) -> bool {
         self.kept_raw
             .get(index as usize)
             .is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire) == raw)
+    }
+
+    /// Lock-free read of the raw COM resource pointer currently retained by slot `index`.
+    #[inline]
+    pub(crate) fn slot_kept_raw(&self, index: u32) -> usize {
+        self.kept_raw
+            .get(index as usize)
+            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// As [`HostHeap::replace_kept`], taking a borrowed reference so matching

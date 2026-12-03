@@ -10,6 +10,14 @@ pub(crate) static TABLES_SPLIT_CNT: [AtomicU64; 6] = [const { AtomicU64::new(0) 
 pub(crate) static MISS_LOOP_SPLIT_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(crate) static MISS_LOOP_SPLIT_CNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Fine-grained X-ray inside `table_entry_in_heap()` (`VICTORY_XRAY_THIN=1` only):
+/// `[0]=ready_hit, [1]=cbv, [2]=l1_hit, [3]=mirror_buf_srv, [4]=mirror_tex_srv, [5]=mirror_uav, [6]=mirror_other, [7]=mirror_none`.
+pub(crate) static DIRECT_SPLIT_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub(crate) static DIRECT_SPLIT_CNT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Why non-`ready_hit` direct entries fell through (`VICTORY_XRAY_THIN=1` only):
+/// `[0]=non_dedup, [1]=quick_miss, [2]=ready_miss, [3]=mirror_quick_hit`.
+pub(crate) static DIRECT_MISS_WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// Snapshot fallback logical slot buckets (`last_idx >= host.count()`):
 /// `[0]=<960k (shrink-DYNAMIC candidate), [1]=960k..1M, [2]=>=1M (past NV cap), [3]=max_idx`.
 static OVERFLOW_SLOTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -202,7 +210,7 @@ impl State {
         if !plan.direct.is_empty() {
             let t0 = xray.then(std::time::Instant::now);
             let mut direct_ran = 0u64;
-            let mut direct_ctx = DirectBatchCtx::new(list, raw_cbv, virtual_cbv);
+            let mut direct_ctx = DirectBatchCtx::new(list, raw_cbv, virtual_cbv, xray);
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
                 if !selected_slot(&fresh, group.slot) {
@@ -242,6 +250,17 @@ impl State {
             {
                 local_ns[0] += t0.elapsed().as_nanos() as u64;
                 local_cnt[0] += direct_ran;
+                for i in 0..8 {
+                    if direct_ctx.xray_cnt[i] > 0 {
+                        DIRECT_SPLIT_NS[i].fetch_add(direct_ctx.xray_ns[i], Ordering::Relaxed);
+                        DIRECT_SPLIT_CNT[i].fetch_add(direct_ctx.xray_cnt[i], Ordering::Relaxed);
+                    }
+                }
+                for i in 0..4 {
+                    if direct_ctx.xray_why[i] > 0 {
+                        DIRECT_MISS_WHY[i].fetch_add(direct_ctx.xray_why[i], Ordering::Relaxed);
+                    }
+                }
             }
         }
         let mut made = Few::default();
@@ -346,7 +365,7 @@ impl State {
                 // tables remain valid across `list.epoch()` bumps until
                 // `list.refresh_epoch()` advances.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
-                let ready_depth = if once && known.epoch == list.epoch() {
+                let ready_depth = if once && known.epoch == list.tex_srv_epoch() {
                     known.ready.iter().find(|(r, _)| *r == reader).map(|&(_, d)| d)
                 } else if once
                     && known.readonly_buf_only
@@ -421,9 +440,9 @@ impl State {
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                 if once {
-                    // (The epoch as it is now: what this changed itself it
+                    // (The tex_srv_epoch as it is now: what this changed itself it
                     // need not do again.)
-                    let epoch = list.epoch();
+                    let epoch = list.tex_srv_epoch();
                     let stale = if known.readonly_buf_only {
                         known.refresh_epoch != refresh_epoch
                     } else {
@@ -499,7 +518,7 @@ impl State {
             let batch = &mut active_batch
                 .get_or_insert_with(|| (host, crate::descriptor::host::TableBatch::take()))
                 .1;
-            let mut list_epoch = list.epoch();
+            let mut tex_srv_epoch = list.tex_srv_epoch();
             let heap_ptr = std::ptr::from_ref(heap) as usize;
             thread_local! {
                 static CBV_DEFERS: std::cell::Cell<Vec<(usize, usize, usize, (usize, u32))>> =
@@ -655,7 +674,7 @@ impl State {
                                     if !l.texture {
                                         l.ready.0 != refresh_epoch
                                     } else {
-                                        !(l.ready.0 == list_epoch && l.ready.1 == tested.0)
+                                        !(l.ready.0 == tex_srv_epoch && l.ready.1 == tested.0)
                                     }
                                 } else {
                                     true
@@ -678,7 +697,7 @@ impl State {
                                 && if !listed.texture {
                                     listed.ready.0 == refresh_epoch
                                 } else {
-                                    listed.ready.0 == list_epoch && listed.ready.1 == tested.0
+                                    listed.ready.0 == tex_srv_epoch && listed.ready.1 == tested.0
                                 };
                             if already_ready {
                                 if listed.texture && listed.ready.2 {
@@ -689,7 +708,7 @@ impl State {
                                 let _ = crate::residency::take_staging_deferred();
                                 TESTED_DEPTH.set((tested.0, false));
                                 readable_fast_cached(list, kind, &info, &mut self.buf_refreshed, refresh_epoch);
-                                list_epoch = list.epoch();
+                                tex_srv_epoch = list.tex_srv_epoch();
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                 let deferred = crate::residency::take_staging_deferred();
@@ -698,7 +717,7 @@ impl State {
                                     listed.ready = if !listed.texture {
                                         (refresh_epoch, 0, false)
                                     } else {
-                                        (list_epoch, tested.0, depth)
+                                        (tex_srv_epoch, tested.0, depth)
                                     };
                                 }
                                 fresh_slots[k as usize] = Some((listed.kind, info));
@@ -790,7 +809,7 @@ impl State {
             let once = ready_once() && selected.is_empty() && !group.has_uav;
             let readonly_buf_only = !group.has_uav && !has_texture;
             let (init_epoch, init_ready) = if once && !any_staging_deferred {
-                (list.epoch(), vec![(reader, miss_depth)])
+                (list.tex_srv_epoch(), vec![(reader, miss_depth)])
             } else {
                 (0, Vec::new())
             };
