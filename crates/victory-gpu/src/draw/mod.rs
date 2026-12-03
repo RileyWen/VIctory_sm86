@@ -1002,11 +1002,15 @@ impl State {
         list: Option<&HostList>,
     ) -> u32 {
         use victory_shader::emit::{
-            TAG_BASE_MASK, TAG_ELEM_SHIFT, USER_FLIGHT_STAMP, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
-            USER_ROOT_TAG_BASE, USER_ROOT_TAG_OFF, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            TAG_BASE_MASK, TAG_ELEM_SHIFT, USER_BUF_BASE, USER_FLIGHT_STAMP, USER_MEMORY_BASE,
+            USER_ROOT_ADDRESS, USER_ROOT_TAG_BASE, USER_ROOT_TAG_OFF, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS,
         };
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == USER_BUF_BASE {
+            return self.heap_vbuf_base();
         }
         if kind == USER_FLIGHT_STAMP {
             return list.map_or(0, HostList::write_tag_stamp);
@@ -1643,6 +1647,28 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_V_HEAP {
+                        match self.heap_v_heap(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => {
+                                if !root_cache_on
+                                    || !self.root_cache[kind_idx]
+                                        .check_scalar(param, CachedRoot::Srv(gpu))
+                                {
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
+                                }
+                            }
+                            None => once!("a shader reads SLOT_V_HEAP without a virtual CBV view heap set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2099,6 +2125,38 @@ impl State {
             list.keep(buffer);
         }
         Some(gpu)
+    }
+
+    /// Binds and pins the view heap's per-slot virtual CBV descriptor table
+    /// (`SLOT_V_HEAP`, `VICTORY_VIRTUAL_CBV=1`).
+    fn heap_v_heap(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.v_heap_gpu()?;
+        if list.first_use(gpu as usize | 4)
+            && let Some(buffer) = host.v_heap_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// Starting view-heap slot of the active view heap's persistent Raw SRV run
+    /// (`USER_BUF_BASE`).
+    #[inline]
+    fn heap_vbuf_base(&self) -> u32 {
+        self.heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+            .and_then(|h| h.host())
+            .map_or(0, |host| host.vbuf_base())
     }
 
 
@@ -2938,6 +2996,65 @@ impl State {
         } else {
             (0, (0, false))
         };
+        if ctx.virtual_cbv {
+            let cbv = crate::descriptor::constant_from_words(words).or_else(|| {
+                if declared_kind == Some(ResourceType::Cbv)
+                    && crate::descriptor::is_view_record(words)
+                {
+                    match crate::descriptor::view_from_words(words) {
+                        Some(crate::descriptor::View::Constant(a, s)) => Some((a, s)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            if let Some((address, size)) = cbv {
+                if let Some((shadow, offset, bytes)) =
+                    crate::descriptor::host::resolve_virtual_cbv(address, size)
+                    && host.mirror_virtual_cbv(index, words, &shadow, offset, bytes)
+                {
+                    if !self.buf_refreshed.hit_or_insert(
+                        std::sync::Arc::as_ptr(&shadow) as usize,
+                        address,
+                        bytes,
+                        refresh_epoch,
+                    ) {
+                        shadow.refresh(list, address, bytes);
+                    }
+                    host.slot_tabled_in(index, ctx.frame);
+                    if dedup {
+                        self.direct_ready
+                            .insert(handle, words, refresh_epoch, gens, 0, false, true);
+                    }
+                    return;
+                }
+                if size == 0 {
+                    host.write_vcbv_null(index);
+                    host.slot_tabled_in(index, ctx.frame);
+                    return;
+                }
+                if let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size))
+                    && let Some((copy_slot, local_off, clamped)) =
+                        host.vbuf_slot_for_resource(&buffer, gpu - base_gpu, u64::from(size))
+                {
+                    list.defer_fill(to, address as *const u8, size as usize);
+                    host.write_vcbv(index, copy_slot, local_off, clamped);
+                    crate::descriptor::host::VCBV_STATS[1].fetch_add(1, Ordering::Relaxed);
+                    host.slot_tabled_in(index, ctx.frame);
+                    return;
+                }
+                host.write_vcbv_null(index);
+                host.slot_tabled_in(index, ctx.frame);
+                return;
+            } else if declared_kind == Some(ResourceType::Cbv)
+                && !crate::descriptor::is_view_record(words)
+            {
+                host.write_vcbv_null(index);
+                host.slot_tabled_in(index, ctx.frame);
+                return;
+            }
+        }
         if raw_cbv
             && let Some((address, size)) = crate::descriptor::constant_from_words(words)
         {
@@ -4180,6 +4297,7 @@ pub(super) fn view_validity_token() -> u64 {
 /// loads per entry.
 pub(super) struct DirectBatchCtx {
     pub(super) raw_cbv: bool,
+    pub(super) virtual_cbv: bool,
     pub(super) dedup_enabled: bool,
     pub(super) gens: u64,
     pub(super) frame: u64,
@@ -4189,13 +4307,14 @@ pub(super) struct DirectBatchCtx {
 
 impl DirectBatchCtx {
     #[inline]
-    pub(super) fn new(list: &HostList, raw_cbv: bool) -> Self {
+    pub(super) fn new(list: &HostList, raw_cbv: bool, virtual_cbv: bool) -> Self {
         static DIRECT_DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let dedup_enabled = *DIRECT_DEDUP.get_or_init(|| {
             std::env::var_os("VICTORY_DIRECT_EPOCH_DEDUP").is_none_or(|v| v != "0")
         });
         Self {
             raw_cbv,
+            virtual_cbv,
             dedup_enabled,
             gens: if dedup_enabled { view_validity_token() } else { 0 },
             frame: crate::frame::current(),

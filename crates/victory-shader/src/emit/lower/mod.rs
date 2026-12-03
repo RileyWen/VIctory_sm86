@@ -310,6 +310,9 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// Virtual table CBV descriptors `(buf_handle, base_off, byte_len)` cached
+    /// per `(dxil_block, load_site, first_dword)` for `VICTORY_VIRTUAL_CBV=1`.
+    vcbv_cache: HashMap<(usize, Site, u8), (V, V, V)>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -2219,6 +2222,7 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            vcbv_cache: HashMap::new(),
             strides: HashMap::new(),
             tag_bases: HashMap::new(),
             root_tag_bases: HashMap::new(),

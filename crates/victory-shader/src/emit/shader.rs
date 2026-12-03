@@ -118,12 +118,20 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 ///   `view_offset_bytes` for a direct root UAV at root parameter `slot`.
 pub const SLOT_DIRTY_TAGS: u8 = 251;
 pub const SLOT_TAG_BASES: u8 = 250;
+/// Root SRV holding per-view-heap-slot virtual buffer/CBV descriptors
+/// (`[copy_slot, base_byte_offset, byte_len, flags]`, 16 bytes per slot) for
+/// `VICTORY_VIRTUAL_CBV=1`.
+pub const SLOT_V_HEAP: u8 = 249;
 pub const DIRTY_TAGS_COUNT: u32 = 1 << 16;
 pub const TAG_BASE_MASK: u32 = 0x00FF_FFFF;
 pub const TAG_ELEM_SHIFT: u32 = 24;
 pub const USER_FLIGHT_STAMP: u32 = 0x107;
 pub const USER_ROOT_TAG_BASE: u32 = 0x108;
 pub const USER_ROOT_TAG_OFF: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host computes: starting
+/// view-heap slot of the persistent whole-buffer Raw SRV run (`+0` is a null
+/// Raw SRV, `+1..` hold persistent buffer SRVs indexed by [`SLOT_V_HEAP`]).
+pub const USER_BUF_BASE: u32 = 0x10A;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -261,6 +269,7 @@ pub(crate) struct Shader {
     /// Of those, the program's own (the first ones; ours follow).
     pub title_lds_dwords: u32,
     lds: Option<V>,
+    res_ret_i32: Option<Ty>,
     main: V,
     pub entry: usize,
 }
@@ -315,9 +324,23 @@ impl Shader {
             lds_dwords: 0,
             title_lds_dwords: 0,
             lds: None,
+            res_ret_i32: None,
             main,
             entry,
         }
+    }
+
+    /// Lazily defines `dx.types.ResRet.i32` (`{ i32, i32, i32, i32, i32 }`) for
+    /// `dx.op.rawBufferLoad.i32` so shaders that do not emit integer raw loads
+    /// keep bit-for-bit identical type tables.
+    pub fn res_ret_i32(&mut self) -> Ty {
+        if let Some(t) = self.res_ret_i32 {
+            return t;
+        }
+        let i = self.t.i32;
+        let t = self.m.named_struct("dx.types.ResRet.i32", vec![i, i, i, i, i]);
+        self.res_ret_i32 = Some(t);
+        t
     }
 
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
@@ -420,7 +443,10 @@ impl Shader {
             &[bind, r, f],
         );
         let h = self.annotate(block, h, 11, 0);
-        if matches!(slot, SLOT_TAG_BASES | SLOT_STRIDES | SLOT_TABLE_STRIDES) {
+        if matches!(
+            slot,
+            SLOT_TAG_BASES | SLOT_STRIDES | SLOT_TABLE_STRIDES | SLOT_V_HEAP
+        ) {
             self.m.mark_pure_handle(h);
         }
         self.flags |= flags::RAW_BUFFERS;

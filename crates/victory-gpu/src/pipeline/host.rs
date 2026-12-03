@@ -544,6 +544,7 @@ impl HostPipeline {
         // graphics pipeline so we consume at most 4 root-signature dwords total.
         let mut shared_dirty_tags_param: Option<u32> = None;
         let mut shared_tag_bases_param: Option<u32> = None;
+        let mut shared_v_heap_param: Option<u32> = None;
         let mut pending_samplers: Vec<(usize, D3D12_SHADER_VISIBILITY)> = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
@@ -600,6 +601,7 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
                             || slot == victory_shader::emit::SLOT_TAG_BASES
+                            || slot == victory_shader::emit::SLOT_V_HEAP
                     };
                     if uav && slot == victory_shader::emit::SLOT_DIRTY_TAGS {
                         if let Some(p) = shared_dirty_tags_param {
@@ -632,6 +634,30 @@ impl HostPipeline {
                         }
                         let p = params.len() as u32;
                         shared_tag_bases_param = Some(p);
+                        out.push((slot, p));
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: kind,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: u32::from(slot),
+                                    RegisterSpace: ROOT_CBV_SPACE,
+                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                },
+                            },
+                            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                        });
+                        continue;
+                    }
+                    if !uav
+                        && kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                        && slot == victory_shader::emit::SLOT_V_HEAP
+                    {
+                        if let Some(p) = shared_v_heap_param {
+                            out.push((slot, p));
+                            continue;
+                        }
+                        let p = params.len() as u32;
+                        shared_v_heap_param = Some(p);
                         out.push((slot, p));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: kind,

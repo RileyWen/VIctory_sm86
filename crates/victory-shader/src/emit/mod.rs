@@ -125,10 +125,10 @@ pub use rect::rect_list_gs;
 pub use shader::{
     DIRTY_TAGS_COUNT, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_DIRTY_TAGS, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES,
-    SLOT_TAG_BASES, TAG_BASE_MASK, TAG_ELEM_SHIFT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
-    USER_FLIGHT_STAMP, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_TAG_BASE, USER_ROOT_TAG_OFF,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views,
-    set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_TAG_BASES, SLOT_V_HEAP, TAG_BASE_MASK, TAG_ELEM_SHIFT, USER_BUF_BASE, USER_DATA_SPACE,
+    USER_DISPATCH_THREADS_X, USER_FLIGHT_STAMP, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
+    USER_ROOT_TAG_BASE, USER_ROOT_TAG_OFF, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER,
+    VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -385,17 +385,49 @@ pub fn fast_float() -> u32 {
 #[cfg(test)]
 thread_local! {
     static TEST_TABLE_CBV_RAW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_VIRTUAL_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether descriptor-table CBVs (`RootType::Table`, `ResourceType::Cbv`)
+/// resolve their backing buffer and byte offset on the GPU via
+/// [`SLOT_V_HEAP`] + persistent whole-buffer Raw SRVs at [`USER_BUF_BASE`],
+/// eliminating per-draw `CreateShaderResourceView` and `made` locking.
+/// Opt-in via `VICTORY_VIRTUAL_CBV=1` (implies [`table_cbv_raw`]).
+pub fn virtual_cbv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VIRTUAL_CBV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIRTUAL_CBV").is_some_and(|v| v == "1"))
+}
+
+/// Runs `f` with [`virtual_cbv`] forced to `on` on this thread (unit tests).
+#[cfg(test)]
+pub fn with_virtual_cbv<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_VIRTUAL_CBV.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_VIRTUAL_CBV.replace(Some(on)));
+    f()
 }
 
 /// Whether constant buffers accessed through descriptor tables (`RootType::Table`)
 /// lower to raw `ByteAddressBuffer` loads (`rawBufferLoad.f32`) instead of
 /// `cbufferLoadLegacy.i32`. Removes D3D12's 256-byte CBV alignment constraint so
 /// table CBVs can live directly in the persistent mirrored descriptor heap.
-/// Opt-in via `VICTORY_TABLE_CBV_RAW=1` (root CBVs keep `cbufferLoadLegacy`).
+/// Opt-in via `VICTORY_TABLE_CBV_RAW=1` (also implied by `VICTORY_VIRTUAL_CBV=1`;
+/// root CBVs keep `cbufferLoadLegacy`).
 pub fn table_cbv_raw() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_TABLE_CBV_RAW.get() {
         return on;
+    }
+    if virtual_cbv() {
+        return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_CBV_RAW").is_some_and(|v| v == "1"))

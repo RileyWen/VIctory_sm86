@@ -112,6 +112,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_WRITE_TAG=1");
             bytes.push(0);
         }
+        if victory_shader::emit::virtual_cbv() {
+            tracing::info!(
+                "VICTORY_VIRTUAL_CBV=1: descriptor-table constant buffers resolve via SLOT_V_HEAP + USER_BUF_BASE persistent Raw SRVs"
+            );
+            bytes.extend_from_slice(b"VICTORY_VIRTUAL_CBV=1");
+            bytes.push(0);
+        }
         if victory_shader::emit::table_cbv_raw() {
             tracing::info!(
                 "VICTORY_TABLE_CBV_RAW=1: descriptor-table constant buffers lower to raw ByteAddressBuffer loads"

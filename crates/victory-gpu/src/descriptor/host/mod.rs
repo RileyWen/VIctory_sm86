@@ -69,9 +69,86 @@ use view_make::*;
 pub(crate) use view_meta::{describe_slots, shown_bytes, slot_story};
 pub(crate) use view_meta::{
     OBJECT_TEXTURE_SLOTS, PLACED_TEXTURE_SLOTS, REFUSED_VIEWS, buffer_copy, buffer_range,
-    device_removed, near_heaps, raw_view_counts, resolve_raw_cbv, view_address,
+    device_removed, near_heaps, raw_view_counts, resolve_raw_cbv, resolve_virtual_cbv, view_address,
 };
 use view_meta::*;
+
+/// Number of persistent whole-buffer Raw SRV slots (`1..=VBUF_SLOTS`) reserved
+/// per shader-visible view heap under `VICTORY_VIRTUAL_CBV=1` (slot `0` is a
+/// hardware-null Raw SRV).
+const VBUF_SLOTS: u32 = 4095;
+
+/// Diagnostic counters for `VICTORY_VIRTUAL_CBV=1`:
+/// `[0]=direct_writes, [1]=direct_scratch, [2]=miss_writes, [3]=miss_scratch, [4]=vbuf_created, [5]=vbuf_reclaimed`.
+pub(crate) static VCBV_STATS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+struct VBufEntry {
+    resource: ID3D12Resource,
+    stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    last_frame: u64,
+    key: (usize, u32),
+}
+
+struct VBufPool {
+    base: u32,
+    by_key: std::collections::HashMap<
+        (usize, u32),
+        u32,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    entries: Vec<Option<VBufEntry>>,
+    free: Vec<u32>,
+    next: u32,
+}
+
+impl VBufPool {
+    fn new(base: u32) -> Self {
+        Self {
+            base,
+            by_key: std::collections::HashMap::with_hasher(
+                std::hash::BuildHasherDefault::default(),
+            ),
+            entries: (0..=VBUF_SLOTS).map(|_| None).collect(),
+            free: Vec::new(),
+            next: 1,
+        }
+    }
+
+    fn reclaim_stale(&mut self, frame: u64) {
+        let mut reclaimed = 0u64;
+        for slot in 1..=VBUF_SLOTS {
+            let dead = self.entries[slot as usize].as_ref().is_some_and(|e| {
+                e.stale
+                    .as_ref()
+                    .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+                    && e.last_frame.saturating_add(8) < frame
+            });
+            if dead && let Some(entry) = self.entries[slot as usize].take() {
+                self.by_key.remove(&entry.key);
+                crate::host::retire_resource(entry.resource);
+                self.free.push(slot);
+                reclaimed += 1;
+            }
+        }
+        if reclaimed > 0 {
+            VCBV_STATS[5].fetch_add(reclaimed, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn alloc_slot(&mut self, frame: u64) -> Option<u32> {
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        if self.next <= VBUF_SLOTS {
+            let slot = self.next;
+            self.next += 1;
+            return Some(slot);
+        }
+        self.reclaim_stale(frame);
+        self.free.pop()
+    }
+}
 
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
@@ -159,6 +236,16 @@ pub(crate) struct HostHeap {
     /// slot to its `Shadow`'s `DIRTY_TAGS` base piece index and 64 KiB-skewed
     /// view start offset (`None` when write-tagging is off).
     tag_bases: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps with `VICTORY_VIRTUAL_CBV=1`: per-slot 16-byte virtual CBV
+    /// descriptor (`[copy_slot, base_byte_off, byte_len, flags]`) bound as
+    /// `SLOT_V_HEAP` (`(buffer, gpu, mapped_ptr, slot_cap)`).
+    v_heap: Option<(ID3D12Resource, u64, usize, u32)>,
+    /// Starting host view-heap slot of the persistent whole-buffer Raw SRV run
+    /// (`USER_BUF_BASE`) for `VICTORY_VIRTUAL_CBV=1` (0 when inactive).
+    vbuf_base: u32,
+    /// Persistent whole-buffer Raw SRV registry (`1..=VBUF_SLOTS`) backing
+    /// `SLOT_V_HEAP` (`None` when virtual CBV is off or heap is too small).
+    vbufs: Option<Mutex<VBufPool>>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -409,7 +496,7 @@ impl HostHeap {
             })
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
-        let h = HostHeap {
+        let mut h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -438,6 +525,9 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             tag_bases,
+            v_heap: None,
+            vbuf_base: 0,
+            vbufs: None,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
@@ -469,6 +559,53 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if !sampler && victory_shader::emit::virtual_cbv() && extra > VBUF_SLOTS + 1 {
+            let slot_cap = count + extra;
+            let bytes = u64::from(slot_cap) * 16;
+            if let Some(base) = h.dynamic(VBUF_SLOTS + 1)
+                && let Some((buffer, data)) = host.upload_buffer(bytes)
+            {
+                // SAFETY: freshly allocated upload buffer of `bytes` bytes; live resource.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || "virtual CBV heap table (SLOT_V_HEAP)".to_owned());
+                // Slot `base + 0` is the hardware-null Raw SRV read when `copy_slot == 0`.
+                let null_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 1,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: `h.cpu(base)` is a valid slot inside our shader-visible heap;
+                // D3D12 permits a null resource with a valid buffer SRV description.
+                unsafe {
+                    host.device.CreateShaderResourceView(
+                        None::<&ID3D12Resource>,
+                        Some(&null_desc),
+                        h.cpu(base),
+                    );
+                }
+                tracing::info!(
+                    slot_cap,
+                    vbuf_base = base,
+                    vbuf_slots = VBUF_SLOTS,
+                    "VICTORY_VIRTUAL_CBV=1: initialized SLOT_V_HEAP ({} MiB) and USER_BUF_BASE={base}",
+                    bytes >> 20
+                );
+                h.v_heap = Some((buffer, gpu, data as usize, slot_cap));
+                h.vbuf_base = base;
+                h.vbufs = Some(Mutex::new(VBufPool::new(base)));
+            }
+        }
         Some(h)
     }
 
@@ -570,6 +707,198 @@ impl HostHeap {
     /// The per-slot write-tag base buffer, for a list to hold.
     pub(crate) fn tag_bases_buffer(&self) -> Option<&ID3D12Resource> {
         self.tag_bases.as_ref().map(|s| &s.0)
+    }
+
+    /// GPU virtual address of the per-slot virtual CBV heap (`SLOT_V_HEAP`).
+    #[inline]
+    pub(crate) fn v_heap_gpu(&self) -> Option<u64> {
+        self.v_heap.as_ref().map(|v| v.1)
+    }
+
+    /// The per-slot virtual CBV heap buffer, for a list to hold.
+    #[inline]
+    pub(crate) fn v_heap_buffer(&self) -> Option<&ID3D12Resource> {
+        self.v_heap.as_ref().map(|v| &v.0)
+    }
+
+    /// Starting view-heap slot of the persistent whole-buffer Raw SRV run
+    /// (`USER_BUF_BASE`), or `0` if `VICTORY_VIRTUAL_CBV` is inactive.
+    #[inline]
+    pub(crate) fn vbuf_base(&self) -> u32 {
+        self.vbuf_base
+    }
+
+    /// Lock-free 16-byte update of `SLOT_V_HEAP[slot]` to `[copy_slot, base_off, byte_len, 0]`.
+    #[inline]
+    pub(crate) fn write_vcbv(&self, slot: u32, copy_slot: u32, base_off: u32, byte_len: u32) {
+        let Some(&(_, _, ptr, cap)) = self.v_heap.as_ref() else {
+            return;
+        };
+        if slot >= cap {
+            return;
+        }
+        // SAFETY: `v_heap` is a persistently mapped upload buffer of `cap * 16` bytes.
+        // Writing offset/len before `copy_slot` keeps entries well-formed.
+        unsafe {
+            let at = (ptr as *mut u32).add(slot as usize * 4);
+            at.add(1).write_volatile(base_off);
+            at.add(2).write_volatile(byte_len);
+            at.add(3).write_volatile(0);
+            at.write_volatile(copy_slot);
+        }
+    }
+
+    /// Clears `SLOT_V_HEAP[slot]` to the null Raw SRV (`copy_slot = 0, byte_len = 0`).
+    #[inline]
+    pub(crate) fn write_vcbv_null(&self, slot: u32) {
+        self.write_vcbv(slot, 0, 0, 0);
+    }
+
+    /// Registers (or looks up) a persistent 2 GiB-windowed Raw SRV in `USER_BUF_BASE`
+    /// for `(resource, chunk)` where `chunk = offset >> 30` (1 GiB step).
+    fn vbuf_slot_register(
+        &self,
+        resource: &ID3D12Resource,
+        width: u64,
+        chunk: u32,
+        stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Option<u32> {
+        use windows::core::Interface;
+        let pool_lock = self.vbufs.as_ref()?;
+        let host = host()?;
+        let key = (Interface::as_raw(resource) as usize, chunk);
+        let frame = crate::frame::current();
+        let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&slot) = pool.by_key.get(&key) {
+            if let Some(entry) = pool.entries[slot as usize].as_mut() {
+                entry.last_frame = frame;
+            }
+            return Some(slot);
+        }
+        let slot = pool.alloc_slot(frame)?;
+        let chunk_base = u64::from(chunk) << 30;
+        let window_bytes = width.saturating_sub(chunk_base).min(2u64 << 30);
+        let num_elements = (window_bytes / 4).clamp(1, ((2u64 << 30) / 4) as u64) as u32;
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: chunk_base / 4,
+                    NumElements: num_elements,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: `pool.base + slot` is reserved exclusively for `VBufPool` in this
+        // shader-visible heap; `resource` stays alive in `pool.entries[slot]`.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(resource, Some(&desc), self.cpu(pool.base + slot));
+        }
+        pool.entries[slot as usize] = Some(VBufEntry {
+            resource: resource.clone(),
+            stale,
+            last_frame: frame,
+            key,
+        });
+        pool.by_key.insert(key, slot);
+        VCBV_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(slot)
+    }
+
+    /// Resolves `(copy_slot, local_byte_off, clamped_byte_len)` for a virtual CBV
+    /// backed by `shadow`. O(1) lock-free fast-path via `shadow.vbuf_slot` for
+    /// chunk 0 (`offset < 1 GiB`).
+    #[inline]
+    pub(crate) fn vbuf_slot_for_shadow(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        offset: u64,
+        bytes: u64,
+    ) -> Option<(u32, u32, u32)> {
+        let width = shadow.width();
+        if offset >= width || self.v_heap.is_none() {
+            return None;
+        }
+        let chunk = (offset >> 30) as u32;
+        let chunk_base = u64::from(chunk) << 30;
+        let local_off = (offset - chunk_base) as u32;
+        let avail = width.saturating_sub(offset);
+        let clamped = bytes.min(avail).min(u64::from(u32::MAX)) as u32;
+        if chunk == 0 && self.id <= u64::from(u32::MAX) {
+            let packed = shadow.vbuf_slot.load(std::sync::atomic::Ordering::Acquire);
+            if (packed >> 32) == self.id {
+                let slot = packed as u32;
+                if slot != 0 {
+                    return Some((slot, local_off, clamped));
+                }
+            }
+        }
+        let slot =
+            self.vbuf_slot_register(&shadow.buffer, width, chunk, Some(shadow.stale.clone()))?;
+        if chunk == 0 && self.id <= u64::from(u32::MAX) {
+            shadow.vbuf_slot.store(
+                (self.id << 32) | u64::from(slot),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        Some((slot, local_off, clamped))
+    }
+
+    /// Resolves `(copy_slot, local_byte_off, clamped_byte_len)` for a raw
+    /// `ID3D12Resource` (used for scratch / unbacked CBV fallbacks without
+    /// calling per-draw `CreateShaderResourceView`).
+    pub(crate) fn vbuf_slot_for_resource(
+        &self,
+        resource: &ID3D12Resource,
+        offset: u64,
+        bytes: u64,
+    ) -> Option<(u32, u32, u32)> {
+        if self.v_heap.is_none() {
+            return None;
+        }
+        // SAFETY: live D3D12 buffer resource.
+        let width = unsafe { resource.GetDesc() }.Width;
+        if offset >= width {
+            return None;
+        }
+        let chunk = (offset >> 30) as u32;
+        let chunk_base = u64::from(chunk) << 30;
+        let local_off = (offset - chunk_base) as u32;
+        let avail = width.saturating_sub(offset);
+        let clamped = bytes.min(avail).min(u64::from(u32::MAX)) as u32;
+        let slot = self.vbuf_slot_register(resource, width, chunk, None)?;
+        Some((slot, local_off, clamped))
+    }
+
+    /// Lock-free virtual CBV mirror for direct table slot `index`
+    /// (`VICTORY_VIRTUAL_CBV=1`): writes `[copy_slot, local_off, clamped, 0]`
+    /// directly into `SLOT_V_HEAP[index]` with zero `CreateShaderResourceView`,
+    /// zero `made` lock, zero `kept` mutex, and zero `CopyDescriptors`.
+    #[inline]
+    pub(crate) fn mirror_virtual_cbv(
+        &self,
+        index: u32,
+        words: [u32; 3],
+        shadow: &crate::shadow::Shadow,
+        offset: u64,
+        bytes: u64,
+    ) -> bool {
+        if self.sampler || index >= self.count {
+            return false;
+        }
+        let Some((copy_slot, local_off, clamped)) = self.vbuf_slot_for_shadow(shadow, offset, bytes)
+        else {
+            return false;
+        };
+        self.write_vcbv(index, copy_slot, local_off, clamped);
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        self.quick_is(index, key);
+        VCBV_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
 

@@ -160,6 +160,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let raw_table_cbv = self.is_raw_table_cbv(src, kind);
+        if self.is_virtual_table_cbv(src, kind) {
+            let vals = self.virtual_cbv_dwords(src, addr, count)?;
+            for (k, x) in vals.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) || raw_table_cbv {
             // The size in a structure's header (its second dword), which a
             // copy of it loops over.
@@ -1251,6 +1258,131 @@ impl<'a> Lower<'a> {
                     .and_then(|a| self.x.native.layout.get(a.param))
                     .is_some_and(|p| p.root == RootType::Table)
             })
+    }
+
+    /// Whether `src` is a descriptor-table CBV whose host descriptor is resolved
+    /// through [`crate::emit::shader::SLOT_V_HEAP`] + persistent whole-buffer Raw
+    /// SRVs at [`crate::emit::shader::USER_BUF_BASE`] (`VICTORY_VIRTUAL_CBV=1`).
+    pub(super) fn is_virtual_table_cbv(&self, src: &Source, used: Option<&UsedResource>) -> bool {
+        crate::emit::virtual_cbv() && self.is_raw_table_cbv(src, used)
+    }
+
+    /// Computes `(host_view_heap_index, per_lane)` for a table-sourced descriptor.
+    fn table_slot_index(&mut self, src: &Source) -> Result<(V, bool), Why> {
+        match src {
+            Source::Loaded { load, first } => {
+                let index = self.heap_index(*load, *first, false)?;
+                let per_lane = self.x.res.waterfall.loads.contains(load);
+                Ok((index, per_lane))
+            }
+            Source::Phi { block, args } => {
+                let phi = self.descriptor_phi(*block, args, false, 8)?;
+                Ok((phi, false))
+            }
+            Source::Select { scc, args } => {
+                let [
+                    Source::Loaded { load: a, first: fa },
+                    Source::Loaded { load: b, first: fb },
+                ] = args[..]
+                else {
+                    return Err("a descriptor chosen by a condition");
+                };
+                let cond = match self.get(*scc)? {
+                    Val::Bit(x) => x,
+                    _ => return Err("SCC without a value"),
+                };
+                let set = self.heap_index(a, fa, false)?;
+                let clear = self.heap_index(b, fb, false)?;
+                Ok((self.s.m.select(self.cur, cond, set, clear), false))
+            }
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                let index = self.lane_heap_index(src, false)?;
+                Ok((index, true))
+            }
+            _ => Err("a non-table virtual CBV descriptor"),
+        }
+    }
+
+    /// Resolves `(buf_handle, base_byte_off, byte_len)` for a virtual table CBV
+    /// by loading `[copy_slot, base_off, byte_len]` from `SLOT_V_HEAP[slot * 16]`
+    /// via `rawBufferLoad.i32` and creating a bounded Raw SRV heap handle at
+    /// `USER_BUF_BASE + copy_slot` (where `copy_slot == 0` is a null Raw SRV).
+    fn virtual_cbv_descriptor(&mut self, src: &Source) -> Result<(V, V, V), Why> {
+        use crate::emit::shader::{SLOT_V_HEAP, USER_BUF_BASE};
+        if let Source::Loaded { load, first } = src
+            && let Some(&cached) = self.vcbv_cache.get(&(self.cur, *load, *first))
+        {
+            return Ok(cached);
+        }
+        let (mut idx, per_lane) = self.table_slot_index(src)?;
+        let c = self.cur;
+        let lim = crate::emit::view_heap_limit();
+        if lim != 0 {
+            let last = self.s.m.i32(lim);
+            idx = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[idx, last]);
+            self.s.m.tag(idx, Tag::Clamp);
+        }
+        let four = self.s.m.i32(4);
+        let entry_off = self.s.m.bin(c, Bin::Shl, idx, four);
+        let v_heap = self.s.root_srv_handle(SLOT_V_HEAP);
+        let res_ret_i32 = self.s.res_ret_i32();
+        let (u, mask, al) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i8(7),
+            self.s.m.i32(4),
+        );
+        let entry = self.s.op(
+            c,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            res_ret_i32,
+            139,
+            &[v_heap, entry_off, u, mask, al],
+        );
+        let copy_slot = self.s.m.extract(c, entry, 0);
+        let base_off = self.s.m.extract(c, entry, 1);
+        let byte_len = self.s.m.extract(c, entry, 2);
+        let buf_base = self.host_word(RootType::Other(USER_BUF_BASE), 0, 0);
+        let heap_slot = self.s.m.bin(c, Bin::Add, buf_base, copy_slot);
+        let buf_handle = self.s.heap_handle_at(c, heap_slot, false, per_lane, (11, 0), true);
+        let resolved = (buf_handle, base_off, byte_len);
+        if let Source::Loaded { load, first } = src {
+            self.vcbv_cache.insert((self.cur, *load, *first), resolved);
+        }
+        Ok(resolved)
+    }
+
+    /// Loads `count` dwords at byte offset `addr` from virtual table CBV `src`,
+    /// returning `0` for any dword at or beyond the view's `byte_len` (matching
+    /// D3D12 hardware out-of-bounds zeroing on per-view descriptors).
+    pub(super) fn virtual_cbv_dwords(
+        &mut self,
+        src: &Source,
+        addr: V,
+        count: u32,
+    ) -> Result<Vec<V>, Why> {
+        let (buf_handle, base_off, byte_len) = self.virtual_cbv_descriptor(src)?;
+        let c = self.cur;
+        let eff_addr = self.s.m.bin(c, Bin::Add, base_off, addr);
+        let raw = self.raw_dwords(buf_handle, eff_addr, count);
+        let zero = self.s.m.i32(0);
+        let mut out = Vec::with_capacity(raw.len());
+        for (k, val) in raw.into_iter().enumerate() {
+            let (k_off, no_wrap) = if k == 0 {
+                (addr, None)
+            } else {
+                let d = self.s.m.i32(4 * k as u32);
+                let o = self.s.m.bin(c, Bin::Add, addr, d);
+                let ok = self.s.m.cmp(c, pred::IUGE, o, addr);
+                (o, Some(ok))
+            };
+            let mut in_bounds = self.s.m.cmp(c, pred::IULT, k_off, byte_len);
+            if let Some(ok) = no_wrap {
+                in_bounds = self.s.m.bin(c, Bin::And, in_bounds, ok);
+            }
+            out.push(self.s.m.select(c, in_bounds, val, zero));
+        }
+        Ok(out)
     }
 
     /// A handle for the descriptor `src` read at `site`.

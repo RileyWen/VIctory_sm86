@@ -151,6 +151,10 @@ pub(crate) struct Shadow {
     /// this shadow is removed/evicted so only views referencing it are
     /// invalidated without flushing unrelated cached buffers.
     pub(crate) stale: Arc<AtomicBool>,
+    /// Lock-free cached `(host_heap_id << 32) | copy_slot` for chunk 0 of this
+    /// shadow in `HostHeap`'s persistent whole-buffer Raw SRV pool
+    /// (`VICTORY_VIRTUAL_CBV=1`). Zero until registered on a heap.
+    pub(crate) vbuf_slot: AtomicU64,
     /// Phase A X-ray: per-buffer UMA refresh & read-back byte/call counters.
     xray_ref_bytes: AtomicU64,
     xray_ref_cnt: AtomicU64,
@@ -592,6 +596,7 @@ impl Shadow {
             mapped: false,
             place: None,
             stale: Arc::new(AtomicBool::new(false)),
+            vbuf_slot: AtomicU64::new(0),
             xray_ref_bytes: AtomicU64::new(0),
             xray_ref_cnt: AtomicU64::new(0),
             xray_land_fetch_bytes: AtomicU64::new(0),

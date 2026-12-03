@@ -96,6 +96,28 @@ pub(super) fn raw_view_range_width(
     range
 }
 
+/// Resolves the `Shadow`, byte offset, and clamped byte length for a virtual
+/// table CBV (`VICTORY_VIRTUAL_CBV=1`). Unlike [`resolve_raw_cbv`], whole-buffer
+/// Raw SRVs only require 4-byte alignment (no 16-byte `FirstElement` alignment
+/// restriction), eliminating almost all scratch fallbacks.
+#[inline]
+pub(crate) fn resolve_virtual_cbv(
+    address: u64,
+    size: u32,
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    if size == 0 {
+        return None;
+    }
+    let bytes = u64::from(size.min(64 << 10)).next_multiple_of(4);
+    let shadow = crate::shadow::find(address, bytes)?;
+    let shadow = view_home(shadow, address, bytes, (0, true, 0));
+    let offset = shadow.offset_in(address).map(|_| shadow.offset(address))?;
+    if !offset.is_multiple_of(4) {
+        return None;
+    }
+    Some((shadow, offset, bytes))
+}
+
 /// Resolves the `Shadow`, byte offset, and clamped byte length for a raw-CBV
 /// (`View::Constant(address, size)`). Returns `None` if `size == 0`, no shadow
 /// backs the range, or the resolved offset is not 16-byte aligned for a D3D12

@@ -25,6 +25,20 @@ pub(crate) fn overflow_slots_line(frames: f64) {
             "table snapshot overflow slots per frame: <960k={b0:.0}, 960k..1M={b1:.0}, >=1M={b2:.0} (max_idx={max_idx}); dyn_peak={dyn_peak}/{dyn_cap} (pressure={dyn_pressure})"
         );
     }
+    if victory_shader::emit::virtual_cbv() {
+        let s = &crate::descriptor::host::VCBV_STATS;
+        let dw = s[0].swap(0, Ordering::Relaxed) as f64 / frames;
+        let ds = s[1].swap(0, Ordering::Relaxed) as f64 / frames;
+        let mw = s[2].swap(0, Ordering::Relaxed) as f64 / frames;
+        let ms = s[3].swap(0, Ordering::Relaxed) as f64 / frames;
+        let made = s[4].load(Ordering::Relaxed);
+        let recl = s[5].load(Ordering::Relaxed);
+        if dw + ds + mw + ms > 0.0 || made > 0 {
+            tracing::info!(
+                "virtual CBV per frame (VICTORY_VIRTUAL_CBV=1): direct={dw:.0} (scratch={ds:.0}), miss={mw:.0} (scratch={ms:.0}); vbuf_srvs_total={made} (reclaimed={recl})"
+            );
+        }
+    }
 }
 
 /// Shader interface metadata shared by every pipeline variant and draw.
@@ -136,6 +150,7 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let xray = crate::list::thin::xray_thin();
         let raw_cbv = victory_shader::emit::table_cbv_raw();
+        let virtual_cbv = victory_shader::emit::virtual_cbv();
         let refresh_epoch = list.refresh_epoch();
         let mut local_ns = [0u64; 6];
         let mut local_cnt = [0u64; 6];
@@ -187,7 +202,7 @@ impl State {
         if !plan.direct.is_empty() {
             let t0 = xray.then(std::time::Instant::now);
             let mut direct_ran = 0u64;
-            let mut direct_ctx = DirectBatchCtx::new(list, raw_cbv);
+            let mut direct_ctx = DirectBatchCtx::new(list, raw_cbv, virtual_cbv);
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
                 if !selected_slot(&fresh, group.slot) {
@@ -517,7 +532,48 @@ impl State {
                     let t_cbv = xray.then(std::time::Instant::now);
                     cbv_cnt += 1;
                     let mut done_cbv = false;
-                    if raw_cbv {
+                    if virtual_cbv {
+                        if let Some((shadow, offset, bytes)) =
+                            crate::descriptor::host::resolve_virtual_cbv(address, size)
+                            && let Some((copy_slot, local_off, clamped)) =
+                                host.vbuf_slot_for_shadow(&shadow, offset, bytes)
+                        {
+                            host.write_vcbv(index, copy_slot, local_off, clamped);
+                            crate::descriptor::host::VCBV_STATS[2].fetch_add(1, Ordering::Relaxed);
+                            if !self.buf_refreshed.hit_or_insert(
+                                std::sync::Arc::as_ptr(&shadow) as usize,
+                                address,
+                                bytes,
+                                refresh_epoch,
+                            ) {
+                                shadow.refresh(list, address, bytes);
+                            }
+                            fresh_slots[k as usize] = Some((
+                                Some(ResourceType::Cbv),
+                                crate::descriptor::host::ReadableInfo::Buffer {
+                                    shadow,
+                                    address,
+                                    len: bytes,
+                                },
+                            ));
+                            done_cbv = true;
+                        } else if size == 0 {
+                            host.write_vcbv_null(index);
+                            done_cbv = true;
+                        } else if let Some((buffer, base_gpu, gpu, to)) =
+                            list.scratch_held_with_base(u64::from(size))
+                            && let Some((copy_slot, local_off, clamped)) = host
+                                .vbuf_slot_for_resource(&buffer, gpu - base_gpu, u64::from(size))
+                        {
+                            list.defer_fill(to, address as *const u8, size as usize);
+                            host.write_vcbv(index, copy_slot, local_off, clamped);
+                            crate::descriptor::host::VCBV_STATS[3].fetch_add(1, Ordering::Relaxed);
+                            done_cbv = true;
+                        } else {
+                            host.write_vcbv_null(index);
+                            done_cbv = true;
+                        }
+                    } else if raw_cbv {
                         if let Some((shadow, offset, bytes, _)) =
                             crate::descriptor::host::resolve_raw_cbv(address, size)
                             && host.raw_cbv_at_batched(index, &shadow, offset, bytes, batch)
@@ -564,6 +620,9 @@ impl State {
                 if !crate::descriptor::is_view_record(cached_words) {
                     let t_nm = xray.then(std::time::Instant::now);
                     host.make_null_into(index, batch);
+                    if virtual_cbv {
+                        host.write_vcbv_null(index);
+                    }
                     if group.entry(k).is_some() {
                         once!(slot, "a table entry without a view");
                     }

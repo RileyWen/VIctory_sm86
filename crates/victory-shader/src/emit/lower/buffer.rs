@@ -156,7 +156,9 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            let vals = if self.is_raw_table_cbv(src, used) {
+            let vals = if self.is_virtual_table_cbv(src, used) {
+                self.virtual_cbv_dwords(src, byte, count)?
+            } else if self.is_raw_table_cbv(src, used) {
                 let h = self.handle(site, src, false, (11, 0))?;
                 self.raw_dwords(h, byte, count)
             } else {
