@@ -1940,4 +1940,44 @@ mod bake_flip_tests {
         assert_eq!(SharedViewPool::SHARD_BUFFER_SINGLE, SharedViewPool::SHARD_BUFFER_PAIRS * 2);
         assert_eq!(SharedViewPool::SHARD_TEXTURE_SINGLE, SharedViewPool::SHARD_TEXTURE_PAIRS * 2);
     }
+
+    #[test]
+    fn wave4a_virtual_buf_l1_caches_not_buffer_and_respects_gens() {
+        assert_eq!(VirtualBufL1::SETS, 1024);
+        let mut l1 = VirtualBufL1::new();
+        let tex_words = [VIEW_TAG, 42, 7];
+        let null_words = [VIEW_TAG, 43, 7];
+        assert!(l1.lookup(tex_words, 10, 20).is_none());
+
+        l1.insert(tex_words, 10, 20, &VirtualBufSrv::NotBuffer);
+        l1.insert(null_words, 10, 20, &VirtualBufSrv::VirtualNull);
+        assert!(matches!(l1.lookup(tex_words, 10, 20), Some(VirtualBufSrv::NotBuffer)));
+        assert!(matches!(l1.lookup(null_words, 10, 20), Some(VirtualBufSrv::VirtualNull)));
+
+        // Generation changes must invalidate cached entries.
+        assert!(l1.lookup(tex_words, 11, 20).is_none());
+        assert!(l1.lookup(tex_words, 10, 21).is_none());
+
+        // Non-view words and inline CONSTANT records short-circuit to NotBuffer.
+        assert!(matches!(resolve_virtual_buf_srv_words([0, 1, 2]), VirtualBufSrv::NotBuffer));
+        let inline_cbv = [VIEW_TAG, 0x1000, (1u32 << 30) | 1];
+        assert!(crate::descriptor::constant_from_words(inline_cbv).is_some());
+        assert!(matches!(resolve_virtual_buf_srv_words(inline_cbv), VirtualBufSrv::NotBuffer));
+    }
+
+    #[test]
+    fn wave4a_vbuf_pool_dead_only_sweep_never_evicts_live() {
+        let mut pool = VBufPool::new(0, VBUF_SLOTS);
+        let (s1, evicted1) = pool.alloc_slot(1, 1);
+        assert_eq!(s1, Some(1));
+        assert!(!evicted1);
+        // Dead-only sweep must never signal `evicted_live` (no v_quick wipe storm).
+        assert!(!pool.reclaim(1, 200, 0, false, false));
+        // Verify tiered hysteresis watermarks for both pool sizes.
+        for cap in [VBUF_SLOTS, VBUF_SLOTS_SMALL] {
+            let dead_water = (cap as usize / 4).max(1024);
+            let high_water = (cap as usize * 3 / 4).max(2048);
+            assert!(dead_water < high_water && high_water < cap as usize);
+        }
+    }
 }

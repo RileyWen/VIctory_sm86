@@ -148,12 +148,14 @@ impl VBufPool {
         }
     }
 
-    /// Reclaims stale/dropped entries immediately and quarantines idle entries
-    /// (not referenced for `idle_age` frames) so `shadow::exact` / `LOOSE`
-    /// never deadlock on COM refcounts and `VBufPool` never exhausts its slots.
-    /// Returns `true` if any live `Shadow` was quarantined (caller must clear
-    /// `v_quick` and bump `buffer_views_gen`).
-    fn reclaim(&mut self, heap_id: u64, frame: u64, idle_age: u64, force_lru: bool) -> bool {
+    /// Reclaims stale/dropped entries immediately, and when `evict_idle` is true
+    /// quarantines idle entries (not referenced for `idle_age` frames) so
+    /// `shadow::exact` / `LOOSE` never deadlock on COM refcounts and `VBufPool`
+    /// never exhausts its slots.
+    /// Returns `true` only if a live `Shadow` was quarantined (caller must clear
+    /// `v_quick` and bump `buffer_views_gen`). Dead-only sweeps never trigger a
+    /// full-heap `v_quick` invalidation storm.
+    fn reclaim(&mut self, heap_id: u64, frame: u64, idle_age: u64, evict_idle: bool, force_lru: bool) -> bool {
         self.drain_quarantine(frame);
         let mut reclaimed = 0u64;
         let mut evicted_live = false;
@@ -178,16 +180,28 @@ impl VBufPool {
             };
             if is_dead && eff_last.saturating_add(8) < frame {
                 if let Some(entry) = self.entries[slot as usize].take() {
+                    if let Some(Some(sh)) = &shadow_ref
+                        && entry.key.1 == 0
+                        && heap_id <= u64::from(u32::MAX)
+                    {
+                        let expected = (heap_id << 32) | u64::from(slot);
+                        let _ = sh.vbuf_slot.compare_exchange(
+                            expected,
+                            0,
+                            std::sync::atomic::Ordering::Release,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     self.by_key.remove(&entry.key);
                     crate::host::retire_resource(entry.resource);
                     self.free.push(slot);
                     reclaimed += 1;
                 }
-            } else if eff_last.saturating_add(idle_age) < frame {
+            } else if evict_idle && eff_last.saturating_add(idle_age) < frame {
                 idle_candidates.push((eff_last, slot));
             }
         }
-        if force_lru || !idle_candidates.is_empty() {
+        if force_lru || (evict_idle && !idle_candidates.is_empty()) {
             if force_lru && idle_candidates.is_empty() {
                 // Emergency fallback: collect anything untouched for at least 8 frames.
                 for slot in 1..=self.cap {
@@ -243,10 +257,18 @@ impl VBufPool {
     fn alloc_slot(&mut self, heap_id: u64, frame: u64) -> (Option<u32>, bool) {
         self.drain_quarantine(frame);
         let mut evicted_live = false;
-        // Proactive periodic sweep once >2048 entries are live so idle
-        // `shadow::exact` / `LOOSE` buffers are retired before the pool fills.
-        if self.by_key.len() > 2048 && self.last_sweep_frame.saturating_add(60) <= frame {
-            evicted_live |= self.reclaim(heap_id, frame, 60, false);
+        let dead_water = (self.cap as usize / 4).max(1024);
+        let high_water = (self.cap as usize * 3 / 4).max(2048);
+        if self.last_sweep_frame.saturating_add(120) <= frame {
+            if self.by_key.len() > high_water {
+                // Pool is >75% full: retire dead entries and quarantine live
+                // entries idle for >300 frames before slots run out.
+                evicted_live |= self.reclaim(heap_id, frame, 300, true, false);
+            } else if self.by_key.len() > dead_water {
+                // Pool is >25% full: sweep dead/stale entries only (never
+                // triggers `invalidate_v_quick` / `bump_buffer_views_gen`).
+                evicted_live |= self.reclaim(heap_id, frame, 0, false, false);
+            }
         }
         if let Some(slot) = self.free.pop() {
             return (Some(slot), evicted_live);
@@ -256,7 +278,7 @@ impl VBufPool {
             self.next += 1;
             return (Some(slot), evicted_live);
         }
-        evicted_live |= self.reclaim(heap_id, frame, 16, true);
+        evicted_live |= self.reclaim(heap_id, frame, 30, true, true);
         if let Some(slot) = self.free.pop() {
             return (Some(slot), evicted_live);
         }
@@ -1147,7 +1169,9 @@ impl HostHeap {
 
     #[inline]
     pub(crate) fn v_quick_is(&self, index: u32, key: u64) {
-        if let Some(vq) = self.v_quick.get(index as usize) {
+        if let Some(vq) = self.v_quick.get(index as usize)
+            && vq.load(std::sync::atomic::Ordering::Relaxed) != key
+        {
             vq.store(key, std::sync::atomic::Ordering::Release);
         }
     }

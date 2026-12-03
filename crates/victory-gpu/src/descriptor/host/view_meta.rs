@@ -124,12 +124,13 @@ pub(crate) enum VirtualBufSrv {
 }
 
 /// Lock-free / zero-clone resolution of a read-only Buffer SRV from descriptor
-/// `words` for `VICTORY_VIRTUAL_BUF_SRV=1`, backed by a per-thread 1,024-entry
-/// 2-way L1 cache (`VIRTUAL_BUF_L1`) so repeat lookups avoid global `BUFFERS` /
-/// `LOOSE` RwLock contention.
+/// `words` for `VICTORY_VIRTUAL_BUF_SRV=1`, backed by a per-thread 2,048-entry
+/// 2-way L1 cache (`VIRTUAL_BUF_L1`) so repeat lookups — including `NotBuffer`
+/// texture/UAV records in `State::tables` `miss_loop` — avoid global `VIEWS` /
+/// `BUFFERS` / `LOOSE` RwLock contention.
 #[inline]
 pub(crate) fn resolve_virtual_buf_srv_words(words: [u32; 3]) -> VirtualBufSrv {
-    if words[0] != VIEW_TAG {
+    if words[0] != VIEW_TAG || crate::descriptor::constant_from_words(words).is_some() {
         return VirtualBufSrv::NotBuffer;
     }
     let bgen = crate::shadow::buffer_views_gen();
@@ -138,14 +139,13 @@ pub(crate) fn resolve_virtual_buf_srv_words(words: [u32; 3]) -> VirtualBufSrv {
         return hit;
     }
     let res = resolve_virtual_buf_srv_uncached(words);
-    if !matches!(res, VirtualBufSrv::NotBuffer) {
-        virtual_buf_l1_insert(words, bgen, fgen, &res);
-    }
+    virtual_buf_l1_insert(words, bgen, fgen, &res);
     res
 }
 
 #[derive(Clone)]
 enum CachedVirtualBuf {
+    NotBuffer,
     VirtualOnly {
         shadow: std::sync::Weak<crate::shadow::Shadow>,
         address: u64,
@@ -178,15 +178,15 @@ impl Default for VirtualBufL1Slot {
     }
 }
 
-struct VirtualBufL1 {
+pub(super) struct VirtualBufL1 {
     sets: Vec<[VirtualBufL1Slot; 2]>,
     victims: Vec<u8>,
 }
 
 impl VirtualBufL1 {
-    const SETS: usize = 512;
+    pub(super) const SETS: usize = 1024;
 
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             sets: Vec::new(),
             victims: Vec::new(),
@@ -201,11 +201,12 @@ impl VirtualBufL1 {
     }
 
     #[inline]
-    fn lookup(&self, words: [u32; 3], bgen: u64, fgen: u64) -> Option<VirtualBufSrv> {
+    pub(super) fn lookup(&self, words: [u32; 3], bgen: u64, fgen: u64) -> Option<VirtualBufSrv> {
         let set = self.sets.get(Self::set_idx(words))?;
         for slot in set {
             if slot.words == words && slot.bgen == bgen && slot.fgen == fgen {
                 return match slot.val.as_ref()? {
+                    CachedVirtualBuf::NotBuffer => Some(VirtualBufSrv::NotBuffer),
                     CachedVirtualBuf::VirtualOnly {
                         shadow,
                         address,
@@ -246,7 +247,7 @@ impl VirtualBufL1 {
     }
 
     #[inline]
-    fn insert(&mut self, words: [u32; 3], bgen: u64, fgen: u64, res: &VirtualBufSrv) {
+    pub(super) fn insert(&mut self, words: [u32; 3], bgen: u64, fgen: u64, res: &VirtualBufSrv) {
         let cached = match res {
             VirtualBufSrv::VirtualOnly {
                 shadow,
@@ -269,7 +270,7 @@ impl VirtualBufL1 {
                 offset: *offset,
                 bytes: *bytes,
             },
-            VirtualBufSrv::NotBuffer => return,
+            VirtualBufSrv::NotBuffer => CachedVirtualBuf::NotBuffer,
         };
         if self.sets.is_empty() {
             self.sets
