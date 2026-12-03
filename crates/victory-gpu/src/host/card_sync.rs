@@ -503,9 +503,13 @@ impl Host {
             }) {
                 let ptr = Arc::as_ptr(shadow) as usize;
                 whole.get_or_insert_with(Default::default).insert(ptr);
-                let ptrs = dirty_ptrs.get_or_insert_with(|| dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect());
+                let ptrs = dirty_ptrs.get_or_insert_with(|| dirty.iter().map(|e| Arc::as_ptr(&e.shadow) as usize).collect());
                 if ptrs.insert(ptr) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                    dirty.push(crate::shadow::CardDirtyEntry {
+                        shadow: shadow.clone(),
+                        ranges: Vec::new(),
+                        pairs: Vec::new(),
+                    });
                 }
             }
         }
@@ -550,7 +554,9 @@ impl Host {
                             |shadow| skip_compare && shadow.tag_base() != 0 && !shadow_is_untagged(shadow),
                         );
                     }
-                    for (shadow, ranges) in &dirty {
+                    for entry in &dirty {
+                        let shadow = &entry.shadow;
+                        let ranges = &entry.ranges;
                         if own.is_none() {
                             let Some((staging, before, _)) = shadow.card_sides() else {
                                 continue;
@@ -558,7 +564,13 @@ impl Host {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
-                            if before.is_some() && !ranges.is_empty() && transitioned.insert(shadow.buffer.as_raw() as usize) {
+                            for &[off, _] in &entry.pairs {
+                                list.CopyBufferRegion(&shadow.buffer, u64::from(off), staging, u64::from(off), 4);
+                            }
+                            if before.is_some()
+                                && (!ranges.is_empty() || !entry.pairs.is_empty())
+                                && transitioned.insert(shadow.buffer.as_raw() as usize)
+                            {
                                 sent.push(transition(
                                     &shadow.buffer,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -568,11 +580,21 @@ impl Host {
                         } else if !shadow.carded() {
                             continue;
                         }
-                        let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                        let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum::<u64>()
+                            + (entry.pairs.len() as u64 * 4);
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
-                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        crate::shadow::CARD_STATS[1].fetch_add(
+                            ranges.len() as u64 + u64::from(!entry.pairs.is_empty()),
+                            Ordering::Relaxed,
+                        );
                         #[cfg(feature = "diagnostics")]
-                        traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
+                        traffic::moved(
+                            traffic::UP,
+                            shadow.span(),
+                            ranges.iter().copied().chain(
+                                entry.pairs.iter().map(|&[off, _]| (off as usize, off as usize + 4)),
+                            ),
+                        );
                     }
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
@@ -580,7 +602,9 @@ impl Host {
                     let mut hash_bound = false;
                     let joins = rehash_runs() || own.is_some();
                     let mut raw_runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                    for (shadow, ranges) in &dirty {
+                    for entry in &dirty {
+                        let shadow = &entry.shadow;
+                        let ranges = &entry.ranges;
                         if skip_compare && shadow.tag_base() != 0 && !shadow_is_untagged(shadow) {
                             continue;
                         }
@@ -608,6 +632,14 @@ impl Host {
                             // (In order: the next of the same piece, of the
                             // tens of thousands there are, says nothing.)
                             for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+                                match raw_runs.last_mut() {
+                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                                    _ => raw_runs.push(run),
+                                }
+                            }
+                            for &[off, _] in &entry.pairs {
+                                let a = off as usize;
+                                let run = shadow.card_run(a, a + 4);
                                 match raw_runs.last_mut() {
                                     Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
                                     _ => raw_runs.push(run),
@@ -657,7 +689,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().map(|e| e.shadow).collect(),
             lists: used,
             sent_as,
             tag_min_stamp,

@@ -118,13 +118,22 @@ impl Journal {
         Some(&tail[..hi])
     }
 
+    /// Collects `(page, write)` entries in `first..last` into `out` in page order.
+    #[inline]
+    pub(super) fn range_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        match self.range_slice(first, last) {
+            Some(slice) => out.extend_from_slice(slice),
+            None => out.extend(self.written.range(first..last).map(|(&p, &w)| (p, w))),
+        }
+    }
+
     /// Collects `(page, write)` entries in `first..last` in page order.
     #[inline]
     pub(super) fn range_vec(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
-        match self.range_slice(first, last) {
-            Some(slice) => slice.to_vec(),
-            None => self.written.range(first..last).map(|(&p, &w)| (p, w)).collect(),
-        }
+        let mut out = Vec::new();
+        self.range_into(first, last, &mut out);
+        out
     }
 
     /// The parts of `page` written by an asking after `taken`.
@@ -137,15 +146,18 @@ impl Journal {
 }
 
 
-/// Of the pages of a copy that were written after it took them (page number,
-/// the asking it took the page at): the parts to take again, a bit for each
-/// 4 KiB, in the same order.
-pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+/// Zero-allocation query of the parts of each page written after `taken`
+/// (a bit per 4 KiB), reusing `out`.
+pub(crate) fn parts_written_into(pages: &[(usize, u64)], out: &mut Vec<u16>) {
+    out.clear();
     if pages.is_empty() {
-        return Vec::new();
+        return;
     }
     let j = journal();
-    pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+    out.reserve(pages.len());
+    for &(page, taken) in pages {
+        out.push(j.parts_since(page, taken));
+    }
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -1028,6 +1040,18 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    let now = writes_into(start, end, guarded, &mut out)?;
+    Some((now, out))
+}
+
+/// Zero-allocation version of [`writes`] reusing caller-owned `out`.
+pub(crate) fn writes_into(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    out: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1035,11 +1059,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.range_vec(first, last) };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| ahead_holds(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    {
+        let j = journal();
+        if ahead_holds(&j.ahead, first, last) {
+            j.range_into(first, last, out);
+            return Some(j.ahead_asked);
+        }
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -1049,13 +1075,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        j.range_into(first, last, out);
+        return Some(next_asking());
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    {
+        let j = journal();
+        if ahead_holds(&j.ahead, first, last) {
+            j.range_into(first, last, out);
+            return Some(j.ahead_asked);
+        }
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand, or cached unwatchable region: the kernel would refuse
@@ -1091,16 +1122,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        j.range_into(first, last, out);
+        return Some(next_asking());
     }
-    let answer = {
+    let now = {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
         j.flush_flat();
-        (now, of(&j))
+        j.range_into(first, last, out);
+        now
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
@@ -1108,7 +1141,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if guards_asked && light() {
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
-    Some(answer)
+    Some(now)
 }
 
 /// Shared read-only view of the write-watch [`Journal`] held across a batch of
@@ -1243,7 +1276,12 @@ impl Tracked {
         }
         // Of a page taken before, the parts written since, where they are
         // known (`VICTORY_TAKE_PARTS=0`: the page).
-        let parts = if crate::toggled!("VICTORY_TAKE_PARTS") { parts_written(&new) } else { vec![WHOLE; new.len()] };
+        let mut parts = Vec::new();
+        if crate::toggled!("VICTORY_TAKE_PARTS") {
+            parts_written_into(&new, &mut parts);
+        } else {
+            parts.resize(new.len(), WHOLE);
+        }
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for (&(page, last), &parts) in new.iter().zip(&parts) {
             let mut parts = if last == 0 { WHOLE } else { parts };

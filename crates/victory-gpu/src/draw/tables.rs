@@ -672,7 +672,12 @@ impl State {
                 // draws hitting `FreshTable` never read stale `SLOT_V_HEAP` entries.
                 if virtual_buf_srv {
                     let used_is_srv = group.entry(k).is_some_and(|u| u.kind == ResourceType::Srv);
-                    let can_skip_d3d = used_is_srv && group.indexed.is_empty();
+                    // `VirtualOnly` / `VirtualNull` strictly match read-only Raw/Structured
+                    // Buffer SRVs (`View::Shader`): no shader without dynamic table indexing
+                    // ever reads their D3D12 descriptor at `self.cpu(index)`, even on
+                    // subsequent draws hitting `FreshTable`, so we populate `SLOT_V_HEAP[index]`
+                    // + `fresh_slots[k]` and skip `make_listed_into` unconditionally.
+                    let can_skip_d3d = group.indexed.is_empty();
                     match crate::descriptor::host::resolve_virtual_buf_srv_words(cached_words) {
                         crate::descriptor::host::VirtualBufSrv::VirtualOnly {
                             shadow,
@@ -688,12 +693,14 @@ impl State {
                                 crate::descriptor::host::VBUF_SRV_STATS[2]
                                     .fetch_add(1, Ordering::Relaxed);
                                 if can_skip_d3d {
-                                    if !self.buf_refreshed.hit_or_insert(
-                                        std::sync::Arc::as_ptr(&shadow) as usize,
-                                        address,
-                                        bytes,
-                                        refresh_epoch,
-                                    ) {
+                                    if used_is_srv
+                                        && !self.buf_refreshed.hit_or_insert(
+                                            std::sync::Arc::as_ptr(&shadow) as usize,
+                                            address,
+                                            bytes,
+                                            refresh_epoch,
+                                        )
+                                    {
                                         shadow.refresh(list, address, bytes);
                                     }
                                     fresh_slots[k as usize] = Some((

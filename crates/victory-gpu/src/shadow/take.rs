@@ -105,12 +105,124 @@ pub(super) fn masks_to_runs_with_gap(
 }
 
 /// Exact-adjacency (`gap = 0`) version of [`masks_to_runs_with_gap`].
+#[allow(dead_code)]
 pub(super) fn masks_to_runs(
     masks: &[u8],
     base_off: usize,
     card_runs: &mut Vec<(usize, usize)>,
 ) -> (u64, u64) {
     masks_to_runs_with_gap(masks, base_off, 0, card_runs)
+}
+
+/// Single-pass conversion of per-32-byte-block 8-bit differing-dword `masks`
+/// into bulk runs (`> short_max`, appended to `bulk_runs`) and pre-packed
+/// `[byte_offset, u32_value]` scatter pairs (`<= short_max`, read directly from
+/// L1-hot `held_page`, appended to `pairs`), bridging gaps up to `gap` bytes.
+///
+/// # Safety
+/// `held_page` must point to at least `masks.len() * 32` readable bytes
+/// corresponding to buffer offsets `[base_off, base_off + masks.len() * 32)`.
+pub(super) unsafe fn masks_to_bulk_and_pairs(
+    masks: &[u8],
+    base_off: usize,
+    held_page: *const u8,
+    gap: usize,
+    short_max: usize,
+    bulk_runs: &mut Vec<(usize, usize)>,
+    pairs: &mut Vec<[u32; 2]>,
+) -> (u64, u64) {
+    let mut changed_bytes = 0u64;
+    let mut run_count = 0u64;
+    let mut cur: Option<(usize, usize)> = None;
+    let mut flush_cur = |a: usize, b: usize| {
+        let len = b - a;
+        changed_bytes += len as u64;
+        run_count += 1;
+        if len <= short_max
+            && a.is_multiple_of(4)
+            && len.is_multiple_of(4)
+            && b <= u32::MAX as usize
+        {
+            let mut off = a;
+            while off < b {
+                // SAFETY: caller guarantees `held_page + (off - base_off)` is
+                // readable for 4 bytes and lies inside the page just diffed.
+                let word = unsafe { (held_page.add(off - base_off) as *const u32).read_unaligned() };
+                pairs.push([off as u32, word]);
+                off += 4;
+            }
+        } else {
+            match bulk_runs.last_mut() {
+                Some(last) if a <= last.1.saturating_add(gap) && b >= last.0 => {
+                    *last = (last.0.min(a), last.1.max(b));
+                }
+                _ => bulk_runs.push((a, b)),
+            }
+        }
+    };
+    let mut push_span = |a: usize, b: usize| {
+        match cur {
+            Some((ca, cb)) if a <= cb.saturating_add(gap) => {
+                cur = Some((ca, cb.max(b)));
+            }
+            Some((ca, cb)) => {
+                flush_cur(ca, cb);
+                cur = Some((a, b));
+            }
+            None => cur = Some((a, b)),
+        }
+    };
+    let mut blk = 0usize;
+    let n = masks.len();
+    while blk + 8 <= n {
+        let mut word = u64::from_le_bytes([
+            masks[blk],
+            masks[blk + 1],
+            masks[blk + 2],
+            masks[blk + 3],
+            masks[blk + 4],
+            masks[blk + 5],
+            masks[blk + 6],
+            masks[blk + 7],
+        ]);
+        if word != 0 {
+            let chunk_off = base_off + blk * 32;
+            while word != 0 {
+                let first = word.trailing_zeros();
+                let count = (word >> first).trailing_ones();
+                let a = chunk_off + first as usize * 4;
+                let b = a + count as usize * 4;
+                push_span(a, b);
+                if first + count >= 64 {
+                    break;
+                }
+                word &= u64::MAX << (first + count);
+            }
+        }
+        blk += 8;
+    }
+    while blk < n {
+        let mut byte = masks[blk];
+        if byte != 0 {
+            let block_off = base_off + blk * 32;
+            while byte != 0 {
+                let first = byte.trailing_zeros();
+                let count = (byte >> first).trailing_ones();
+                let a = block_off + first as usize * 4;
+                let b = a + count as usize * 4;
+                push_span(a, b);
+                if first + count >= 8 {
+                    break;
+                }
+                byte &= u8::MAX << (first + count);
+            }
+        }
+        blk += 1;
+    }
+    if let Some((ca, cb)) = cur {
+        flush_cur(ca, cb);
+    }
+    (changed_bytes, run_count)
 }
 
 impl Shadow {
@@ -235,15 +347,16 @@ impl Shadow {
     pub(super) fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
             /// Re-entrancy-safe TLS scratch: page read buffer, per-page changed
-            /// runs, accumulated offset runs for batched `kept`/`card.dirty`
-            /// locking, and 2 KiB per-32B-block dword diff masks.
+            /// runs, accumulated bulk offset runs, pre-packed scatter pairs, and
+            /// 2 KiB per-32B-block dword diff masks.
             static TAKE_SCRATCH: std::cell::Cell<(
                 Vec<u8>,
                 Vec<(usize, usize)>,
                 Vec<(usize, usize)>,
+                Vec<[u32; 2]>,
                 Vec<u8>,
             )> = const {
-                std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()))
+                std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()))
             };
         }
         let Some(card) = self
@@ -263,8 +376,11 @@ impl Shadow {
         };
         let whole = !known && card.before.get().is_none();
         let start = self.start as usize;
-        let (mut title_buf, mut page_runs, mut card_runs, mut diff_masks) = TAKE_SCRATCH.take();
+        let (mut title_buf, mut page_runs, mut card_runs, mut card_pairs, mut diff_masks) =
+            TAKE_SCRATCH.take();
         card_runs.clear();
+        card_pairs.clear();
+        let direct_pairs = crate::host::send_own();
         // Only coalesce unchanged gaps on buffers the GPU has never written;
         // otherwise the CPU mirror may hold stale bytes in the gap and clobber
         // GPU shader writes (matching `host/send.rs`).
@@ -315,8 +431,28 @@ impl Shadow {
                 };
                 if done > 0 {
                     let done_bytes = done * 32;
-                    let (changed_bytes, run_count) =
-                        masks_to_runs_with_gap(&diff_masks[..done], base_off, run_gap, &mut card_runs);
+                    let (changed_bytes, run_count) = if direct_pairs {
+                        // SAFETY: `self.data + base_off` holds `done * 32` L1-hot
+                        // bytes just written by `diff_copy_dwords`.
+                        unsafe {
+                            masks_to_bulk_and_pairs(
+                                &diff_masks[..done],
+                                base_off,
+                                self.data.add(base_off),
+                                run_gap,
+                                256,
+                                &mut card_runs,
+                                &mut card_pairs,
+                            )
+                        }
+                    } else {
+                        masks_to_runs_with_gap(
+                            &diff_masks[..done],
+                            base_off,
+                            run_gap,
+                            &mut card_runs,
+                        )
+                    };
                     s0 += done_bytes as u64;
                     if changed_bytes == 0 {
                         s1 += done_bytes as u64;
@@ -385,11 +521,16 @@ impl Shadow {
             }
             at += n;
         }
-        if !card_runs.is_empty() {
-            self.changed_runs(&card_runs);
-            self.card_changed_runs(card_runs.iter().copied());
+        if !card_runs.is_empty() || !card_pairs.is_empty() {
+            if !card_runs.is_empty() {
+                self.changed_runs(&card_runs);
+            }
+            if !card_pairs.is_empty() {
+                self.changed_pairs(&card_pairs);
+            }
+            self.card_changed_bulk_and_pairs(&card_runs, &[&card_pairs]);
         }
-        TAKE_SCRATCH.set((title_buf, page_runs, card_runs, diff_masks));
+        TAKE_SCRATCH.set((title_buf, page_runs, card_runs, card_pairs, diff_masks));
         if s0 > 0 {
             SEND[0].fetch_add(s0, Ordering::Relaxed);
         }

@@ -66,7 +66,7 @@ use guard::*;
 pub(crate) use journal::{early_asks, lock_waits, slow_asks};
 pub(crate) use journal::{
     JournalView, Tracked, XRAY_KERNEL, ask_ahead, ask_ahead_done, ask_once, ask_once_end, asked, is_kept,
-    once, parts_written, track, with_journal, writes, wrote,
+    once, parts_written_into, track, with_journal, writes, writes_into, wrote,
 };
 use journal::*;
 

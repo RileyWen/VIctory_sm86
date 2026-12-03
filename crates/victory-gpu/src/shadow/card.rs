@@ -1,5 +1,23 @@
 use super::*;
 
+/// Pre-packed `[byte_offset, u32_value]` scatter pairs queued on a `Card`,
+/// locked strictly inside `Card::dirty`.
+#[derive(Default)]
+pub(super) struct CardPairs {
+    pub(super) items: Vec<[u32; 2]>,
+    /// `true` iff `items` are strictly ascending by `p[0]` with no duplicate offsets.
+    pub(super) sorted: bool,
+}
+
+/// One host copy's pending CPU->VRAM upload work returned by [`card_dirty`].
+pub(crate) struct CardDirtyEntry {
+    pub(crate) shadow: Arc<Shadow>,
+    /// Bulk / non-scatter dirty ranges `(from, to)` (sorted, disjoint).
+    pub(crate) ranges: Vec<(usize, usize)>,
+    /// Pre-packed `[byte_offset, dword_value]` scatter pairs (sorted, unique offsets).
+    pub(crate) pairs: Vec<[u32; 2]>,
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 pub(super) struct Card {
@@ -15,14 +33,18 @@ pub(super) struct Card {
     /// locking or COM refcount churn.
     pub(super) before: std::sync::OnceLock<(ID3D12Resource, u64)>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
-    /// not gone to the card's side yet.
+    /// not gone to the card's side yet (bulk / non-scatter ranges).
     pub(super) dirty: Mutex<Vec<(usize, usize)>>,
-    /// With [`relay`]: the offsets that went from `dirty` to the card's
+    /// Pre-packed `[byte_offset, dword_value]` scatter pairs produced directly
+    /// from L1-hot AVX2 diff passes (`merge_under_writes` / `Shadow::take`).
+    /// Always locked strictly inside `dirty`'s lock.
+    pub(super) pairs: Mutex<CardPairs>,
+    /// With [`relay`]: the offsets that went from `dirty`/`pairs` to the card's
     /// side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     pub(super) sent: Mutex<SentRuns>,
-    /// Whether something was put into `dirty` since it was last taken.
+    /// Whether something was put into `dirty` or `pairs` since it was last taken.
     pub(super) touched: std::sync::atomic::AtomicBool,
     /// The copy itself, set once it is in an `Arc` ([`carded`]): put on
     /// [`TOUCHED`] when `touched` is set.
@@ -50,6 +72,10 @@ impl Card {
             staging,
             before: std::sync::OnceLock::new(),
             dirty: Mutex::default(),
+            pairs: Mutex::new(CardPairs {
+                items: Vec::new(),
+                sorted: true,
+            }),
             sent: Mutex::default(),
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
@@ -542,10 +568,109 @@ pub(super) fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
-/// What went up, by send: its number, and the offsets, in order and joined
-/// (a refresh sends thousands of runs of a few words).
+/// Appends pending `[offset, offset + 4)` skip intervals from `pairs` overlapping
+/// `[from, to)` into `out`, coalescing adjacent 4-byte offsets on the fly.
+pub(super) fn collect_pairs_skip(
+    pairs: &CardPairs,
+    from: usize,
+    to: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if pairs.items.is_empty() {
+        return;
+    }
+    if pairs.sorted {
+        let first = pairs
+            .items
+            .partition_point(|&[off, _]| (off as usize) + 4 <= from);
+        let mut cur: Option<(usize, usize)> = None;
+        for &[off, _] in &pairs.items[first..] {
+            let a = off as usize;
+            if a >= to {
+                break;
+            }
+            let b = a + 4;
+            match cur {
+                Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
+                Some(done) => {
+                    out.push(done);
+                    cur = Some((a, b));
+                }
+                None => cur = Some((a, b)),
+            }
+        }
+        if let Some(done) = cur {
+            out.push(done);
+        }
+    } else {
+        for &[off, _] in &pairs.items {
+            let a = off as usize;
+            let b = a + 4;
+            if a < to && b > from {
+                out.push((a, b));
+            }
+        }
+    }
+}
+
+/// Strips any pre-packed scatter pairs covered by newer bulk runs `check` so
+/// `SCATTER` (which runs after `CopyBufferRegion`) cannot overwrite newer bulk
+/// bytes. O(1) fast bail when bounding boxes are disjoint (the 99.9% case
+/// where `Shadow::take` touches non-pending pages and `merge_under_writes`
+/// touches pending pages), and O(M log N) binary search when `pairs.sorted`.
+pub(super) fn strip_overlapped_pairs(pairs: &mut CardPairs, check: &[(usize, usize)]) {
+    if pairs.items.is_empty() || check.is_empty() {
+        return;
+    }
+    if pairs.sorted {
+        let min_p = pairs.items[0][0] as usize;
+        let max_p = pairs.items.last().unwrap()[0] as usize + 4;
+        if check.iter().all(|&(f, t)| t <= min_p || f >= max_p) {
+            return;
+        }
+        for &(f, t) in check {
+            if t <= min_p || f >= max_p || pairs.items.is_empty() {
+                continue;
+            }
+            let lo = pairs.items.partition_point(|&[off, _]| (off as usize) < f);
+            let hi = pairs.items[lo..].partition_point(|&[off, _]| (off as usize) < t) + lo;
+            if lo < hi {
+                pairs.items.drain(lo..hi);
+            }
+        }
+    } else {
+        pairs.items.retain(|&[off, _]| {
+            let a = off as usize;
+            !check.iter().any(|&(f, t)| a >= f && a < t)
+        });
+    }
+}
+
+/// Deduplicates `pairs` by `p[0]` keeping the **last** write per offset,
+/// returning entries strictly ascending by `p[0]`.
+pub(super) fn dedup_pairs_latest(mut pairs: Vec<[u32; 2]>) -> Vec<[u32; 2]> {
+    if pairs.len() < 2 {
+        return pairs;
+    }
+    let mut indexed: Vec<(u32, usize, u32)> = pairs
+        .drain(..)
+        .enumerate()
+        .map(|(i, [off, val])| (off, i, val))
+        .collect();
+    indexed.sort_unstable_by_key(|&(off, idx, _)| (off, idx));
+    let mut out = pairs;
+    for k in 0..indexed.len() {
+        if k + 1 == indexed.len() || indexed[k].0 != indexed[k + 1].0 {
+            out.push([indexed[k].0, indexed[k].2]);
+        }
+    }
+    out
+}
+
+/// What went up, by send: its number, bulk offsets (in order and joined), and
+/// sorted 4-byte scatter offsets (`u32`, 4× denser than `(usize, usize)`).
 #[derive(Default)]
-pub(super) struct SentRuns(pub(super) Vec<(u64, Vec<(usize, usize)>)>);
+pub(super) struct SentRuns(pub(super) Vec<(u64, Vec<(usize, usize)>, Vec<u32>)>);
 
 impl SentRuns {
     #[cfg(test)]
@@ -554,13 +679,33 @@ impl SentRuns {
     }
 
     /// `ranges` are in order and joined.
+    #[cfg(test)]
     pub(super) fn note_joined(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
-        if ranges.is_empty() {
+        self.note_joined_with_pairs(number, ranges, Vec::new());
+    }
+
+    /// `ranges` are in order and joined; `pair_offsets` are strictly ascending 4-byte offsets.
+    pub(super) fn note_joined_with_pairs(
+        &mut self,
+        number: u64,
+        ranges: Vec<(usize, usize)>,
+        pair_offsets: Vec<u32>,
+    ) {
+        if ranges.is_empty() && pair_offsets.is_empty() {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
-            None => self.0.push((number, ranges)),
+            Some((_, all, all_pairs)) => {
+                if !ranges.is_empty() {
+                    *all = joined([std::mem::take(all), ranges].concat());
+                }
+                if !pair_offsets.is_empty() {
+                    all_pairs.extend(pair_offsets);
+                    all_pairs.sort_unstable();
+                    all_pairs.dedup();
+                }
+            }
+            None => self.0.push((number, ranges, pair_offsets)),
         }
     }
 
@@ -571,9 +716,33 @@ impl SentRuns {
 
     /// Adds to `out` what sends after `number` took of `[from, to)`.
     pub(super) fn near(&self, number: u64, from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
-        for (_, ranges) in self.0.iter().filter(|s| s.0 > number) {
-            let first = ranges.partition_point(|r| r.1 <= from);
-            out.extend(ranges[first..].iter().take_while(|r| r.0 < to).copied());
+        for (_, ranges, pair_offsets) in self.0.iter().filter(|s| s.0 > number) {
+            if !ranges.is_empty() {
+                let first = ranges.partition_point(|r| r.1 <= from);
+                out.extend(ranges[first..].iter().take_while(|r| r.0 < to).copied());
+            }
+            if !pair_offsets.is_empty() {
+                let first = pair_offsets.partition_point(|&off| (off as usize) + 4 <= from);
+                let mut cur: Option<(usize, usize)> = None;
+                for &off in &pair_offsets[first..] {
+                    let a = off as usize;
+                    if a >= to {
+                        break;
+                    }
+                    let b = a + 4;
+                    match cur {
+                        Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
+                        Some(done) => {
+                            out.push(done);
+                            cur = Some((a, b));
+                        }
+                        None => cur = Some((a, b)),
+                    }
+                }
+                if let Some(done) = cur {
+                    out.push(done);
+                }
+            }
         }
     }
 
@@ -588,18 +757,18 @@ impl SentRuns {
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
-/// last asked: each with the changed offsets, in order and joined where
-/// they touch. The ranges are taken: the caller copies them to the card's
-/// side (`Host::card_before`).
+/// last asked: each with its bulk changed offsets (in order and joined) and
+/// any pre-packed `[offset, u32]` scatter pairs. The ranges/pairs are taken:
+/// the caller copies them to the card's side (`Host::card_before`).
 ///
 /// With [`relay`], `sent_as` is the number of the send that takes them
-/// (`crate::host`'s order of the queue): each range is noted with it, in
+/// (`crate::host`'s order of the queue): each range/pair is noted with it, in
 /// the same lock that took it, so that a merge of pieces fetched before
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<CardDirtyEntry> {
+    let mut out: Vec<CardDirtyEntry> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
@@ -608,23 +777,45 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(shadow) = weak.upgrade() else {
             continue;
         };
-        let ranges = shadow
+        let taken = shadow
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
+                let raw_ranges = std::mem::take(&mut *dirty);
+                let (raw_pairs, pairs_sorted) = {
+                    let mut p = c.pairs.lock().unwrap_or_else(|e| e.into_inner());
+                    let sorted = p.sorted;
+                    p.sorted = true;
+                    (std::mem::take(&mut p.items), sorted)
+                };
+                let ranges = joined(raw_ranges);
+                let pairs = if pairs_sorted {
+                    raw_pairs
+                } else {
+                    dedup_pairs_latest(raw_pairs)
+                };
+                if relay() && (!ranges.is_empty() || !pairs.is_empty()) {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
+                    let pair_offsets: Vec<u32> = if pairs.is_empty() {
+                        Vec::new()
+                    } else {
+                        pairs.iter().map(|p| p[0]).collect()
+                    };
+                    sent.note_joined_with_pairs(sent_as, ranges.clone(), pair_offsets);
                 }
-                ranges
-            })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
-            out.push((shadow, ranges));
+                (ranges, pairs)
+            });
+        if let Some((ranges, pairs)) = taken
+            && (!ranges.is_empty() || !pairs.is_empty())
+        {
+            out.push(CardDirtyEntry {
+                shadow,
+                ranges,
+                pairs,
+            });
         }
     }
     out

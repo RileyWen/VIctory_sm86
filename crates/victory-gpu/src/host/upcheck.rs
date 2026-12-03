@@ -155,12 +155,13 @@ static STALE: Mutex<BTreeMap<(u64, u64), Stale>> = Mutex::new(BTreeMap::new());
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
-    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    dirty: &[crate::shadow::CardDirtyEntry],
 ) -> Option<Looks> {
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
     let mut total = 0;
-    for (shadow, _) in dirty {
+    for entry in dirty {
+        let shadow = &entry.shadow;
         for taken in noted.remove(&shadow.id()).unwrap_or_default() {
             total += 2 * taken.was.len();
             if total <= MOST {

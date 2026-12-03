@@ -1086,7 +1086,7 @@ mod panel;
 mod place;
 mod send;
 pub(crate) mod write_tag;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{goes_as_words, own as send_own, words_under};
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]

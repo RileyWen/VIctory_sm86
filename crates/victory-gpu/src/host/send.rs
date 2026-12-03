@@ -22,7 +22,7 @@
 use super::*;
 use crate::shadow::Shadow;
 
-pub(super) fn own() -> bool {
+pub(crate) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
@@ -271,8 +271,9 @@ unsafe fn pack_pairs_wc(from: usize, short_runs: &[(usize, usize)], mut dst: *mu
     }
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+/// Takes what `dirty` sends up out of the CPU sides (including pre-packed
+/// `[offset, u32]` scatter pairs emitted directly during AVX2 diff passes).
+pub(super) fn take(host: &Host, dirty: &[crate::shadow::CardDirtyEntry]) -> Option<Own> {
     thread_local! {
         static SCRATCH: std::cell::Cell<(
             Vec<(usize, usize)>,
@@ -290,13 +291,17 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let gap = merge_gap();
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    let mut prepacked_moves: Vec<(usize, u64, usize)> = Vec::new();
     let mut total_move_bytes = 0u64;
     let mut total_move_runs = 0u64;
     let mut total_words = 0u64;
-    for (shadow, ranges) in dirty {
+    for entry in dirty {
+        let shadow = &entry.shadow;
+        let ranges = &entry.ranges;
+        let pre_pairs = &entry.pairs;
         let mut runs = Vec::new();
         let short_start = short_runs_pool.len();
-        let mut words = 0usize;
+        let mut legacy_words = 0usize;
         let effective: &[(usize, usize)] = if gap > 0 && ranges.len() > 1 && !shadow.ever_written() {
             coalesce_dirty_runs(ranges, gap, &mut merged_ranges);
             &merged_ranges
@@ -307,21 +312,27 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             let len = b - a;
             if short(a, len) {
                 short_runs_pool.push((a, b));
-                words += len / 4;
+                legacy_words += len / 4;
             } else {
                 runs.push((a, at, len));
                 total_move_bytes += len as u64;
                 at += (len as u64).next_multiple_of(16);
             }
         }
+        let pre_words = pre_pairs.len();
+        let words = pre_words + legacy_words;
         total_move_runs += runs.len() as u64;
         total_words += words as u64;
         let pairs_at = at;
         copies.push(Copy { runs, pairs: (pairs_at, words as u32) });
-        if words > 0 {
+        if pre_words > 0 {
+            // Contiguous pre-packed `[u32; 2]` stream copied directly into WC upload memory.
+            prepacked_moves.push((pre_pairs.as_ptr() as usize, pairs_at, pre_words * 8));
+        }
+        if legacy_words > 0 {
             let from = shadow.card_data() as usize;
             let short_end = short_runs_pool.len();
-            let mut chunk_off = pairs_at;
+            let mut chunk_off = pairs_at + pre_words as u64 * 8;
             let mut pos = short_start;
             while pos < short_end {
                 let end = (pos + RUNS_AT_A_TIME).min(short_end);
@@ -332,6 +343,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 }
                 pos = end;
             }
+        }
+        if words > 0 {
             at += (words as u64 * 8).next_multiple_of(16);
         }
     }
@@ -343,12 +356,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         SCRATCH.set((short_runs_pool, pending_work, merged_ranges));
         return None;
     };
-    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_move_runs as usize);
-    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+    let mut moves: Vec<(usize, usize, usize)> =
+        Vec::with_capacity(total_move_runs as usize + prepacked_moves.len());
+    for (entry, copy) in dirty.iter().zip(&copies) {
         if !copy.runs.is_empty() {
-            let from = shadow.card_data() as usize;
+            let from = entry.shadow.card_data() as usize;
             moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
+    }
+    for (src, to, n) in prepacked_moves {
+        moves.push((src, memory.data + to as usize, n));
     }
     // Run scatter-pair packing and bulk upload copies in a single `wide`
     // dispatch wave (they write strictly disjoint ranges of `memory.data`) so
@@ -407,7 +424,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[crate::shadow::CardDirtyEntry],
         looked: impl Fn(&Shadow) -> bool,
         skip_hash: impl Fn(&Shadow) -> bool,
     ) {
@@ -415,7 +432,8 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        for (entry, copy) in dirty.iter().zip(&self.copies) {
+            let shadow = &entry.shadow;
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
@@ -446,7 +464,8 @@ impl Own {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, self.memory.gpu);
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                for (entry, copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                    let shadow = &entry.shadow;
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;

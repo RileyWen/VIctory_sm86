@@ -1355,4 +1355,77 @@ mod phase_e_tests {
         let large = runs.iter().filter(|&&(r, m)| !crate::host::goes_as_words(r, m)).count();
         assert!(large <= PAGE / 256, "large={large} exceeded {}", PAGE / 256);
     }
+
+    #[test]
+    fn single_pass_masks_to_bulk_and_pairs_dedup_and_sent_skip() {
+        // 1. Verify masks_to_bulk_and_pairs splits <=256B runs into pre-packed
+        //    [offset, u32] pairs and >256B runs into bulk_runs, with exact values.
+        let mut page = vec![0u8; 4096];
+        for i in 0..(4096 / 4) {
+            page[i * 4..i * 4 + 4].copy_from_slice(&(0x1000_0000u32 + i as u32).to_le_bytes());
+        }
+        let mut masks = vec![0u8; 4096 / 32];
+        // Short 8-byte run at offset 64 (block 2, dwords 0..2).
+        masks[2] = 0b0000_0011;
+        // Short 4-byte run at offset 128 + 12 = 140 (block 4, dword 3).
+        masks[4] = 0b0000_1000;
+        // Bulk 288-byte run across blocks 16..25 (offsets 512..800).
+        for m in &mut masks[16..25] {
+            *m = 0xFF;
+        }
+        let mut bulk = Vec::new();
+        let mut pairs = Vec::new();
+        let base_off = 0x2000usize;
+        let (bytes, runs) = unsafe {
+            super::take::masks_to_bulk_and_pairs(
+                &masks,
+                base_off,
+                page.as_ptr(),
+                0,
+                256,
+                &mut bulk,
+                &mut pairs,
+            )
+        };
+        assert_eq!(runs, 3);
+        assert_eq!(bytes, 8 + 4 + 288);
+        assert_eq!(bulk, vec![(base_off + 512, base_off + 800)]);
+        assert_eq!(
+            pairs,
+            vec![
+                [(base_off + 64) as u32, 0x1000_0000 + 16],
+                [(base_off + 68) as u32, 0x1000_0000 + 17],
+                [(base_off + 140) as u32, 0x1000_0000 + 35],
+            ]
+        );
+
+        // 2. Verify dedup_pairs_latest keeps the latest value per offset in sorted order.
+        let deduped = super::card::dedup_pairs_latest(vec![
+            [12, 1],
+            [4, 10],
+            [12, 2],
+            [8, 20],
+            [4, 11],
+            [12, 3],
+        ]);
+        assert_eq!(deduped, vec![[4, 11], [8, 20], [12, 3]]);
+
+        // 3. Verify SentRuns::near coalesces adjacent pair_offsets and includes bulk ranges.
+        let mut sent = super::SentRuns::default();
+        sent.note_joined_with_pairs(5, vec![(1000, 1400)], vec![64, 68, 140, 200]);
+        let mut skip = Vec::new();
+        sent.near(4, 60, 1200, &mut skip);
+        assert_eq!(skip, vec![(1000, 1400), (64, 72), (140, 144), (200, 204)]);
+        skip.clear();
+        sent.near(5, 60, 1200, &mut skip);
+        assert!(skip.is_empty());
+
+        // 4. Verify collect_pairs_skip works for sorted pending pairs.
+        let cp = super::card::CardPairs {
+            items: vec![[64, 1], [68, 2], [140, 3]],
+            sorted: true,
+        };
+        super::card::collect_pairs_skip(&cp, 60, 100, &mut skip);
+        assert_eq!(skip, vec![(64, 72)]);
+    }
 }
