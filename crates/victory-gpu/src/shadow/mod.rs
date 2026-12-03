@@ -42,7 +42,7 @@ pub(crate) use wide::{land_as_before, set_passes_hot};
 use wide::*;
 pub(crate) use directory::{
     OWN_MADE, buffer_views_gen, bump_buffer_views_gen, by_address, exact, exact_line, find,
-    find_any, fine_buffer_invalidation, found_cached_ptr, in_buffer, in_place_let_go,
+    find_any, fine_buffer_invalidation, in_buffer, in_place_let_go,
     mark_shadow_stale, near, peek, register, small_buffer_in, spans, stale_buffer_events,
     unregister,
 };

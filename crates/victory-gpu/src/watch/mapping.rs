@@ -263,7 +263,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     MAPPING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    regions::invalidate_freed(at, len);
+    regions::invalidate_range(at, len);
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
@@ -347,8 +347,22 @@ pub(super) fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGua
         g.unalias(block);
     }
     // What the title wrote again and again there was another page ([`hot`]).
-    if hot().is_some() || cfg!(test) {
-        g.opened.retain(|block, (_, hot)| hot.is_zero() || !range.contains(block));
+    if !g.opened.is_empty() && (hot().is_some() || hot_frames() > 0 || cfg!(test)) {
+        let span = range.end.saturating_sub(range.start);
+        if span <= g.opened.len() / 2 + 8 {
+            for block in range {
+                if g.opened
+                    .get(&block)
+                    .is_some_and(|hb| !hb.hot_dur.is_zero() || hb.streak > 0)
+                {
+                    g.opened.remove(&block);
+                }
+            }
+        } else {
+            g.opened.retain(|block, hb| {
+                (hb.hot_dur.is_zero() && hb.streak == 0) || !range.contains(block)
+            });
+        }
     }
     g
 }

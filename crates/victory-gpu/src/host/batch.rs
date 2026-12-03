@@ -772,11 +772,16 @@ impl Batch {
         };
         if prefilter {
             crate::watch::with_journal(|j| {
-                for &(key, from, to) in front_spans.iter() {
-                    let Some(&idx) = spans_at.get(&key) else {
+                for (i, &(key, from, to)) in front_spans.iter().enumerate() {
+                    let shadow = if let Some(s) = copy_spans.get(i)
+                        && std::sync::Arc::as_ptr(&s.0) as usize == key
+                    {
+                        &s.0
+                    } else if let Some(&idx) = spans_at.get(&key) {
+                        &copy_spans[idx].0
+                    } else {
                         continue;
                     };
-                    let shadow = &copy_spans[idx].0;
                     ahead.insert(key, (from, to));
                     if shadow.nothing_new_with(j, from, to - from) {
                         skipped += 1;

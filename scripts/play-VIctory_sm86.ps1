@@ -75,9 +75,9 @@ $settings = @{
     VICTORY_TEXTURE_STAGE_MB = '128'; VICTORY_PIPELINE_WAIT_MS = '32'; VICTORY_LEVELS_ON_DEMAND = '0'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
-    # Descriptor heaps' records
+    # Descriptor heaps' records + virtual Buffer SRV / CBV fast path
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
-    VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
+    VICTORY_HEAP_SYNC_AT_SUBMIT = '1'; VICTORY_VIRTUAL_BUF_SRV = '1'
     # Light without the title's ray tracing: an estimate of indirect light and of reflections
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
     # Pixel programs keep the console's early depth test, and GPU write-tagging skips CPU compare passes

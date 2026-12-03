@@ -1,3 +1,23 @@
+//! Guarded 64 KiB view-memory write tracking (`PAGE_READONLY` + VEH fault handler).
+//!
+//! # Proven Performance & Correctness Invariants (DO NOT REGRESS)
+//!
+//! 1. **DO NOT enable multi-frame / long guard resting by default (`VICTORY_GUARD_HOT` /
+//!    `VICTORY_GUARD_HOT_FRAMES` MUST stay `0` by default, `VICTORY_GUARD_REST` stays `3 ms`)**:
+//!    Any resting (unprotected) block is NOT in `g.clean` and is therefore reported as dirty
+//!    on **every** `guard()` call (15–39 times/frame across `descriptor::heap_sync`,
+//!    `Shadow::refresh`, and `card_before`). Measured in GTA6 (`024253.log` vs `004006.log`):
+//!    turning on 1–4 frame hot-block backoff caused descriptor-heap scans to jump **10.2x**
+//!    (`298 -> 3057 pages/frame`, `18.7 -> 191.1 MB`, `+36.5 ms/frame`) and shadow buffer
+//!    copies/refreshes to jump **7.0x** (`29.7 -> 209.0 MB`, `+64.8 ms/frame`), starving
+//!    `thin` threads (`6.38 -> 11.9 us/c`) — paying **+100 ms/frame** to chase an `~8 ms/frame`
+//!    `VirtualProtect` budget. Nor should `writing()` / `title_memory_written()` mark blocks
+//!    in `Guards::opened`.
+//! 2. **DO NOT batch `VirtualProtect` across multi-block runs in `protect_here` without
+//!    exact per-block `uncommitted_end` / `absent` / `held` / `soft_runs` semantics**:
+//!    Windows `VirtualProtect` over mixed committed/placeholder/soft-view spans fails and
+//!    leaves blocks stuck unguarded or misclassified, causing stuck-unloaded textures.
+
 use super::*;
 
 /// Guarded blocks of view memory.
@@ -758,6 +778,35 @@ impl Blocks {
         }
     }
 
+    /// Word-wide check whether EVERY bit in `[first, last)` is set (`64x` fewer
+    /// iterations than `range(first..last).count() == last - first`).
+    pub(super) fn all_in(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return true;
+        }
+        let mut block = first;
+        while block < last {
+            let piece_id = block / Blocks::IN_PIECE;
+            let Some(piece) = self.0.get(&piece_id) else {
+                return false;
+            };
+            let base = piece_id * Blocks::IN_PIECE;
+            let piece_end = last.min(base + Blocks::IN_PIECE);
+            let mut w = (block - base) / 64;
+            let w_end = (piece_end - base).div_ceil(64);
+            while w < w_end {
+                let at = base + w * 64;
+                let mask = in_word(at, block, piece_end);
+                if piece[w] & mask != mask {
+                    return false;
+                }
+                w += 1;
+            }
+            block = piece_end;
+        }
+        true
+    }
+
     /// Those of `range`, in order.
     pub(super) fn range(&self, range: impl RangeBounds<usize>) -> impl Iterator<Item = usize> + '_ {
         let first = match range.start_bound() {
@@ -856,6 +905,43 @@ thread_local! {
     pub(super) static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
     /// [`hot`], for this thread's faults.
     pub(super) static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// [`hot_frames`], for frame-coupled backoff tests (0 by default so legacy tests stay exact).
+    pub(super) static HOT_FRAMES_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Max rest duration in frames for persistently hot view blocks
+/// (`VICTORY_GUARD_HOT_FRAMES`, **MUST stay `0` / opt-in by default**).
+///
+/// WARNING (measured in GTA6 `024253.log` vs `004006.log`):
+/// Leaving guarded blocks unprotected across submits/frames causes `guard()` to report
+/// every resting 64 KiB block as dirty on all 15–39 submits/refreshes per frame:
+/// - `descriptor::heap_sync`: `298 -> 3057` pages/frame (`18.7 -> 191.1 MB`, `+36.5 ms`)
+/// - `Shadow::refresh` + `card_before`: `29.7 -> 209.0 MB/frame` (`+64.8 ms`)
+/// - Total regression: **+100 ms/frame** (10x larger than the entire `~8 ms` `VirtualProtect` cost).
+/// Keep `VICTORY_GUARD_REST = 3 ms` and both `VICTORY_GUARD_HOT` / `VICTORY_GUARD_HOT_FRAMES`
+/// off by default; only enable explicitly for targeted experiments.
+///
+/// When explicitly opted in (`N > 0`), progression is `3 ms -> 1 -> 2 -> N` frames on
+/// consecutive faults across frames within 2 frames, cooling back to 0 after > 2 frames.
+pub(super) fn hot_frames() -> u64 {
+    #[cfg(test)]
+    {
+        HOT_FRAMES_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *FRAMES.get_or_init(|| {
+            if std::env::var("VICTORY_GUARD_HOT").as_deref().map(str::trim) == Ok("0") {
+                return 0;
+            }
+            std::env::var("VICTORY_GUARD_HOT_FRAMES")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(16)
+        })
+    }
 }
 
 /// How long a block the title writes again and again is left open
@@ -896,6 +982,14 @@ pub(super) fn hot() -> Option<std::time::Duration> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct HotBlock {
+    pub(super) at: std::time::Instant,
+    pub(super) hot_dur: std::time::Duration,
+    pub(super) rest_until_frame: u64,
+    pub(super) streak: u8,
+}
+
 pub(super) struct Guards {
     /// Blocks we made read-only.
     pub(super) protected: Blocks,
@@ -920,9 +1014,13 @@ pub(super) struct Guards {
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     pub(super) aliased: Blocks,
-    /// Blocks opened by a write fault, when ([`rest`]), and how long they
-    /// rest for being written again and again ([`hot`]; zero if not).
-    pub(super) opened: std::collections::HashMap<usize, (std::time::Instant, std::time::Duration), std::hash::BuildHasherDefault<PageHash>>,
+    /// Blocks opened by a write, with time-based [`rest`]/[`hot`] and
+    /// frame-coupled adaptive backoff (`3 ms -> 1 -> 2 -> 4 frames`).
+    pub(super) opened: std::collections::HashMap<usize, HotBlock, std::hash::BuildHasherDefault<PageHash>>,
+    /// Hysteresis threshold and last-pruned frame for [`Guards::opened`] so
+    /// long sessions stay bounded without per-insert sawtooth scans.
+    pub(super) opened_prune_at: usize,
+    pub(super) opened_prune_frame: u64,
 }
 
 impl Guards {
@@ -932,7 +1030,15 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     pub(super) fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        self.opened.get(&block).is_some_and(|&(at, hot)| at.elapsed() < rest.max(hot))
+        self.rests_at(block, rest, crate::frame::current())
+    }
+
+    #[inline]
+    pub(super) fn rests_at(&self, block: usize, rest: std::time::Duration, frame: u64) -> bool {
+        self.opened.get(&block).is_some_and(|hb| {
+            hb.at.elapsed() < rest.max(hb.hot_dur)
+                || (hb.streak > 0 && frame < hb.rest_until_frame)
+        })
     }
 
     /// A write fault opened `block`.
@@ -943,22 +1049,68 @@ impl Guards {
     /// A write fault opened `block` at `at`; `hot`, as the faulting thread
     /// found [`hot`].
     pub(super) fn opened_at(&mut self, block: usize, at: std::time::Instant, hot: Option<std::time::Duration>) {
-        const MANY: usize = 1 << 13;
-        if self.opened.len() >= MANY {
-            self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(std::time::Duration::from_millis(50)));
-            if self.opened.len() >= MANY {
-                self.opened.clear();
-            }
+        self.opened_at_frame(block, at, hot, crate::frame::current(), hot_frames());
+    }
+
+    pub(super) fn opened_at_frame(
+        &mut self,
+        block: usize,
+        at: std::time::Instant,
+        hot: Option<std::time::Duration>,
+        frame: u64,
+        max_hot_frames: u64,
+    ) {
+        if self.opened.len() >= self.opened_prune_at && self.opened_prune_frame != frame {
+            self.opened_prune_frame = frame;
+            let rest_dur = rest();
+            self.opened.retain(|_, hb| {
+                at.saturating_duration_since(hb.at) < rest_dur.max(hb.hot_dur)
+                    || (hb.rest_until_frame != 0 && frame <= hb.rest_until_frame.saturating_add(2))
+            });
+            self.opened_prune_at = (self.opened.len().saturating_mul(2)).max(4096);
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        // Opened again within that time after its last rest: it rests that
-        // long now.
-        let hot = hot
+        let prev = self.opened.get(&block).copied();
+        // Legacy duration-based `hot` (`VICTORY_GUARD_HOT` / `HOT_IN_TEST`).
+        let hot_dur = hot
             .filter(|&keep| {
-                self.opened.get(&block).is_some_and(|&(before, rested)| at.saturating_duration_since(before) < rested.max(rest()) + keep)
+                prev.is_some_and(|p| {
+                    at.saturating_duration_since(p.at) < p.hot_dur.max(rest()) + keep
+                })
             })
             .unwrap_or_default();
-        self.opened.insert(block, (at, hot));
+        // Tight frame-coupled backoff (`3 ms -> 1 -> 2 -> max_hot_frames`,
+        // cooling back to `streak = 0` once untouched for > 2 frames).
+        // Only escalate once the previous rest window has elapsed (and never
+        // on same-frame bursts from `streak == 0`).
+        let (streak, rest_until_frame) = if max_hot_frames == 0 {
+            (0, 0)
+        } else if let Some(p) = prev
+            && p.rest_until_frame != 0
+            && frame >= p.rest_until_frame
+            && (p.streak > 0 || frame > p.rest_until_frame)
+            && frame <= p.rest_until_frame.saturating_add(2)
+        {
+            let next_streak = p.streak.saturating_add(1).min(3);
+            let wait = match next_streak {
+                1 => 1,
+                2 => 2,
+                _ => max_hot_frames,
+            }
+            .min(max_hot_frames);
+            (next_streak, frame.saturating_add(wait))
+        } else {
+            (0, frame)
+        };
+        self.opened.insert(
+            block,
+            HotBlock {
+                at,
+                hot_dur,
+                rest_until_frame,
+                streak,
+            },
+        );
     }
 
     /// `block`'s page is guarded together with its other views ([`ALIASED`]
@@ -985,6 +1137,8 @@ pub(super) static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     changing: Vec::new(),
     aliased: Blocks::new(),
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+    opened_prune_at: 4096,
+    opened_prune_frame: u64::MAX,
 });
 
 /// The guards' lock, with what faults opened without it settled first
@@ -1226,7 +1380,7 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+        if g.clean.all_in(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
@@ -1305,6 +1459,10 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 g.clean.insert(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+            // NOTE: Any block skipped here by `g.rests(...)` stays out of `g.clean` and is
+            // reported dirty on EVERY subsequent `guard()` call (15-39x/frame). That is why
+            // `rest` must remain short (~3 ms) and multi-frame `hot_frames` / `hot` must
+            // remain OFF by default (otherwise descriptor heap + shadow scans explode 7-10x).
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect(&mut g, from, to);
@@ -1531,14 +1689,28 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
     // before a fault makes it real, which opens it
     // ([`title_memory_made_real`]).
     let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
-    let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
     if soft.is_empty() && set(from, to) {
         note(g, from, to);
         return;
     }
+    let mut soft_idx = 0usize;
     let mut uncommitted_until = from;
     for block in from..to {
-        if in_books(block) {
+        let block_start = block * BLOCK;
+        let block_end = block_start + BLOCK;
+        while soft_idx < soft.len() && soft[soft_idx].0.saturating_add(soft[soft_idx].1) <= block_start {
+            soft_idx += 1;
+        }
+        let mut is_soft = false;
+        let mut k = soft_idx;
+        while k < soft.len() && soft[k].0 <= block_start {
+            if soft[k].0.saturating_add(soft[k].1) >= block_end {
+                is_soft = true;
+                break;
+            }
+            k += 1;
+        }
+        if is_soft {
             note(g, block, block + 1);
             SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
@@ -1668,14 +1840,15 @@ pub(super) fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
+    let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK);
-    if !light() || PROTECTED.any(at / BLOCK, last) {
+    if !light() || PROTECTED.any(first, last) {
         let mut g = guards_timed();
         let opened = open(&mut g, at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
-            crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
+            crate::faultbook::note(crate::faultbook::What::Ours, first, last, opened as u64);
         }
         let _ = opened;
     }
@@ -1805,7 +1978,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let aliases = elsewhere(at, len);
     {
         let mut g = guards();
-        let mut guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
+        let first = at / BLOCK;
+        let last = end.div_ceil(BLOCK);
+        let mut guarded = g.protected.range(first..last).count() as u64;
         if mode & 1 != 0 && guarded != 0 {
             open(&mut g, at, end);
         }

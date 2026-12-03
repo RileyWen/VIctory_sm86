@@ -794,59 +794,29 @@ pub(super) fn group_disjoint_pieces_with_regions(
     groups: &mut Vec<(usize, usize)>,
 ) {
     groups.clear();
-    if pieces.is_empty() {
-        return;
-    }
-    let Some(cache) = cache else {
-        let mut i = 0;
-        while i < pieces.len() {
-            let first = pieces[i].0;
-            let mut last = pieces[i].1;
-            let mut k = i + 1;
-            while k < pieces.len()
-                && pieces[k].0 <= last + gap
-                && last.max(pieces[k].1) - first <= AHEAD_MAX
-            {
-                last = last.max(pieces[k].1);
-                k += 1;
-            }
-            groups.push((i, k));
-            i = k;
-        }
-        return;
-    };
-
-    let entries = cache.entries();
     let wide_on = regions::watch_region_wide_on();
-    // Single O(P + R) two-pointer sweep over sorted `pieces` and sorted `entries`.
-    let mut start_idx = 0usize;
-    let mut i = 0usize;
+    let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
-        while start_idx < entries.len() && entries[start_idx].1.end <= first {
-            start_idx += 1;
-        }
-        let first_reg = (start_idx < entries.len() && entries[start_idx].0 <= first)
-            .then(|| entries[start_idx]);
-        let mut group_base = first_reg.map(|(_, e)| e.alloc_base);
-        let mut scan_idx = start_idx;
+        let first_reg = cache.and_then(|c| c.lookup(first));
+        let first_base = first_reg.map(|(_, e)| e.alloc_base);
         let mut k = i + 1;
         while k < pieces.len() {
             let p_start = pieces[k].0;
             let span_end = last.max(pieces[k].1);
             let end_probe = span_end.saturating_sub(1);
             let within_gap = p_start <= last + gap && span_end - first <= AHEAD_MAX;
-            // Fast path: `first_reg` already covers the entire candidate span `[first, span_end)`.
-            if let Some((s, e)) = first_reg
-                && p_start >= s
-                && end_probe < e.end
-            {
+            // Fast path: if `first_reg` already spans `end_probe`, all pages in
+            // `[first, span_end)` belong to the exact same contiguous region
+            // without any additional BTreeMap lookups.
+            let in_first_reg = first_reg.is_some_and(|(s, e)| p_start >= s && end_probe < e.end);
+            if in_first_reg {
+                let (_, e) = first_reg.unwrap();
                 if e.alloc_base == 0 {
                     break;
                 }
-                let same_verified =
-                    wide_on && e.verified_watched && span_end - first <= WIDE_REGION_MAX;
+                let same_verified = wide_on && e.verified_watched && span_end - first <= WIDE_REGION_MAX;
                 if same_verified || within_gap {
                     last = span_end;
                     k += 1;
@@ -854,41 +824,25 @@ pub(super) fn group_disjoint_pieces_with_regions(
                 }
                 break;
             }
-            if !within_gap || group_base == Some(0) {
-                break;
-            }
-            // Sweep entries overlapping `[first, span_end)` monotonically to catch
-            // intervening reservation boundaries or uncommitted/unwatchable holes.
-            let mut probe = scan_idx;
-            let mut candidate_base = group_base;
-            let mut ok = true;
-            while probe < entries.len() && entries[probe].0 < span_end {
-                let (_, ee) = entries[probe];
-                if ee.end <= first {
-                    probe += 1;
-                    continue;
-                }
-                if ee.alloc_base == 0 {
-                    ok = false;
-                    break;
-                }
-                match candidate_base {
-                    Some(b) if b != ee.alloc_base => {
-                        ok = false;
-                        break;
-                    }
-                    None => candidate_base = Some(ee.alloc_base),
-                    _ => {}
-                }
-                if ee.end <= span_end {
-                    probe += 1;
-                } else {
-                    break;
-                }
-            }
-            if ok {
-                group_base = candidate_base;
-                scan_idx = probe;
+            let same_verified = wide_on
+                && span_end - first <= WIDE_REGION_MAX
+                && first_reg.is_some_and(|(s, e)| {
+                    e.alloc_base != 0 && e.verified_watched && p_start >= s && end_probe < e.end
+                });
+            if same_verified
+                || (within_gap
+                    && cache.is_none_or(|c| {
+                        if first_base == Some(0) {
+                            return false;
+                        }
+                        let ok = |page: usize| match (first_base, c.alloc_base(page)) {
+                            (_, Some(0)) => false,
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        };
+                        ok(p_start) && (end_probe == p_start || ok(end_probe))
+                    }))
+            {
                 last = span_end;
                 k += 1;
             } else {
@@ -943,17 +897,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     pieces.dedup();
     regions::with_regions(|cache| {
         if let Some(c) = cache {
-            let entries = c.entries();
-            let mut r = 0usize;
-            pieces.retain(|&(s, e)| {
-                while r < entries.len() && entries[r].1.end <= s {
-                    r += 1;
-                }
-                !(r < entries.len()
-                    && entries[r].0 <= s
-                    && entries[r].1.alloc_base == 0
-                    && entries[r].1.end >= e)
-            });
+            pieces.retain(|&(s, e)| !c.is_unwatchable_span(s, e));
         }
         group_disjoint_pieces_with_regions(&pieces, ahead_gap(), cache, &mut groups);
     });

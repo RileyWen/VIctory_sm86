@@ -81,18 +81,5 @@ pub(crate) use mapping::{
 };
 use mapping::*;
 
-pub(crate) use regions::note_upload_watched;
-
-/// Registers a newly reserved title allocation from `XMemVirtualAlloc` (`base == null`)
-/// so `watch::ask_once` knows reservation boundaries and unwatchable placeholders upfront.
-pub fn title_memory_reserved(at: usize, len: usize, watched: bool, committed: bool) {
-    regions::note_title_reservation(at, len, watched, committed);
-}
-
-/// Registers committed pages inside an existing title reservation from `XMemVirtualAlloc`.
-pub fn title_memory_committed(at: usize, len: usize) {
-    regions::note_title_commit(at, len);
-}
-
 #[cfg(test)]
 pub(crate) use tests::test_books;

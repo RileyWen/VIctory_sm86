@@ -101,6 +101,85 @@ mod flat_written_tests {
     }
 
     #[test]
+    fn blocks_all_in_matches_word_and_piece_boundaries() {
+        let mut b = Blocks::new();
+        assert!(b.all_in(10, 10));
+        assert!(!b.all_in(0, 1));
+        let cross = Blocks::IN_PIECE;
+        b.insert_all((cross - 70)..(cross + 70));
+        assert!(b.all_in(cross - 70, cross + 70));
+        assert!(b.all_in(cross - 1, cross + 1));
+        assert!(!b.all_in(cross - 71, cross + 70));
+        assert!(!b.all_in(cross - 70, cross + 71));
+        b.remove(cross + 3);
+        assert!(!b.all_in(cross - 70, cross + 70));
+        assert!(b.all_in(cross - 70, cross + 3));
+        assert!(b.all_in(cross + 4, cross + 70));
+    }
+
+    #[test]
+    fn frame_coupled_hot_backoff_progresses_cools_and_prunes_with_hysteresis() {
+        let mut g = Guards {
+            protected: Blocks::new(),
+            clean: Blocks::new(),
+            absent: Blocks::new(),
+            held: Blocks::new(),
+            foreign: BTreeSet::new(),
+            kernel: Vec::new(),
+            changing: Vec::new(),
+            aliased: Blocks::new(),
+            opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            opened_prune_at: 4,
+            opened_prune_frame: u64::MAX,
+        };
+        let now = std::time::Instant::now();
+        let zero = std::time::Duration::ZERO;
+        // 1st open at frame 100 -> streak 0, no extra frame rest (only 3ms time rest).
+        g.opened_at_frame(42, now, None, 100, 4);
+        assert!(!g.rests_at(42, zero, 100));
+        assert_eq!(g.opened[&42].streak, 0);
+
+        // 2nd open at frame 101 (within 2 frames) -> streak 1, rests 1 frame (until 102).
+        g.opened_at_frame(42, now, None, 101, 4);
+        assert_eq!(g.opened[&42].streak, 1);
+        assert!(g.rests_at(42, zero, 101));
+        assert!(!g.rests_at(42, zero, 102));
+
+        // 3rd open at frame 102 -> streak 2, rests 2 frames (until 104).
+        g.opened_at_frame(42, now, None, 102, 4);
+        assert_eq!(g.opened[&42].streak, 2);
+        assert!(g.rests_at(42, zero, 103));
+        assert!(!g.rests_at(42, zero, 104));
+
+        // 4th open at frame 104 -> streak 3, rests 4 frames (capped, until 108).
+        g.opened_at_frame(42, now, None, 104, 4);
+        assert_eq!(g.opened[&42].streak, 3);
+        assert!(g.rests_at(42, zero, 107));
+        assert!(!g.rests_at(42, zero, 108));
+
+        // Cooldown: untouched until frame 111 (> 108 + 2) resets streak to 0.
+        g.opened_at_frame(42, now, None, 111, 4);
+        assert_eq!(g.opened[&42].streak, 0);
+        assert!(!g.rests_at(42, zero, 111));
+
+        // Hysteresis prune: when all blocks are still live, threshold backs off to >= 4096
+        // instead of thrashing every insert.
+        for blk in 1..=4 {
+            g.opened_at_frame(blk, now, None, 111, 4);
+        }
+        assert_eq!(g.opened.len(), 5);
+        assert!(g.opened_prune_at >= 4096);
+
+        // Once the threshold is reached again on a later frame, expired blocks are pruned
+        // while the newly opened block is preserved.
+        g.opened_prune_at = g.opened.len();
+        g.opened_at_frame(99, now, None, 120, 4);
+        assert_eq!(g.opened.len(), 1);
+        assert!(g.opened.contains_key(&99));
+        assert!(g.opened_prune_at >= 4096);
+    }
+
+    #[test]
     fn group_disjoint_pieces_separates_distant_spans_and_keeps_singletons() {
         let gap = AHEAD_GAP;
         let pieces = vec![

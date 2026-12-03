@@ -46,6 +46,7 @@ const OPTIMAL_PIPELINE_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_DYNAMIC_SAMPLERS", "1"),
     ("VICTORY_EARLY_DEPTH", "1"),
     ("VICTORY_WRITE_TAG", "1"),
+    ("VICTORY_VIRTUAL_BUF_SRV", "1"),
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
 ];
 
@@ -65,10 +66,11 @@ fn log_active_pipeline_switches() {
         std::env::var(name).unwrap_or_else(|_| default.to_owned())
     };
     println!(
-        "pipeline switches: VICTORY_DYNAMIC_SAMPLERS={} VICTORY_EARLY_DEPTH={} VICTORY_WRITE_TAG={} VICTORY_FAST_FLOAT={}",
+        "pipeline switches: VICTORY_DYNAMIC_SAMPLERS={} VICTORY_EARLY_DEPTH={} VICTORY_WRITE_TAG={} VICTORY_VIRTUAL_BUF_SRV={} VICTORY_FAST_FLOAT={}",
         flag("VICTORY_DYNAMIC_SAMPLERS", "1"),
         flag("VICTORY_EARLY_DEPTH", "1"),
         flag("VICTORY_WRITE_TAG", "1"),
+        flag("VICTORY_VIRTUAL_BUF_SRV", "1"),
         victory_shader::emit::fast_float(),
     );
 }

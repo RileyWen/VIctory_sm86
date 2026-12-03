@@ -123,83 +123,6 @@ pub(crate) enum VirtualBufSrv {
     },
 }
 
-/// Zero-atomic-refcount lookup result for `VIRTUAL_BUF_L1` when the caller
-/// pins active `Arc<Shadow>`s per command-list recording (`State::shadow_pin`).
-pub(crate) enum VirtualBufSrvLookup {
-    NotBuffer,
-    VirtualNull,
-    VirtualOnlyPinned {
-        shadow_ptr: usize,
-        address: u64,
-        offset: u64,
-        bytes: u64,
-    },
-    VirtualOnly {
-        shadow: std::sync::Arc<crate::shadow::Shadow>,
-        address: u64,
-        offset: u64,
-        bytes: u64,
-    },
-    TypedAlsoPinned {
-        shadow_ptr: usize,
-        offset: u64,
-        bytes: u64,
-    },
-    TypedAlso {
-        shadow: std::sync::Arc<crate::shadow::Shadow>,
-        offset: u64,
-        bytes: u64,
-    },
-}
-
-/// Lock-free / zero-clone resolution of a read-only Buffer SRV from descriptor
-/// `words` for `VICTORY_VIRTUAL_BUF_SRV=1`, backed by a per-thread 1,024-entry
-/// 2-way L1 cache (`VIRTUAL_BUF_L1`). When `has_pinned(shadow_ptr)` returns
-/// `true`, skips `Weak::upgrade()` + `Arc::drop()` completely (eliminating
-/// cross-core `lock xadd` contention on shared heap `Shadow`s).
-#[inline]
-pub(crate) fn lookup_virtual_buf_srv_words(
-    words: [u32; 3],
-    has_pinned: impl FnOnce(usize) -> bool,
-) -> VirtualBufSrvLookup {
-    if words[0] != VIEW_TAG {
-        return VirtualBufSrvLookup::NotBuffer;
-    }
-    let bgen = crate::shadow::buffer_views_gen();
-    let fgen = crate::descriptor::views_forgot_gen();
-    if let Some(hit) = virtual_buf_l1_lookup_pinned(words, bgen, fgen, has_pinned) {
-        return hit;
-    }
-    let res = resolve_virtual_buf_srv_uncached(words);
-    if !matches!(res, VirtualBufSrv::NotBuffer) {
-        virtual_buf_l1_insert(words, bgen, fgen, &res);
-    }
-    match res {
-        VirtualBufSrv::NotBuffer => VirtualBufSrvLookup::NotBuffer,
-        VirtualBufSrv::VirtualNull => VirtualBufSrvLookup::VirtualNull,
-        VirtualBufSrv::VirtualOnly {
-            shadow,
-            address,
-            offset,
-            bytes,
-        } => VirtualBufSrvLookup::VirtualOnly {
-            shadow,
-            address,
-            offset,
-            bytes,
-        },
-        VirtualBufSrv::TypedAlso {
-            shadow,
-            offset,
-            bytes,
-        } => VirtualBufSrvLookup::TypedAlso {
-            shadow,
-            offset,
-            bytes,
-        },
-    }
-}
-
 /// Lock-free / zero-clone resolution of a read-only Buffer SRV from descriptor
 /// `words` for `VICTORY_VIRTUAL_BUF_SRV=1`, backed by a per-thread 1,024-entry
 /// 2-way L1 cache (`VIRTUAL_BUF_L1`) so repeat lookups avoid global `BUFFERS` /
@@ -224,7 +147,6 @@ pub(crate) fn resolve_virtual_buf_srv_words(words: [u32; 3]) -> VirtualBufSrv {
 #[derive(Clone)]
 enum CachedVirtualBuf {
     VirtualOnly {
-        shadow_ptr: usize,
         shadow: std::sync::Weak<crate::shadow::Shadow>,
         address: u64,
         offset: u64,
@@ -232,7 +154,6 @@ enum CachedVirtualBuf {
     },
     VirtualNull,
     TypedAlso {
-        shadow_ptr: usize,
         shadow: std::sync::Weak<crate::shadow::Shadow>,
         offset: u64,
         bytes: u64,
@@ -280,74 +201,6 @@ impl VirtualBufL1 {
     }
 
     #[inline]
-    fn lookup_pinned(
-        &self,
-        words: [u32; 3],
-        bgen: u64,
-        fgen: u64,
-        has_pinned: impl FnOnce(usize) -> bool,
-    ) -> Option<VirtualBufSrvLookup> {
-        let set = self.sets.get(Self::set_idx(words))?;
-        for slot in set {
-            if slot.words == words && slot.bgen == bgen && slot.fgen == fgen {
-                return match slot.val.as_ref()? {
-                    CachedVirtualBuf::VirtualOnly {
-                        shadow_ptr,
-                        shadow,
-                        address,
-                        offset,
-                        bytes,
-                    } => {
-                        if has_pinned(*shadow_ptr) {
-                            return Some(VirtualBufSrvLookup::VirtualOnlyPinned {
-                                shadow_ptr: *shadow_ptr,
-                                address: *address,
-                                offset: *offset,
-                                bytes: *bytes,
-                            });
-                        }
-                        let shadow = shadow.upgrade()?;
-                        if shadow.stale.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        Some(VirtualBufSrvLookup::VirtualOnly {
-                            shadow,
-                            address: *address,
-                            offset: *offset,
-                            bytes: *bytes,
-                        })
-                    }
-                    CachedVirtualBuf::VirtualNull => Some(VirtualBufSrvLookup::VirtualNull),
-                    CachedVirtualBuf::TypedAlso {
-                        shadow_ptr,
-                        shadow,
-                        offset,
-                        bytes,
-                    } => {
-                        if has_pinned(*shadow_ptr) {
-                            return Some(VirtualBufSrvLookup::TypedAlsoPinned {
-                                shadow_ptr: *shadow_ptr,
-                                offset: *offset,
-                                bytes: *bytes,
-                            });
-                        }
-                        let shadow = shadow.upgrade()?;
-                        if shadow.stale.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        Some(VirtualBufSrvLookup::TypedAlso {
-                            shadow,
-                            offset: *offset,
-                            bytes: *bytes,
-                        })
-                    }
-                };
-            }
-        }
-        None
-    }
-
-    #[inline]
     fn lookup(&self, words: [u32; 3], bgen: u64, fgen: u64) -> Option<VirtualBufSrv> {
         let set = self.sets.get(Self::set_idx(words))?;
         for slot in set {
@@ -358,7 +211,6 @@ impl VirtualBufL1 {
                         address,
                         offset,
                         bytes,
-                        ..
                     } => {
                         let shadow = shadow.upgrade()?;
                         if shadow.stale.load(Ordering::Relaxed) {
@@ -376,7 +228,6 @@ impl VirtualBufL1 {
                         shadow,
                         offset,
                         bytes,
-                        ..
                     } => {
                         let shadow = shadow.upgrade()?;
                         if shadow.stale.load(Ordering::Relaxed) {
@@ -403,7 +254,6 @@ impl VirtualBufL1 {
                 offset,
                 bytes,
             } => CachedVirtualBuf::VirtualOnly {
-                shadow_ptr: std::sync::Arc::as_ptr(shadow) as usize,
                 shadow: std::sync::Arc::downgrade(shadow),
                 address: *address,
                 offset: *offset,
@@ -415,7 +265,6 @@ impl VirtualBufL1 {
                 offset,
                 bytes,
             } => CachedVirtualBuf::TypedAlso {
-                shadow_ptr: std::sync::Arc::as_ptr(shadow) as usize,
                 shadow: std::sync::Arc::downgrade(shadow),
                 offset: *offset,
                 bytes: *bytes,
@@ -450,16 +299,6 @@ impl VirtualBufL1 {
 thread_local! {
     static VIRTUAL_BUF_L1: std::cell::RefCell<VirtualBufL1> =
         std::cell::RefCell::new(VirtualBufL1::new());
-}
-
-#[inline]
-fn virtual_buf_l1_lookup_pinned(
-    words: [u32; 3],
-    bgen: u64,
-    fgen: u64,
-    has_pinned: impl FnOnce(usize) -> bool,
-) -> Option<VirtualBufSrvLookup> {
-    VIRTUAL_BUF_L1.with(|cell| cell.borrow().lookup_pinned(words, bgen, fgen, has_pinned))
 }
 
 #[inline]
