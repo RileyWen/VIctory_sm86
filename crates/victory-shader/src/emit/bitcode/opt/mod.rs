@@ -487,6 +487,27 @@ impl Module {
                 {
                     self.bounded(*y, depth)
                 }
+                // Masking any subset of bits of a finite f32 (e.g. `& 0xFFFF_E000`
+                // RTZ mantissa truncation or `& 0x7FFF_FFFF` sign clear) cannot raise
+                // its exponent or create Inf/NaN.
+                Op::Bin(super::Bin::And, a, b) => {
+                    let other = if self.int_k(*b).is_some_and(|(w, _)| w == 32) {
+                        *a
+                    } else if self.int_k(*a).is_some_and(|(w, _)| w == 32) {
+                        *b
+                    } else {
+                        return None;
+                    };
+                    let V::Inst(k) = other else { return None };
+                    match &self.insts[k as usize].op {
+                        Op::Cast(super::Cast::Bitcast, y)
+                            if matches!(self.types[self.type_of(*y).0 as usize], TypeDef::Float) =>
+                        {
+                            self.bounded(*y, depth)
+                        }
+                        _ => None,
+                    }
+                }
                 _ => None,
             }
         };
@@ -497,6 +518,7 @@ impl Module {
                     Op::Cast(super::Cast::Bitcast, y) if self.type_of(*y) == self.type_of(v) => {
                         of(*y)
                     }
+                    Op::Bin(super::Bin::And, _, _) => of_bits(*x),
                     Op::Select(_, a, b) => Some(of_bits(*a)?.max(of_bits(*b)?)),
                     Op::Phi(inc) if !inc.is_empty() && inc.len() <= 8 => {
                         let mut hi = f32::NEG_INFINITY;
@@ -540,6 +562,24 @@ impl Module {
                     (7, [_]) => Some(0.0),
                     (6, [x]) => of(*x),
                     (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
+                    // `exp2(x)` of a finite value: <= 1.0 for `-nonneg` (e.g. Beer-Lambert
+                    // transmittance `exp2(-k*d)`), and <= 2^(2^b) when `|x| <= 2^b <= 64`.
+                    (21, [x]) => {
+                        let b = of(*x)?;
+                        if let V::Inst(j) = *x
+                            && let Op::Bin(super::Bin::Sub, z, y) = &self.insts[j as usize].op
+                            && self.float_k(*z) == Some(0.0)
+                            && self.is_nonneg(*y, depth)
+                        {
+                            return Some(0.0);
+                        }
+                        (b <= 6.0).then(|| 2.0f32.powf(b).ceil())
+                    }
+                    // `sqrt(x)` of a provably finite non-negative value stays finite and <= 2^(b/2).
+                    (24, [x]) => {
+                        let b = of(*x)?;
+                        self.is_nonneg(*x, depth).then(|| (b * 0.5).ceil())
+                    }
                     (26..=29, [x]) => held(of(*x)? + 1.0),
                     // Of two numbers; or one of them the other way round: the
                     // minimum (36) of a constant and a maximum of another.
@@ -610,7 +650,7 @@ impl Module {
     /// Whether `a` and `b` denote the exact same SSA float value, looking
     /// through duplicate `Bitcast(x)` instructions emitted when two operands
     /// read the same integer-typed VGPR (never looks through `Sub`/`FAbs`).
-    fn same_float_val(&self, a: V, b: V) -> bool {
+    pub(crate) fn same_float_val(&self, a: V, b: V) -> bool {
         if a == b {
             return true;
         }

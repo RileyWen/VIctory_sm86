@@ -3729,4 +3729,164 @@ mod barycentric_tests {
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
     }
+
+    /// Hardware test (RTX 3080 + WARP): `VICTORY_HDR_CLAMP` clamps finite
+    /// overflow (`> 65024.0`, `< -65024.0`) and `±Inf` to `±65024.0` while
+    /// preserving in-range values, `-0.0`, and `NaN` (preventing FP16 RT `+Inf`
+    /// dark tiles while avoiding cutscene auto-exposure blackouts).
+    #[test]
+    #[cfg(windows)]
+    fn hdr_clamp_clamps_overflow_and_inf_but_preserves_nan_and_signed_zero() {
+        use super::bitcode::{Attr, Term};
+        use super::host::{Draw, Host};
+        use super::shader::Shader;
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Fullscreen-triangle VS (1 input POSITION -> SV_Position).
+        let mut s = Shader::new(false);
+        s.inputs = vec![element("POSITION", 0, 0)];
+        s.inputs[0].usage = 15;
+        s.outputs = vec![element("SV_Position", 3, 0)];
+        s.outputs[0].usage = 15;
+        s.outputs[0].interp = 4;
+        for col in 0..4 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let v = s.op(s.entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), v];
+            s.op(
+                s.entry,
+                "storeOutput.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                5,
+                &args,
+            );
+        }
+        s.m.terminate(s.entry, Term::Ret);
+        let vs = HostShader {
+            stage: HwStage::Vs,
+            dxil: s.finish(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+        };
+
+        // PS reads 4 raw f32 values from user_data SGPRs s[0..3] (`v_mov_b32 v2..v5, s0..s3`)
+        // so Inf, NaN, and -0.0 reach `clamp_hdr` bit-exact, then exports MRT0(v2..v5).
+        let words: [u32; 7] = [
+            0x7E04_0200, // v_mov_b32 v2, s0
+            0x7E06_0201, // v_mov_b32 v3, s1
+            0x7E08_0202, // v_mov_b32 v4, s2
+            0x7E0A_0203, // v_mov_b32 v5, s3
+            0xF800_180F,
+            2 | (3 << 8) | (4 << 16) | (5 << 24),
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![crate::native::RootParam {
+                root: crate::native::RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut target = element("SV_Target", 16, 0);
+        target.usage = 15;
+        let isg1 = container::signature(&[], true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let ps = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        validate(&ps);
+
+        let qnan = f32::from_bits(0x7FC0_0000);
+        let snan = f32::from_bits(0x7F80_0001);
+        let batches: [([f32; 4], [Option<f32>; 4]); 3] = [
+            (
+                [1.0e6, -1.0e6, f32::INFINITY, f32::NEG_INFINITY],
+                [Some(65024.0), Some(-65024.0), Some(65024.0), Some(-65024.0)],
+            ),
+            (
+                [65024.0, -65024.0, 65504.0, -65504.0],
+                [Some(65024.0), Some(-65024.0), Some(65024.0), Some(-65024.0)],
+            ),
+            (
+                [123.5, -0.0, qnan, snan],
+                [Some(123.5), Some(-0.0), None, None], // None => expect NaN
+            ),
+        ];
+
+        let vertices = [
+            -1.0, 1.0, 0.5, 1.0,
+            -1.0, -3.0, 0.5, 1.0,
+            3.0, 1.0, 0.5, 1.0,
+        ];
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            let (root, pso) = host.pipeline(&vs, &ps).expect("hdr_clamp pipeline");
+            for (bi, (inp, want)) in batches.iter().enumerate() {
+                let consts: Vec<u32> = inp.iter().map(|f| f.to_bits()).collect();
+                let out = host
+                    .draw(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: vec![(1, super::host::Root::Constants(consts))],
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &vertices,
+                            stride: 16,
+                            size: (4, 4),
+                            mesh_groups: 0,
+                        },
+                    )
+                    .expect("hdr_clamp draw");
+                let px = out[0];
+                for ch in 0..4 {
+                    match want[ch] {
+                        Some(w) => assert_eq!(
+                            px[ch].to_bits(),
+                            w.to_bits(),
+                            "{backend} batch={bi} ch={ch} in={:?}: got {} ({:#010x}), want {w}",
+                            inp[ch],
+                            px[ch],
+                            px[ch].to_bits()
+                        ),
+                        None => assert!(
+                            px[ch].is_nan(),
+                            "{backend} batch={bi} ch={ch} in=NaN: got {} ({:#010x}), want NaN",
+                            px[ch],
+                            px[ch].to_bits()
+                        ),
+                    }
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 host available for hdr_clamp test");
+    }
 }

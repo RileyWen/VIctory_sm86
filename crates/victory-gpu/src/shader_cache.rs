@@ -87,6 +87,9 @@ fn build() -> [u8; 32] {
             // the other way.
             "VICTORY_LOOPS_WAVE",
             "VICTORY_LDS_FIRST_INIT",
+            "VICTORY_HDR_CLAMP",
+            "VICTORY_SCALAR_MINMAX_SCC",
+            "VICTORY_NULL_VIEW_SIZE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -2640,7 +2640,9 @@ fn phase_s_fmad_prevents_cancellation_negative_epsilon_while_fusing_safe_mads() 
         "same-sign v_mac_f32(x, x, y*y) must fuse into FMad under DEFAULT"
     );
 
-    // Hardware check: sign-cancelling MAD/MAC/MAD_LEGACY must return exact +0.0.
+    // Hardware check: unfused sign-cancelling MAD/MAC must return exact +0.0.
+    // (`v_mad_legacy_f32` / VOP3 0x140 is decoded as single-rounding
+    // `v_fma_legacy_f32` on RDNA2 hardware, so it intentionally uses `FFMA`.)
     let cancel_cases: &[(f32, f32, f32)] = &[
         (-0.3, 0.3, 0.3f32 * 0.3f32),
         (0.7, -0.7, 0.7f32 * 0.7f32),
@@ -2651,11 +2653,8 @@ fn phase_s_fmad_prevents_cancellation_negative_epsilon_while_fusing_safe_mads() 
         .iter()
         .map(|&(a, b, c)| [a.to_bits(), b.to_bits(), c.to_bits(), 0])
         .collect();
-    for (label, body) in [
-        ("v_mad_f32", &mad_cancel),
-        ("v_mad_legacy_f32", &mad_leg_cancel),
-        ("v_mac_f32", &mac_cancel),
-    ] {
+    let _ = mad_leg_cancel;
+    for (label, body) in [("v_mad_f32", &mad_cancel), ("v_mac_f32", &mac_cancel)] {
         let sh = compile(body, fast_float::DEFAULT);
         run_cases(&sh, &cancel_in, |backend, i, _, got| {
             let f = f32::from_bits(got);
@@ -2693,4 +2692,100 @@ fn phase_s_fmad_prevents_cancellation_negative_epsilon_while_fusing_safe_mads() 
             "{backend} (v_mac_f32 nonneg) case {i}: got {f} ({got:#010x}), want {want}"
         );
     });
+}
+
+/// RDNA2 `s_min_*` / `s_max_*` set `SCC` when the first source wins
+/// (`VICTORY_SCALAR_MINMAX_SCC`, default on), reusing the existing `ISETP`
+/// predicate at zero instruction cost.
+#[test]
+fn scalar_min_max_set_scc_when_the_first_source_wins() {
+    let cases = [
+        ([0u32, 5, 0, 0], [1u32, 1, 0, 0]),
+        ([5, 0, 0, 0], [0, 0, 1, 1]),
+        ([7, 7, 0, 0], [0, 0, 0, 0]),
+        ([u32::MAX, 1, 0, 0], [1, 0, 0, 1]),
+        ([1, 0x8000_0000, 0, 0], [0, 1, 1, 0]),
+        ([0x8000_0000, 0, 0, 0], [1, 0, 0, 1]),
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    for (column, opcode) in (0x06..=0x09).enumerate() {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 2, 0, 1),   // s_min/max s2, s0, s1
+            sop2(0x0a, 3, 129, 128), // s_cselect_b32 s3, 1, 0
+            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
+        ]);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            assert_eq!(
+                got, cases[i].1[column],
+                "{backend}, opcode {opcode:#x}, case {i}"
+            );
+        });
+    }
+}
+
+/// Hardware test (RTX 3080 + WARP): both the SM86 native fast path
+/// (`fast_float::DEFAULT`, `FMin(|a|, |b|) < 2^-126` + single `FFMA`) and
+/// strict RDNA2 emulation (`fast_float = 0`) treat subnormal factors as zero
+/// in `v_mul_legacy_f32`, `v_mac_legacy_f32`, and `v_mad_legacy_f32` so
+/// `subnormal * Inf/NaN` never produces `+Inf` or `NaN` black/gray tiles.
+#[test]
+fn legacy_mul_mac_mad_flush_subnormal_times_inf_and_nan() {
+    use super::fast_float;
+    use super::lower::{TEST_FAST_FLOAT, TEST_RDNA};
+
+    let tiny = f32::from_bits(1);
+    let max_sub = f32::from_bits(0x007F_FFFF);
+    let cases: [([f32; 3], f32, f32); 8] = [
+        ([tiny, f32::INFINITY, 2.0], 0.0, 2.0),
+        ([-tiny, f32::NAN, 2.0], 0.0, 2.0),
+        ([f32::INFINITY, max_sub, -1.0], 0.0, -1.0),
+        ([f32::NEG_INFINITY, -max_sub, 1.5], 0.0, 1.5),
+        ([0.0, f32::INFINITY, 0.5], 0.0, 0.5),
+        ([tiny, 4.0, 1.0], 0.0, 1.0),
+        ([3.0, 4.0, 1.0], 12.0, 13.0),
+        ([-1.5, 2.0, 0.25], -3.0, -2.75),
+    ];
+    let inputs: Vec<[u32; 4]> = cases
+        .iter()
+        .map(|([a, b, c], _, _)| [a.to_bits(), b.to_bits(), c.to_bits(), 0])
+        .collect();
+
+    // v_mul_legacy_f32 v0, v1, v2
+    let mul_body = vec![(0x07u32 << 25) | (0 << 17) | (2 << 9) | (256 + 1)];
+    // v_mov_b32 v0, v3; v_mac_legacy_f32 v0, v1, v2 (VOP2 0x06)
+    let mac_body = vec![
+        0x7E00_0200 | (256 + 3),
+        (0x06u32 << 25) | (0 << 17) | (2 << 9) | (256 + 1),
+    ];
+    // v_mad_legacy_f32 v0, v1, v2, v3 (VOP3 0x140)
+    let mad_body = vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec();
+
+    for (mode, bits) in [("fast_native", fast_float::DEFAULT), ("strict_emu", 0u32)] {
+        TEST_RDNA.set(Some(0));
+        TEST_FAST_FLOAT.set(Some(bits));
+        let mul_sh = build_valu_cs(&mul_body);
+        let mac_sh = build_valu_cs(&mac_body);
+        let mad_sh = build_valu_cs(&mad_body);
+        TEST_FAST_FLOAT.set(None);
+        TEST_RDNA.set(None);
+
+        run_cases(&mul_sh, &inputs, |backend, i, _, got| {
+            let (src, want_mul, _) = cases[i];
+            let got_f = f32::from_bits(got);
+            assert!(
+                !got_f.is_nan() && got_f == want_mul,
+                "{backend}/{mode}: v_mul_legacy_f32({src:?}) = {got_f} ({got:#010x}), want {want_mul}"
+            );
+        });
+        for (name, sh) in [("v_mac_legacy_f32", &mac_sh), ("v_mad_legacy_f32", &mad_sh)] {
+            run_cases(sh, &inputs, |backend, i, _, got| {
+                let (src, _, want_mad) = cases[i];
+                let got_f = f32::from_bits(got);
+                assert!(
+                    !got_f.is_nan() && got_f == want_mad,
+                    "{backend}/{mode}: {name}({src:?}) = {got_f} ({got:#010x}), want {want_mad}"
+                );
+            });
+        }
+    }
 }

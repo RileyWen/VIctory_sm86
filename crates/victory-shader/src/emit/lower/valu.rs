@@ -639,17 +639,17 @@ impl<'a> Lower<'a> {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
-                    _ => self.legacy_mad(a, bb, acc, use_fmad),
+                    _ => self.legacy_mad(a, bb, acc),
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let use_fmad = (host_fast_float() & crate::emit::fast_float::FMAD != 0)
-                    && self.s.m.fmad_safe_unfused(a, bb, cc);
                 let r = if name == "v_mad_legacy_f32" {
-                    self.legacy_mad(a, bb, cc, use_fmad)
-                } else if use_fmad {
+                    self.legacy_mad(a, bb, cc)
+                } else if (host_fast_float() & crate::emit::fast_float::FMAD != 0)
+                    && self.s.m.fmad_safe_unfused(a, bb, cc)
+                {
                     self.fmad(a, bb, cc)
                 } else {
                     let m = self.s.m.bin(c, Bin::Mul, a, bb);

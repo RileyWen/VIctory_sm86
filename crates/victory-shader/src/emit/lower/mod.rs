@@ -138,6 +138,37 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
+
+/// Largest finite value [`Lower::clamp_hdr`] lets a pixel colour output be:
+/// `R11G11B10_FLOAT`'s max (`65024.0`, the tightest ceiling across the console's
+/// HDR formats; `R9G9B9E5` clamps at `65408.0`, FP16 overflows to `+Inf` past
+/// `65504.0`).
+const HDR_MAX: f32 = 65024.0;
+
+/// Smallest positive normal IEEE-754 `f32` (`2^-126`): RDNA2 flushes
+/// subnormals (`|x| < 2^-126`) to zero in legacy multiply/multiply-add.
+const SMALLEST_NORMAL_F32_BITS: u32 = 0x0080_0000;
+
+/// Whether pixel float colour outputs are held to `[-65024, 65024]` while
+/// preserving `NaN` unchanged (default on; `VICTORY_HDR_CLAMP=0`: off).
+pub(super) fn hdr_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// Whether `s_min_*` / `s_max_*` set `SCC` when the first source wins, as RDNA2
+/// does (default on; `VICTORY_SCALAR_MINMAX_SCC=0`: off).
+pub(super) fn scalar_minmax_scc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCALAR_MINMAX_SCC").is_none_or(|v| v != "0"))
+}
+
+/// Whether `descriptor_data` reports a null view as at least 1 texel / 1 level
+/// (default on; `VICTORY_NULL_VIEW_SIZE=0`: raw `0 - 1`).
+pub(super) fn null_view_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_VIEW_SIZE").is_none_or(|v| v != "0"))
+}
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
@@ -4405,15 +4436,74 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// Returns `Some(is_zero)` if `0 × anything = 0` needs a runtime guard, or
-    /// `None` when a plain IEEE product is provably exact (same operand, both
-    /// finite, or either operand a non-zero finite constant).
+    /// Clamp a pixel shader float colour export to `[-65024.0, 65024.0]` while
+    /// preserving `NaN` and `±0.0` unchanged (`VICTORY_HDR_CLAMP`, default on).
     ///
-    /// When neither factor is provably finite and `float_simplify()` or
-    /// `rdna::LEGACY` is active, emits the 3-op SM86 native guard
-    /// `FMin(|a|, |b|) == 0.0` (IEEE `minNum` skips NaN and `|a|`/`|b|` fold
-    /// into `FMNMX` modifiers for free, handling both `0 * Inf = 0` and
-    /// `0 * NaN = 0` with one predicate register).
+    /// Console HDR render targets (`R9G9B9E5` / `R11G11B10_FLOAT`) clamp bright
+    /// specular highlights instead of writing `+Inf`; host FP16 stand-ins store
+    /// values past `65504.0` as `+Inf`, which poisons tile-wide averages
+    /// (`CS_TransmissionVolumetrics_Tiled*`) and bloom/tonemap passes into dark
+    /// gray/black blocks. Tiered by static `bounded()` proofs:
+    /// - `bounded <= 15.0` (`|f| <= 32768`, finite non-NaN): **0 ops**.
+    /// - `bounded > 15.0` (finite non-NaN): **2 ops** (`FMax(-65024)` + `FMin(65024)`).
+    /// - Dynamic unknown (may be `±Inf` or `NaN`): **5 pure INT32 ops**
+    ///   checking `0x477E_0001 <= (bits & 0x7FFF_FFFF) <= 0x7F80_0000` in one
+    ///   unsigned range compare, clamping `(65024, +Inf]` to `±65024.0` while
+    ///   leaving every `NaN` payload bit-identical (preventing auto-exposure
+    ///   cutscene blackouts).
+    pub(super) fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        if let Some(bound) = self.s.m.bounded(f, 12) {
+            if bound <= 15.0 {
+                return f;
+            }
+            let min = self.s.m.f32((-HDR_MAX).to_bits());
+            let max = self.s.m.f32(HDR_MAX.to_bits());
+            let lo = self.binary(35, f, min);
+            return self.binary(36, lo, max);
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let abs_mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, abs_mask);
+        let over_lo = self.s.m.i32(HDR_MAX.to_bits() + 1); // 0x477E_0001
+        let delta = self.s.m.bin(c, Bin::Sub, abs, over_lo);
+        // 0x7F80_0001 (first NaN) - 0x477E_0001 = 0x3802_0000:
+        // unsigned `< 0x3802_0000` matches strictly `(65024.0, +Inf]`, excluding NaN.
+        let span = self.s.m.i32(0x7F80_0001 - (HDR_MAX.to_bits() + 1));
+        let over = self.s.m.cmp(c, pred::IULT, delta, span);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let hdr_max_bits = self.s.m.i32(HDR_MAX.to_bits());
+        let clamped = self.s.m.bin(c, Bin::Or, sign, hdr_max_bits);
+        let out = self.s.m.select(c, over, clamped, bits);
+        self.as_float(out)
+    }
+
+    /// Flush IEEE-754 f32 subnormals (`|x| < 2^-126`) to a zero of the same
+    /// sign, matching RDNA2 legacy multiply-add input flushing in strict mode
+    /// (`VICTORY_FAST_FLOAT=0`).
+    fn flush_subnormal(&mut self, x: V) -> V {
+        let c = self.cur;
+        let mag = self.unary(6, x);
+        let smallest = self.s.m.f32(SMALLEST_NORMAL_F32_BITS);
+        let tiny = self.s.m.cmp(c, pred::OLT, mag, smallest);
+        let zero = self.s.m.f32(0);
+        let signed = self.s.m.bin(c, Bin::Mul, x, zero);
+        self.s.m.select(c, tiny, signed, x)
+    }
+
+    /// Zero/subnormal-factor predicate for `v_mul_legacy_f32` /
+    /// `v_mac_legacy_f32` / `v_mad_legacy_f32`: returns `None` when the
+    /// product can never be `0/subnormal * Inf/NaN`, or `Some(pred)` which is
+    /// `true` whenever either factor is zero or subnormal (`|x| < 2^-126`).
+    ///
+    /// On SM86, testing `FMin(|a|, |b|) < 2^-126` instead of `== 0.0` adds
+    /// **0 instructions** (`FMNMX` folds `|a|,|b|`; `FSETP.LT` compares against
+    /// `0x0080_0000`), works whether or not the GPU flushes denorms, and stops
+    /// `subnormal * Inf -> +Inf` black/gray tile poisoning.
     fn legacy_mul_zero_guard(&mut self, a: V, b: V) -> Option<V> {
         let c = self.cur;
         if host_fast_float() & super::fast_float::LEGACY_MUL != 0 {
@@ -4421,36 +4511,46 @@ impl<'a> Lower<'a> {
         }
         let rdna_legacy = host_rdna() & super::rdna::LEGACY != 0;
         let simplify = rdna_legacy || float_simplify();
-        let zero = self.s.m.f32(0);
+        let smallest_f = f32::from_bits(SMALLEST_NORMAL_F32_BITS);
+        let smallest = self.s.m.f32(SMALLEST_NORMAL_F32_BITS);
         if simplify {
             let (fa, fb) = (
                 self.s.m.bounded(a, 12).is_some(),
                 self.s.m.bounded(b, 12).is_some(),
             );
-            let not_zero =
-                |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || (fa && fb) || not_zero(self, a) || not_zero(self, b) {
+            let not_zero = |l: &Self, x: V| {
+                l.s.m
+                    .float_k(x)
+                    .is_some_and(|k| k.abs() >= smallest_f && k.is_finite())
+            };
+            if self.s.m.same_float_val(a, b)
+                || (fa && fb)
+                || not_zero(self, a)
+                || not_zero(self, b)
+            {
                 return None;
             }
             if fa || fb {
                 let asked = if fa { a } else { b };
-                return Some(self.s.m.cmp(c, pred::OEQ, asked, zero));
+                let mag = self.unary(6, asked);
+                return Some(self.s.m.cmp(c, pred::OLT, mag, smallest));
             }
-            // Fast 3-op SM86/RDNA guard: `FMin(|a|, |b|) == 0.0` handles both
-            // `0 * Inf = 0` and `0 * NaN = 0` (minNum skips NaN). Only skips
-            // preserving `-0.0` sign when strict mode is not requested.
+            // Fast 3-op SM86/RDNA guard: `FMin(|a|, |b|) < 2^-126` handles
+            // `0 * Inf = 0`, `0 * NaN = 0`, `subnormal * Inf = 0`, and
+            // `subnormal * NaN = 0` (`minNum` skips NaN).
             if rdna_legacy || host_fast_float() != 0 {
                 let (aa, bb) = (self.unary(6, a), self.unary(6, b));
                 let asked = self.binary(36, aa, bb);
-                return Some(self.s.m.cmp(c, pred::OEQ, asked, zero));
+                return Some(self.s.m.cmp(c, pred::OLT, asked, smallest));
             }
         }
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let (aa, bb) = (self.unary(6, a), self.unary(6, b));
+        let az = self.s.m.cmp(c, pred::OLT, aa, smallest);
+        let bz = self.s.m.cmp(c, pred::OLT, bb, smallest);
         Some(self.s.m.bin(c, Bin::Or, az, bz))
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0/subnormal × anything = +0`, as on RDNA2.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
@@ -4463,13 +4563,16 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// `legacy_mul(a, b) + acc`: fuses into a single-cycle `FMad` (`FFMA`)
-    /// whenever [`fast_float::FMAD`] is active — zero guards for provably
-    /// safe operands (~70%+), and `Select(z, acc, FMad(a, b, acc))` when a
-    /// dynamic `0 * Inf/NaN = 0` guard is required.
-    fn legacy_mad(&mut self, a: V, b: V, acc: V, use_fmad: bool) -> V {
+    /// `v_mac_legacy_f32` / `v_mad_legacy_f32` (both decoded as single-rounding
+    /// `v_fma_legacy_f32` on RDNA2):
+    /// - Fast SM86 path (`VICTORY_FAST_FLOAT != 0`): single-cycle `FMad`
+    ///   (`FFMA`) with zero-overhead `FMin(|a|, |b|) < 2^-126` guard
+    ///   (`0` guard ops on statically safe operands, `3` ops on dynamic ones).
+    /// - Strict RDNA2 path (`VICTORY_FAST_FLOAT == 0`): full 3-operand
+    ///   `flush_subnormal` + `+0.0 + acc` signed-zero emulation.
+    fn legacy_mad(&mut self, a: V, b: V, acc: V) -> V {
         let c = self.cur;
-        if use_fmad {
+        if host_fast_float() != 0 {
             let guard = self.legacy_mul_zero_guard(a, b);
             let fma = self.fmad(a, b, acc);
             return match guard {
@@ -4477,8 +4580,18 @@ impl<'a> Lower<'a> {
                 Some(z) => self.s.m.select(c, z, acc, fma),
             };
         }
-        let m = self.legacy_mul(a, b);
-        self.s.m.bin(c, Bin::Add, m, acc)
+        let (a, b, acc) = (
+            self.flush_subnormal(a),
+            self.flush_subnormal(b),
+            self.flush_subnormal(acc),
+        );
+        let fma = self.fmad(a, b, acc);
+        let zero = self.s.m.f32(0);
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let either = self.s.m.bin(c, Bin::Or, az, bz);
+        let plain = self.s.m.bin(c, Bin::Add, zero, acc);
+        self.s.m.select(c, either, plain, fma)
     }
 
     // ---- lane booleans ----
