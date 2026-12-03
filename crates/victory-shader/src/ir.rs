@@ -861,9 +861,20 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // (block, the block come from, what is known on the way in)
         type State = (usize, usize, Facts);
         let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
+        let vcc = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == VCC || c == VCC + 1);
         let none_left = |inst: &Inst, facts: &Facts| {
             let mut dwords = inst.reads.iter().filter(|r| exec(r)).peekable();
             dwords.peek().is_some() && dwords.all(|r| facts.0.contains(&r.1))
+        };
+        let vcc_empty = |inst: &Inst, facts: &Facts| {
+            let mut dwords = inst.reads.iter().filter(|r| vcc(r)).peekable();
+            dwords.peek().is_some() && dwords.all(|r| facts.0.contains(&r.1))
+        };
+        let op_empty = |op: &Operand, inst: &Inst, facts: &Facts| match *op {
+            Operand::Const(128) | Operand::Literal(0) => true,
+            Operand::Scalar { code, dwords } if code != gfx10::NULL => (0..dwords)
+                .all(|i| inst.read(Reg::S(code + i)).is_some_and(|v| facts.0.contains(&v))),
+            _ => false,
         };
         let Some(branch) = p.blocks[b].insts.last() else {
             return false;
@@ -873,8 +884,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if facts.0.is_empty() {
             return false;
         }
-        // The states after (block, from, facts): one if the block's exit is decided (none if
-        // it leaves the region), else each way on.
+        // The states after (block, from, facts): whether any outgoing edge leaves
+        // the region (`exits`), plus the successor states remaining inside.
         let step = |(x, from, mut facts): State| -> (bool, Vec<State>) {
             let block = &p.blocks[x];
             let at = block.preds.iter().position(|&q| q == from);
@@ -909,38 +920,84 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 let none = none_left(inst, &facts);
                 let mut empty = vec![false; inst.writes.len()];
                 let mut scc = None;
-                if matches!(name, "s_mov_b32" | "s_mov_b64")
-                    && inst.reads.len() == inst.writes.len()
-                    && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
-                {
-                    for (e, r) in empty.iter_mut().zip(&inst.reads) {
-                        *e = facts.0.contains(&r.1);
+                let sop_src = match &inst.fields {
+                    Fields::Sop { src, .. } => src.as_slice(),
+                    _ => &[],
+                };
+                if matches!(name, "s_mov_b32" | "s_mov_b64") {
+                    if let [s] = sop_src
+                        && matches!(s, Operand::Const(128) | Operand::Literal(0))
+                    {
+                        empty.fill(true);
+                    } else if inst.reads.len() == inst.writes.len()
+                        && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
+                    {
+                        for (e, r) in empty.iter_mut().zip(&inst.reads) {
+                            *e = facts.0.contains(&r.1);
+                        }
                     }
-                } else if none && name.contains("saveexec") {
+                } else if let [s0, s1] = sop_src
+                    && (matches!(name, "s_and_b32" | "s_and_b64")
+                        && (op_empty(s0, inst, &facts) || op_empty(s1, inst, &facts))
+                        || matches!(name, "s_andn2_b32" | "s_andn2_b64")
+                            && op_empty(s0, inst, &facts)
+                        || matches!(name, "s_andn1_b32" | "s_andn1_b64")
+                            && op_empty(s1, inst, &facts)
+                        || matches!(
+                            name,
+                            "s_or_b32" | "s_or_b64" | "s_xor_b32" | "s_xor_b64"
+                        ) && op_empty(s0, inst, &facts)
+                            && op_empty(s1, inst, &facts))
+                {
+                    for (e, w) in empty.iter_mut().zip(&inst.writes) {
+                        *e = matches!(w.0, Reg::S(_));
+                    }
+                    scc = Some(false);
+                } else if let [s0, s1] = sop_src
+                    && matches!(name, "s_cselect_b32" | "s_cselect_b64")
+                    && op_empty(s0, inst, &facts)
+                    && op_empty(s1, inst, &facts)
+                {
+                    empty.fill(true);
+                } else if name.contains("saveexec")
+                    && (none
+                        || name.starts_with("s_and_saveexec")
+                            && matches!(sop_src, [s0] if op_empty(s0, inst, &facts)))
+                {
                     // (the old EXEC is saved; `and` and `andn1` keep lanes of it only)
-                    let narrows = name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
+                    let narrows = name.starts_with("s_and_saveexec")
+                        || none && name.starts_with("s_andn1_saveexec");
                     for (e, w) in empty.iter_mut().zip(&inst.writes) {
                         *e = match w.0 {
                             Reg::S(_) if exec(w) => narrows,
-                            Reg::S(_) => true,
+                            Reg::S(_) => none,
                             _ => false,
                         };
                     }
                     scc = narrows.then_some(false);
-                } else if none && name.starts_with("v_cmpx") {
+                } else if none && (name.starts_with("v_cmp_") || name.starts_with("v_cmpx_")) {
+                    // Any vector compare masks its destination (VCC, SGPR pair, or EXEC) by EXEC.
                     empty.fill(true);
                 }
                 for (e, w) in empty.into_iter().zip(&inst.writes) {
                     set(&mut facts, w.1, e, if w.0 == Reg::Scc { scc } else { None });
                 }
             }
-            let on = |t: usize, facts: Facts| (t != target && inside[t]).then_some((t, x, facts));
+            let leaves = |t: usize| t == target || !inside[t];
             match block.exit {
-                Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
+                Exit::Jump(t) => {
+                    if leaves(t) {
+                        (true, Vec::new())
+                    } else {
+                        (false, vec![(t, x, facts)])
+                    }
+                }
                 Exit::Branch { taken, not_taken } => {
                     let decided = block.insts.last().and_then(|last| match last.name() {
                         "s_cbranch_execz" => none_left(last, &facts).then_some(taken),
                         "s_cbranch_execnz" => none_left(last, &facts).then_some(not_taken),
+                        "s_cbranch_vccz" => vcc_empty(last, &facts).then_some(taken),
+                        "s_cbranch_vccnz" => vcc_empty(last, &facts).then_some(not_taken),
                         name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => last
                             .read(Reg::Scc)
                             .and_then(|v| facts.1.get(&v))
@@ -948,50 +1005,80 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                         _ => None,
                     });
                     match decided {
-                        Some(t) => (true, on(t, facts).into_iter().collect()),
-                        None => (
-                            false,
-                            on(taken, facts.clone()).into_iter().chain(on(not_taken, facts)).collect(),
-                        ),
+                        Some(t) => {
+                            if leaves(t) {
+                                (true, Vec::new())
+                            } else {
+                                (false, vec![(t, x, facts)])
+                            }
+                        }
+                        None => {
+                            let exits = leaves(taken) || leaves(not_taken);
+                            let mut next = Vec::with_capacity(2);
+                            if !leaves(taken) {
+                                next.push((taken, x, facts.clone()));
+                            }
+                            if !leaves(not_taken) {
+                                next.push((not_taken, x, facts));
+                            }
+                            (exits, next)
+                        }
                     }
                 }
-                Exit::End | Exit::Indirect => (false, Vec::new()),
+                Exit::End | Exit::Indirect => (true, Vec::new()),
             }
         };
-        let mut seen: HashSet<State> = HashSet::new();
-        let mut work = vec![(first, b, facts)];
+        // Build the reachable state graph under EXEC == 0. Any reachable state from
+        // which `target` cannot be reached (even across undecided inner branches) is
+        // a guaranteed stall: once entered with EXEC == 0, execution can never leave
+        // the region and will hit the lowering's iteration bound and abort.
+        let mut ids: HashMap<State, usize> = HashMap::new();
+        let mut states: Vec<State> = Vec::new();
+        let mut rev_edges: Vec<Vec<usize>> = Vec::new();
+        let mut can_exit: Vec<bool> = Vec::new();
+        let mut work: Vec<usize> = Vec::new();
+        let start = (first, b, facts);
+        ids.insert(start.clone(), 0);
+        states.push(start);
+        rev_edges.push(Vec::new());
+        can_exit.push(false);
+        work.push(0);
         // (states followed in all; past that the region is taken not to stall, as before)
         let mut budget = 20_000u32;
-        while let Some(start) = work.pop() {
-            if !seen.insert(start.clone()) {
-                continue;
+        while let Some(u) = work.pop() {
+            budget -= 1;
+            if budget == 0 {
+                return false;
             }
-            let mut chain = vec![start.clone()];
-            let mut at = start;
-            loop {
-                budget -= 1;
-                if budget == 0 {
-                    return false;
-                }
-                let (decided, next) = step(at);
-                if !decided {
-                    work.extend(next);
-                    break;
-                }
-                let Some(next) = next.into_iter().next() else {
-                    break;
+            let (exits, next) = step(states[u].clone());
+            if exits {
+                can_exit[u] = true;
+            }
+            for s in next {
+                let v = if let Some(&id) = ids.get(&s) {
+                    id
+                } else {
+                    let id = states.len();
+                    ids.insert(s.clone(), id);
+                    states.push(s);
+                    rev_edges.push(Vec::new());
+                    can_exit.push(false);
+                    work.push(id);
+                    id
                 };
-                if chain.contains(&next) {
-                    return true;
-                }
-                if !seen.insert(next.clone()) {
-                    break;
-                }
-                chain.push(next.clone());
-                at = next;
+                rev_edges[v].push(u);
             }
         }
-        false
+        let mut exit_work: Vec<usize> = (0..can_exit.len()).filter(|&i| can_exit[i]).collect();
+        while let Some(v) = exit_work.pop() {
+            for &u in &rev_edges[v] {
+                if !can_exit[u] {
+                    can_exit[u] = true;
+                    exit_work.push(u);
+                }
+            }
+        }
+        can_exit.iter().any(|&ok| !ok)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1927,6 +2014,57 @@ mod tests {
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
         assert!(without_skips(&idle, false).is_none());
         assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+    }
+
+    #[test]
+    fn a_skip_around_a_vccz_loop_with_inner_scalar_loop_is_kept() {
+        // Standalone `v_cmp_eq_u32 vcc, s6, v3; s_cbranch_vccz` loop: with EXEC == 0,
+        // `v_cmp_eq_u32` writes vcc = 0 so `s_cbranch_vccz` is always taken -> stalls.
+        let vccz_loop = skip(
+            &[
+                0xBE86_0380, // 0: s_mov_b32 s6, 0
+                0x8106_8106, // 1: outer: s_add_i32 s6, s6, 1
+                0x7D84_0606, // 2: v_cmp_eq_u32 vcc, s6, v3
+                0xBF86_FFFD, // 3: s_cbranch_vccz outer (-3 -> word 1)
+            ],
+            &[],
+        );
+        assert_eq!(skips(&vccz_loop), 1);
+        assert!(without_skips(&vccz_loop, false).is_none());
+        assert!(without_skips(&vccz_loop, true).is_none());
+
+        // Exact CFG of `CS_TransmissionVolumetrics_Tiled_LocalLights` (0x2ea4..0x48c4):
+        // an outer `s_cbranch_vccz` loop enclosing an inner undecided `s_cbranch_scc0` loop.
+        // Neither exit of the inner `s_cbranch_scc0` can reach the skip join when EXEC == 0.
+        let nested = skip(
+            &[
+                0xBE86_0380, // 0: s_mov_b32 s6, 0
+                0xBE87_0380, // 1: outer: s_mov_b32 s7, 0
+                0x8107_8107, // 2: inner: s_add_i32 s7, s7, 1
+                0xBF06_8207, // 3: s_cmp_eq_u32 s7, 2
+                0xBF84_FFFD, // 4: s_cbranch_scc0 inner (-3 -> word 2)
+                0x8106_8106, // 5: s_add_i32 s6, s6, 1
+                0x7D84_0606, // 6: v_cmp_eq_u32 vcc, s6, v3
+                0xBF86_FFF9, // 7: s_cbranch_vccz outer (-7 -> word 1)
+            ],
+            &[],
+        );
+        assert_eq!(skips(&nested), 1);
+        assert!(without_skips(&nested, false).is_none());
+        assert!(without_skips(&nested, true).is_none());
+
+        // A finite scalar loop whose exit reaches the skip join directly does not trap
+        // under EXEC == 0 and is still eligible for skip removal.
+        let finite_scalar = skip(
+            &[
+                0xBE86_0380, // 0: s_mov_b32 s6, 0
+                0x8106_8106, // 1: loop: s_add_i32 s6, s6, 1
+                0xBF06_8206, // 2: s_cmp_eq_u32 s6, 2
+                0xBF84_FFFD, // 3: s_cbranch_scc0 loop (-3 -> word 1)
+            ],
+            &[],
+        );
+        assert_eq!(skips(&without_skips(&finite_scalar, true).expect("left out")), 0);
     }
 
     #[test]

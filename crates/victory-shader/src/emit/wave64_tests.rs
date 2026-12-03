@@ -1869,3 +1869,89 @@ fn local_native32_front_back_dual_append_and_write_tag_run_on_hardware() {
     assert_eq!(back, exp_back, "BACK slots overwritten or missing!");
     eprintln!("ran on hardware (local_native32 FRONT+BACK 16 groups): 512+512 unique slots, 0 overwrites");
 }
+
+/// Regression test for `CS_TransmissionVolumetrics_Tiled_LocalLights` (0x2ea4..0x48c4):
+/// `ir::without_skips` must keep an `s_cbranch_execz` guarding an outer `v_cmp_eq_u32` +
+/// `s_cbranch_vccz` loop that contains an inner `s_cmp_eq_u32` + `s_cbranch_scc0` loop and
+/// `v_readfirstlane_b32`. When `s0 == 0` (no lane active inside the skip), the wave-wide
+/// skip must jump cleanly to the post-merge UAV store instead of spinning 4,096 times and
+/// aborting the shader before writing its output.
+#[test]
+fn skip_around_vccz_loop_does_not_abort_when_no_lane_is_active() {
+    let words = [
+        0x7E04_0280, //  0: v_mov_b32 v2, 0          (loop word counter)
+        0x7E06_0282, //  1: v_mov_b32 v3, 2          (loop target word = 2 -> 3 outer iterations)
+        0x7E08_0280, //  2: v_mov_b32 v4, 0          (per-lane accumulated count)
+        0x7D88_0000, //  3: v_cmp_gt_u32 vcc, s0, v0 (v0 < s0)
+        0xBE8C_246A, //  4: s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_000C, //  5: s_cbranch_execz +12 -> word 18 (after)
+        // outer: (word 6)
+        0x7E0C_0502, //  6: v_readfirstlane_b32 s6, v2
+        0xBE87_0380, //  7: s_mov_b32 s7, 0
+        // inner: (word 8)
+        0x8107_8107, //  8: s_add_i32 s7, s7, 1
+        0x4A08_0881, //  9: v_add_nc_u32 v4, 1, v4
+        0xBF06_8207, // 10: s_cmp_eq_u32 s7, 2
+        0xBF84_FFFC, // 11: s_cbranch_scc0 inner (-4 -> word 8)
+        // outer latch: (word 12)
+        0x7D84_0606, // 12: v_cmp_eq_u32 vcc, s6, v3
+        0xBF87_0003, // 13: s_cbranch_vccnz +3 -> word 17 (break)
+        0x8106_8106, // 14: s_add_i32 s6, s6, 1
+        0x7E04_0206, // 15: v_mov_b32 v2, s6
+        0xBF86_FFF5, // 16: s_cbranch_vccz outer (-11 -> word 6)
+        // break: (word 17)
+        0xBF80_0000, // 17: s_nop 0
+        // after: (word 18)
+        0xBEFE_040C, // 18: s_mov_b64 exec, s[12:13]
+        0x4A08_08FF,
+        0x1234_5600, // 19..20: v_add_nc_u32 v4, 0x12345600, v4
+        0x7D84_0080, // 21: v_cmp_eq_u32 vcc, 0, v0  (only lane 0 stores to dword 0)
+        0xBE8C_246A, // 22: s_and_saveexec_b64 s[12:13], vcc
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 4 << 8, // 23..24: buffer_store_dword v4, off, s[8:11], 0
+        0xBEFE_040C, // 25: s_mov_b64 exec, s[12:13]
+    ];
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert!(
+        ir::without_skips(&p, true).is_none(),
+        "skip guarding nested vccz+scc0 loop must be preserved by ir::without_skips"
+    );
+
+    // Run through the same `widen()` path as live translation (with 32-lane host wave).
+    let container = crate::Container {
+        digest: [0; 16],
+        version: (1, 0),
+        parts: Vec::new(),
+    };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let (shader, wave) = super::widen(&container, &native, &p, false, false, false, false)
+        .expect("widen must succeed with wave-wide skip");
+    assert_ne!(wave, Some(64), "must lower to 32-lane host waves");
+
+    // Also validate under `VICTORY_WRITE_TAG=1`.
+    super::WRITE_TAG_FOR_TESTS.with(|f| f.set(Some(true)));
+    let (tagged, tagged_wave) = super::widen(&container, &native, &p, false, false, false, false)
+        .expect("write-tagged widen must succeed");
+    super::WRITE_TAG_FOR_TESTS.with(|f| f.set(None));
+    lower::TEST_HOST_WAVE.set(was);
+    assert_ne!(tagged_wave, Some(64));
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        for s in [&shader, &tagged] {
+            let mut copy = s.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
+
+    // Dispatch on real 32-lane hardware across all boundary lane counts:
+    // - s0 = 0: NO lanes enter the loop -> must skip cleanly and still write 0x12345600!
+    // - s0 = 1, 40, 64: lane 0 runs 3 outer * 2 inner = 6 increments -> 0x12345606.
+    for (s0, expected) in [(0u32, 0x1234_5600u32), (1, 0x1234_5606), (40, 0x1234_5606), (64, 0x1234_5606)] {
+        let Some(out) = dispatched(&shader, &[s0]) else {
+            return;
+        };
+        assert_eq!(out, expected, "unexpected output for s0={s0}");
+    }
+    eprintln!("ran on hardware: skip around nested vccz+scc0 loop does not abort when s0=0");
+}
