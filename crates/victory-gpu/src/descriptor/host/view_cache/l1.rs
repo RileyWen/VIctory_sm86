@@ -195,6 +195,36 @@ impl<E> ThreadViewL1<E> {
         Some((set.ways[matched].entry.as_ref().expect("checked Some above"), listed))
     }
 
+    /// Lock-free 4-way entry lookup without mutating per-recording `Listed`
+    /// state (used by `table_entry_in_heap` direct-slot fast paths).
+    #[inline]
+    pub(crate) fn lookup_entry_only(
+        &mut self,
+        key: ListViewKey,
+        is_valid: impl Fn(&E) -> bool,
+    ) -> Option<Arc<E>> {
+        self.sync_epoch();
+        let set = &mut self.sets[Self::set_index_with_mask(key, self.mask)];
+        let matched = if set.ways[0].key == key && set.ways[0].entry.is_some() {
+            Some(0usize)
+        } else if set.ways[1].key == key && set.ways[1].entry.is_some() {
+            Some(1usize)
+        } else if set.ways[2].key == key && set.ways[2].entry.is_some() {
+            Some(2usize)
+        } else if set.ways[3].key == key && set.ways[3].entry.is_some() {
+            Some(3usize)
+        } else {
+            None
+        }?;
+        if !is_valid(set.ways[matched].entry.as_ref().expect("checked Some above")) {
+            set.ways[matched].clear();
+            return None;
+        }
+        let out = set.ways[matched].entry.as_ref().map(Arc::clone);
+        set.touch(matched);
+        out
+    }
+
     /// Inserts or updates `key` in the 4-way set, replacing an empty way or the
     /// tree-PLRU victim way on miss.
     #[inline]

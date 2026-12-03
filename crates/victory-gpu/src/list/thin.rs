@@ -583,6 +583,24 @@ pub(crate) fn line(frames: f64) {
             tm[0], tc[0], tm[1], tc[1], tm[2], tc[2], tm[3], tc[3], cbv_slots, listed_slots, tm[4], tc[4],
         );
     }
+    let mm = [0, 1, 2, 3, 4].map(|i| crate::draw::MISS_LOOP_SPLIT_NS[i].swap(0, Relaxed) as f64 / 1e6 / frames);
+    let mc = [0, 1, 2, 3, 4].map(|i| crate::draw::MISS_LOOP_SPLIT_CNT[i].swap(0, Relaxed) as f64 / frames);
+    let uav_miss = crate::draw::MISS_LOOP_SPLIT_CNT[5].swap(0, Relaxed) as f64 / frames;
+    let uav_fresh = crate::draw::MISS_LOOP_SPLIT_NS[5].swap(0, Relaxed) as f64 / frames;
+    if mc.iter().sum::<f64>() > 0.0 {
+        tracing::info!(
+            "State::tables miss_loop split per frame (all threads): cbv={:.1}ms ({:.0}), make_listed={:.1}ms ({:.0}), read_buf={:.1}ms ({:.0}), read_tex={:.1}ms ({:.0}), note_misc={:.1}ms ({:.0}); has_uav tables: miss={:.0}, fresh_hit={:.0}",
+            mm[0], mc[0], mm[1], mc[1], mm[2], mc[2], mm[3], mc[3], mm[4], mc[4], uav_miss, uav_fresh,
+        );
+    }
+    let rb_skip = crate::draw::ROOT_BIND_STATS[0].swap(0, Relaxed) as f64 / frames;
+    let rb_iss = crate::draw::ROOT_BIND_STATS[1].swap(0, Relaxed) as f64 / frames;
+    if rb_skip + rb_iss > 0.0 {
+        let pct = 100.0 * rb_skip / (rb_skip + rb_iss);
+        tracing::info!(
+            "State::bind root_cache per frame (all threads): skipped={rb_skip:.0}, issued={rb_iss:.0} ({pct:.1}% deduped)"
+        );
+    }
 }
 
 #[inline]

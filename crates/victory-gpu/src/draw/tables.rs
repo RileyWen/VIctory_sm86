@@ -5,6 +5,11 @@ use super::*;
 pub(crate) static TABLES_SPLIT_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(crate) static TABLES_SPLIT_CNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Fine-grained X-ray inside `State::tables()` `miss_loop` (`VICTORY_XRAY_THIN=1` only):
+/// `[0]=cbv_slot, [1]=make_listed_into, [2]=readable_buf, [3]=readable_tex, [4]=note_misc, [5]=uav_miss_tables(cnt)/uav_fresh_tables(ns)`.
+pub(crate) static MISS_LOOP_SPLIT_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static MISS_LOOP_SPLIT_CNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Snapshot fallback logical slot buckets (`last_idx >= host.count()`):
 /// `[0]=<960k (shrink-DYNAMIC candidate), [1]=960k..1M, [2]=>=1M (past NV cap), [3]=max_idx`.
 static OVERFLOW_SLOTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -134,6 +139,8 @@ impl State {
         let refresh_epoch = list.refresh_epoch();
         let mut local_ns = [0u64; 6];
         let mut local_cnt = [0u64; 6];
+        let mut miss_ns = [0u64; 6];
+        let mut miss_cnt = [0u64; 6];
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         // Resolve each group's `(table, heap, host)` once for all three passes
@@ -351,6 +358,9 @@ impl State {
                     }
                     continue;
                 }
+                if xray && group.has_uav {
+                    miss_ns[5] += 1;
+                }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| raw_cbv || u.kind != ResourceType::Cbv) {
@@ -488,6 +498,9 @@ impl State {
             let depth_before = TESTED_DEPTH.get();
             TESTED_DEPTH.set((depth_before.0, false));
             let _ = crate::residency::take_staging_deferred();
+            if xray && group.has_uav {
+                miss_cnt[5] += 1;
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -501,7 +514,9 @@ impl State {
                 // with zero staging, zero scratch copy, and zero `cbv_defers`; fall back to
                 // 256B-aligned scratch only for unbacked or non-16B-aligned CBVs.
                 if let Some((address, size)) = crate::descriptor::constant_from_words(cached_words) {
+                    let t_cbv = xray.then(std::time::Instant::now);
                     cbv_cnt += 1;
+                    let mut done_cbv = false;
                     if raw_cbv {
                         if let Some((shadow, offset, bytes, _)) =
                             crate::descriptor::host::resolve_raw_cbv(address, size)
@@ -523,30 +538,38 @@ impl State {
                                     len: bytes,
                                 },
                             ));
-                            continue;
-                        }
-                        if size == 0 {
+                            done_cbv = true;
+                        } else if size == 0 {
                             host.make_null_into(index, batch);
-                            continue;
+                            done_cbv = true;
                         }
                     }
-                    if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
-                        host.constant_at_batched(index, &buffer, None, gpu, size, batch);
-                        continue;
+                    if !done_cbv {
+                        if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+                            host.constant_at_batched(index, &buffer, None, gpu, size, batch);
+                        } else if let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) {
+                            cbv_defers.push((to as usize, address as usize, size as usize, (heap_ptr, index)));
+                            host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, batch);
+                        } else {
+                            host.make_null_into(index, batch);
+                        }
                     }
-                    let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) else {
-                        host.make_null_into(index, batch);
-                        continue;
-                    };
-                    cbv_defers.push((to as usize, address as usize, size as usize, (heap_ptr, index)));
-                    host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, batch);
+                    if let Some(t) = t_cbv {
+                        miss_ns[0] += t.elapsed().as_nanos() as u64;
+                        miss_cnt[0] += 1;
+                    }
                     continue;
                 }
                 // Fast null skip when slot does not even hold `VIEW_TAG`.
                 if !crate::descriptor::is_view_record(cached_words) {
+                    let t_nm = xray.then(std::time::Instant::now);
                     host.make_null_into(index, batch);
                     if group.entry(k).is_some() {
                         once!(slot, "a table entry without a view");
+                    }
+                    if let Some(t) = t_nm {
+                        miss_ns[4] += t.elapsed().as_nanos() as u64;
+                        miss_cnt[4] += 1;
                     }
                     continue;
                 }
@@ -561,7 +584,8 @@ impl State {
                     let is_readonly = |kind: ResourceType| {
                         kind == ResourceType::Srv || (raw_cbv && kind == ResourceType::Cbv)
                     };
-                    if let Some((mut listed, maybe_info)) = host.make_listed_into(
+                    let t_ml = xray.then(std::time::Instant::now);
+                    let listed_res = host.make_listed_into(
                         recording,
                         words,
                         index,
@@ -580,7 +604,12 @@ impl State {
                             })
                         },
                         batch,
-                    ) {
+                    );
+                    if let Some(t) = t_ml {
+                        miss_ns[1] += t.elapsed().as_nanos() as u64;
+                        miss_cnt[1] += 1;
+                    }
+                    if let Some((mut listed, maybe_info)) = listed_res {
                         listed_cnt += 1;
                         has_texture |= listed.texture;
                         let kind = used_kind.or_else(|| in_selected.then_some(listed.kind).flatten());
@@ -597,6 +626,7 @@ impl State {
                                     TESTED_DEPTH.set((tested.0, true));
                                 }
                             } else if let Some(info) = maybe_info {
+                                let t_rd = xray.then(std::time::Instant::now);
                                 let _ = crate::residency::take_staging_deferred();
                                 TESTED_DEPTH.set((tested.0, false));
                                 readable_fast_cached(list, kind, &info, &mut self.buf_refreshed, refresh_epoch);
@@ -613,11 +643,17 @@ impl State {
                                     };
                                 }
                                 fresh_slots[k as usize] = Some((listed.kind, info));
+                                if let Some(t) = t_rd {
+                                    let b = if listed.texture { 3 } else { 2 };
+                                    miss_ns[b] += t.elapsed().as_nanos() as u64;
+                                    miss_cnt[b] += 1;
+                                }
                             }
                         }
                         // (Told once per record and recording; with
                         // `VICTORY_TABLED_REREAD=1` also of a slot the queue
                         // holds again since: written after its first read.)
+                        let t_nm = xray.then(std::time::Instant::now);
                         if let Some(title) = title_first
                             && listed.texture
                             && (listed.tabled != Some((title + k, kind.is_some()))
@@ -634,23 +670,26 @@ impl State {
                         if was != (listed.ready, listed.tabled) {
                             crate::descriptor::host::note_listed(recording, words, listed);
                         }
+                        if let Some(t) = t_nm {
+                            miss_ns[4] += t.elapsed().as_nanos() as u64;
+                            miss_cnt[4] += 1;
+                        }
                         continue;
                     }
                 }
+                let t_nm = xray.then(std::time::Instant::now);
                 let used = group.entry(k);
                 match crate::descriptor::view_from_words(cached_words) {
                     Some(View::Constant(address, size)) if !raw_cbv => {
                         cbv_cnt += 1;
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at_batched(index, &buffer, None, gpu, size, batch);
-                            continue;
-                        }
-                        let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) else {
+                        } else if let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) {
+                            cbv_defers.push((to as usize, address as usize, size as usize, (heap_ptr, index)));
+                            host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, batch);
+                        } else {
                             host.make_null_into(index, batch);
-                            continue;
-                        };
-                        cbv_defers.push((to as usize, address as usize, size as usize, (heap_ptr, index)));
-                        host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, batch);
+                        }
                     }
                     Some(view) => {
                         host.make_at_into(index, &view, batch);
@@ -681,6 +720,10 @@ impl State {
                             once!(slot, "a table entry without a view");
                         }
                     }
+                }
+                if let Some(t) = t_nm {
+                    miss_ns[4] += t.elapsed().as_nanos() as u64;
+                    miss_cnt[4] += 1;
                 }
             }
             let miss_depth = TESTED_DEPTH.get().1;
@@ -733,10 +776,18 @@ impl State {
                     TABLES_SPLIT_NS[i].fetch_add(local_ns[i], Ordering::Relaxed);
                     TABLES_SPLIT_CNT[i].fetch_add(local_cnt[i], Ordering::Relaxed);
                 }
+                if miss_cnt[i] > 0 {
+                    MISS_LOOP_SPLIT_NS[i].fetch_add(miss_ns[i], Ordering::Relaxed);
+                    MISS_LOOP_SPLIT_CNT[i].fetch_add(miss_cnt[i], Ordering::Relaxed);
+                }
             }
             if local_cnt[5] > 0 || local_ns[5] > 0 {
                 TABLES_SPLIT_CNT[5].fetch_add(local_cnt[5], Ordering::Relaxed);
                 TABLES_SPLIT_NS[5].fetch_add(local_ns[5], Ordering::Relaxed);
+            }
+            if miss_cnt[5] > 0 || miss_ns[5] > 0 {
+                MISS_LOOP_SPLIT_CNT[5].fetch_add(miss_cnt[5], Ordering::Relaxed);
+                MISS_LOOP_SPLIT_NS[5].fetch_add(miss_ns[5], Ordering::Relaxed);
             }
         }
         made

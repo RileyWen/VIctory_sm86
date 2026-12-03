@@ -39,7 +39,9 @@ mod tables;
 pub(crate) use heap_buffers::{
     BufferSweep, HEAP_BUFFER_MICROS, HEAP_BUFFER_PASSES,
 };
-pub(crate) use tables::{TABLES_SPLIT_CNT, TABLES_SPLIT_NS, overflow_slots_line};
+pub(crate) use tables::{
+    MISS_LOOP_SPLIT_CNT, MISS_LOOP_SPLIT_NS, TABLES_SPLIT_CNT, TABLES_SPLIT_NS, overflow_slots_line,
+};
 #[cfg(feature = "diagnostics")]
 pub(crate) use heap_buffers::{HEAP_SPLIT, HEAP_VIEWS_ELSEWHERE};
 use heap_buffers::heap_buffer_pass;
@@ -241,6 +243,113 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// `VICTORY_ROOT_BIND_CACHE=0` disables D3D12 root-parameter bind deduplication.
+#[inline]
+fn root_bind_cache_on() -> bool {
+    crate::toggled!("VICTORY_ROOT_BIND_CACHE")
+}
+
+/// `[skipped, issued]` D3D12 `Set{Graphics,Compute}Root*` calls since last X-ray line.
+pub(crate) static ROOT_BIND_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum CachedRoot {
+    #[default]
+    Empty,
+    Cbv(u64),
+    Srv(u64),
+    Uav(u64),
+    Table(u64),
+    Constants(u8),
+}
+
+struct RootBindCache {
+    entries: [CachedRoot; 32],
+    const_slots: [([u32; 64], u32); 4],
+    const_used: u8,
+}
+
+impl Default for RootBindCache {
+    fn default() -> Self {
+        Self {
+            entries: [CachedRoot::Empty; 32],
+            const_slots: [([0u32; 64], 0); 4],
+            const_used: 0,
+        }
+    }
+}
+
+impl RootBindCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.entries = [CachedRoot::Empty; 32];
+        self.const_used = 0;
+    }
+
+    #[inline]
+    fn check_scalar(&mut self, param: u32, want: CachedRoot) -> bool {
+        let p = param as usize;
+        if p < self.entries.len() {
+            if self.entries[p] == want {
+                if crate::list::thin::xray_thin() {
+                    ROOT_BIND_STATS[0].fetch_add(1, Ordering::Relaxed);
+                }
+                return true;
+            }
+            self.entries[p] = want;
+        }
+        if crate::list::thin::xray_thin() {
+            ROOT_BIND_STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
+
+    #[inline]
+    fn check_constants(&mut self, param: u32, values: &[u32]) -> bool {
+        let p = param as usize;
+        let len = values.len();
+        if p < self.entries.len() && len <= 64 {
+            let slot_idx = match self.entries[p] {
+                CachedRoot::Constants(idx) => {
+                    let (buf, cur_len) = &mut self.const_slots[idx as usize];
+                    if *cur_len as usize == len && buf[..len] == *values {
+                        if crate::list::thin::xray_thin() {
+                            ROOT_BIND_STATS[0].fetch_add(1, Ordering::Relaxed);
+                        }
+                        return true;
+                    }
+                    buf[..len].copy_from_slice(values);
+                    *cur_len = len as u32;
+                    if crate::list::thin::xray_thin() {
+                        ROOT_BIND_STATS[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    return false;
+                }
+                _ => {
+                    if (self.const_used as usize) < self.const_slots.len() {
+                        let idx = self.const_used;
+                        self.const_used += 1;
+                        self.entries[p] = CachedRoot::Constants(idx);
+                        Some(idx)
+                    } else {
+                        self.entries[p] = CachedRoot::Empty;
+                        None
+                    }
+                }
+            };
+            if let Some(idx) = slot_idx {
+                let (buf, cur_len) = &mut self.const_slots[idx as usize];
+                buf[..len].copy_from_slice(values);
+                *cur_len = len as u32;
+            }
+        }
+        if crate::list::thin::xray_thin() {
+            ROOT_BIND_STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -303,6 +412,9 @@ pub(crate) struct State {
     /// `[compute][stage]` (`(root_param, gpu_handle_ptr)`), cleared whenever
     /// the corresponding root signature or descriptor heaps change.
     host_sampler_tables: [[(u32, u64); 2]; 2],
+    /// Per-`[graphics, compute]` D3D12 root parameter bind cache (`VICTORY_ROOT_BIND_CACHE`),
+    /// invalidated whenever the corresponding root signature or descriptor heaps change.
+    root_cache: [RootBindCache; 2],
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -820,6 +932,8 @@ impl State {
         self.host_heaps_set = false;
         self.host_sampler_dedicated = false;
         self.host_sampler_tables = [[(0, 0); 2]; 2];
+        self.root_cache[0].clear();
+        self.root_cache[1].clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1277,6 +1391,8 @@ impl State {
             self.host_sampler_dedicated = use_dedicated_sampler;
             self.host_roots = [0; 2];
             self.host_sampler_tables = [[(0, 0); 2]; 2];
+            self.root_cache[0].clear();
+            self.root_cache[1].clear();
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -1299,6 +1415,7 @@ impl State {
             }
             self.host_roots[kind_idx] = root;
             self.host_sampler_tables[kind_idx] = [(0, 0); 2];
+            self.root_cache[kind_idx].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1416,20 +1533,28 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                let root_cache_on = root_bind_cache_on();
+                if !root_cache_on || !self.root_cache[kind_idx].check_constants(param, values) {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
+            let root_cache_on = root_bind_cache_on();
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory {
+                        if let Some(m) = &memory
+                            && (!root_cache_on
+                                || !self.root_cache[kind_idx]
+                                    .check_scalar(param, CachedRoot::Srv(m.directory)))
+                        {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
@@ -1453,13 +1578,20 @@ impl State {
                         match hb {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                            Some(gpu) => {
+                                if !root_cache_on
+                                    || !self.root_cache[kind_idx]
+                                        .check_scalar(param, CachedRoot::Srv(gpu))
+                                {
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -1471,13 +1603,20 @@ impl State {
                         match self.heap_strides(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                            Some(gpu) => {
+                                if !root_cache_on
+                                    || !self.root_cache[kind_idx]
+                                        .check_scalar(param, CachedRoot::Srv(gpu))
+                                {
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             None => once!("a shader inspects table view kinds without a view heap set"),
                         }
                         continue;
@@ -1486,13 +1625,20 @@ impl State {
                         match self.heap_tag_bases(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                            Some(gpu) => {
+                                if !root_cache_on
+                                    || !self.root_cache[kind_idx]
+                                        .check_scalar(param, CachedRoot::Srv(gpu))
+                                {
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             None => list.mark_untagged_write(),
                         }
                         continue;
@@ -1532,13 +1678,16 @@ impl State {
                             Some(list),
                         ));
                     }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                    let want = if srv { CachedRoot::Srv(gpu) } else { CachedRoot::Cbv(gpu) };
+                    if !root_cache_on || !self.root_cache[kind_idx].check_scalar(param, want) {
+                        // SAFETY: an open list; the address is in live memory.
+                        unsafe {
+                            match (compute, srv) {
+                                (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                                (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                                (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+                                (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                            }
                         }
                     }
                 }
@@ -1567,12 +1716,17 @@ impl State {
                 if slot == victory_shader::emit::SLOT_DIRTY_TAGS {
                     let gpu = crate::host::write_tag::uav_gpu();
                     if gpu != 0 {
-                        // SAFETY: an open list; global DIRTY_TAGS lives for the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                        if !root_cache_on
+                            || !self.root_cache[kind_idx]
+                                .check_scalar(param, CachedRoot::Uav(gpu))
+                        {
+                            // SAFETY: an open list; global DIRTY_TAGS lives for the process.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootUnorderedAccessView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                                }
                             }
                         }
                     } else {
@@ -1582,7 +1736,11 @@ impl State {
                 }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory {
+                    if let Some(m) = &memory
+                        && (!root_cache_on
+                            || !self.root_cache[kind_idx]
+                                .check_scalar(param, CachedRoot::Uav(m.faults)))
+                    {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
@@ -1669,12 +1827,17 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
-            // SAFETY: an open list; the address is in a live buffer.
-            unsafe {
-                if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
-                } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
+            if !root_bind_cache_on()
+                || !self.root_cache[usize::from(compute)]
+                    .check_scalar(param, CachedRoot::Uav(gpu))
+            {
+                // SAFETY: an open list; the address is in a live buffer.
+                unsafe {
+                    if compute {
+                        list.list.SetComputeRootUnorderedAccessView(param, gpu);
+                    } else {
+                        list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
+                    }
                 }
             }
             return true;
@@ -1723,12 +1886,17 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+        if !root_bind_cache_on()
+            || !self.root_cache[usize::from(compute)]
+                .check_scalar(param, CachedRoot::Table(handle.ptr))
+        {
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -1809,12 +1977,17 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+        if !root_bind_cache_on()
+            || !self.root_cache[usize::from(compute)]
+                .check_scalar(param, CachedRoot::Table(handle.ptr))
+        {
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -2747,10 +2920,11 @@ impl State {
         let is_readonly = |k: ResourceType| k == ResourceType::Srv || (raw_cbv && k == ResourceType::Cbv);
         let dedup = ctx.dedup_enabled && declared_kind.is_some_and(is_readonly);
         let refresh_epoch = ctx.refresh_epoch;
+        let quick_hit = host.quick_matches(index, words);
         let (gens, tested) = if dedup {
             let gens = ctx.gens;
             let tested = TESTED_DEPTH.get();
-            if host.quick_matches(index, words)
+            if quick_hit
                 && let Some(depth_hit) =
                     self.direct_ready
                         .hit(handle, words, ctx.list_epoch, refresh_epoch, gens, tested.0)
@@ -2778,7 +2952,7 @@ impl State {
                 ) {
                     shadow.refresh(list, address, bytes);
                 }
-                host.slot_tabled(index);
+                host.slot_tabled_in(index, ctx.frame);
                 if dedup {
                     self.direct_ready.insert(handle, words, refresh_epoch, gens, 0, false, true);
                 }
@@ -2792,11 +2966,53 @@ impl State {
                 let heap_ptr = std::ptr::from_ref(heap) as usize;
                 list.defer_constants_batch(&[(to as usize, address as usize, size as usize, (heap_ptr, index))]);
                 host.constant_at_title_slot(index, &buffer, Some(base_gpu), gpu, size);
-                host.slot_tabled(index);
+                host.slot_tabled_in(index, ctx.frame);
                 return;
             }
             let _ = host.mirror_words(index, handle, words, true);
-            host.slot_tabled(index);
+            host.slot_tabled_in(index, ctx.frame);
+            return;
+        }
+        // Fast path through lock-free `THREAD_VIEW_L1` / `SharedViewPool`:
+        // avoids `mirror_words` + `view_at` + `buffer_copy` + per-slot `CreateSRV`
+        // for already-mirrored views and cached buffer overwrites.
+        if let Some((entry_kind, is_tex, info)) =
+            host.direct_lookup_or_mirror(index, words, ctx.frame, quick_hit)
+        {
+            if dedup {
+                let _ = crate::residency::take_staging_deferred();
+                TESTED_DEPTH.set((tested.0, false));
+            }
+            let kind = declared_kind.or(entry_kind);
+            if let Some(k) = kind {
+                readable_fast_cached(list, k, &info, &mut self.buf_refreshed, refresh_epoch);
+                if is_tex || !is_readonly(k) {
+                    ctx.list_epoch = list.epoch();
+                    ctx.refresh_epoch = list.refresh_epoch();
+                }
+            }
+            if is_tex {
+                host.texture_slot_tabled_in(index, true, ctx.frame);
+            } else {
+                host.slot_tabled_in(index, ctx.frame);
+            }
+            if dedup {
+                let depth_hit = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((tested.0, tested.1 || depth_hit));
+                if !crate::residency::take_staging_deferred() {
+                    let is_buffer = !is_tex;
+                    let store_epoch = if is_buffer { ctx.refresh_epoch } else { ctx.list_epoch };
+                    self.direct_ready.insert(
+                        handle,
+                        words,
+                        store_epoch,
+                        gens,
+                        if is_buffer { 0 } else { tested.0 },
+                        !is_buffer && depth_hit,
+                        is_buffer,
+                    );
+                }
+            }
             return;
         }
         if let Some(view) = host.mirror_words(index, handle, words, true) {
@@ -2831,9 +3047,9 @@ impl State {
             }
             // Up to date by this draw: not the texture pass's to make.
             if is_tex {
-                host.texture_slot_tabled(index, true);
+                host.texture_slot_tabled_in(index, true, ctx.frame);
             } else {
-                host.slot_tabled(index);
+                host.slot_tabled_in(index, ctx.frame);
             }
             if dedup {
                 let depth_hit = TESTED_DEPTH.get().1;
@@ -3760,28 +3976,50 @@ struct DirectReadyEntry {
     words: [u32; 3],
     epoch: u64,
     gens: u64,
+    clear_gen: u32,
     tested_depth: usize,
     depth_hit: bool,
     is_buffer: bool,
 }
 
-#[derive(Default)]
+/// 2-way set-associative (512 sets × 2 ways = 1,024 entries) per-list cache of
+/// direct descriptor slots already verified in this recording, with O(1)
+/// generational `clear()` and multiplicative hashing to avoid power-of-2 ring
+/// buffer thrashing.
 struct DirectReadyCache {
-    slots: Vec<DirectReadyEntry>,
+    sets: Vec<[DirectReadyEntry; 2]>,
+    victims: Vec<u8>,
+    clear_gen: u32,
+}
+
+impl Default for DirectReadyCache {
+    fn default() -> Self {
+        Self {
+            sets: Vec::new(),
+            victims: Vec::new(),
+            clear_gen: 1,
+        }
+    }
 }
 
 impl DirectReadyCache {
-    const LEN: usize = 256;
+    const SETS: usize = 512;
 
     #[inline]
-    fn idx(handle: u64) -> usize {
-        ((handle >> 5) as usize) & (Self::LEN - 1)
+    fn set_idx(handle: u64) -> usize {
+        let h = (handle >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h ^ (h >> 29)) as usize) & (Self::SETS - 1)
     }
 
     #[inline]
     fn clear(&mut self) {
-        for slot in &mut self.slots {
-            slot.handle = 0;
+        self.clear_gen = self.clear_gen.wrapping_add(1);
+        if self.clear_gen == 0 {
+            self.clear_gen = 1;
+            for set in &mut self.sets {
+                set[0].clear_gen = 0;
+                set[1].clear_gen = 0;
+            }
         }
     }
 
@@ -3795,16 +4033,23 @@ impl DirectReadyCache {
         gens: u64,
         tested_depth: usize,
     ) -> Option<bool> {
-        let slot = self.slots.get(Self::idx(handle))?;
-        if slot.handle != handle || slot.words != words || slot.gens != gens {
-            return None;
+        let set = self.sets.get(Self::set_idx(handle))?;
+        let cg = self.clear_gen;
+        for slot in set {
+            if slot.clear_gen == cg
+                && slot.handle == handle
+                && slot.words == words
+                && slot.gens == gens
+            {
+                return if slot.is_buffer {
+                    (slot.epoch == refresh_epoch).then_some(false)
+                } else {
+                    (slot.epoch == list_epoch && slot.tested_depth == tested_depth)
+                        .then_some(slot.depth_hit)
+                };
+            }
         }
-        if slot.is_buffer {
-            (slot.epoch == refresh_epoch).then_some(false)
-        } else {
-            (slot.epoch == list_epoch && slot.tested_depth == tested_depth)
-                .then_some(slot.depth_hit)
-        }
+        None
     }
 
     #[inline]
@@ -3818,27 +4063,50 @@ impl DirectReadyCache {
         depth_hit: bool,
         is_buffer: bool,
     ) {
-        if self.slots.is_empty() {
-            self.slots.resize(Self::LEN, DirectReadyEntry::default());
+        if self.sets.is_empty() {
+            self.sets.resize(Self::SETS, [DirectReadyEntry::default(); 2]);
+            self.victims.resize(Self::SETS, 0);
         }
-        self.slots[Self::idx(handle)] = DirectReadyEntry {
+        let idx = Self::set_idx(handle);
+        let set = &mut self.sets[idx];
+        let cg = self.clear_gen;
+        let entry = DirectReadyEntry {
             handle,
             words,
             epoch,
             gens,
+            clear_gen: cg,
             tested_depth,
             depth_hit,
             is_buffer,
         };
+        if set[0].clear_gen != cg || set[0].handle == handle {
+            set[0] = entry;
+        } else if set[1].clear_gen != cg || set[1].handle == handle {
+            set[1] = entry;
+        } else {
+            let v = (self.victims[idx] & 1) as usize;
+            self.victims[idx] = self.victims[idx].wrapping_add(1);
+            set[v] = entry;
+        }
     }
 }
 
 /// Lock-free per-recording 256-slot cache of read-only Buffer SRV ranges
 /// `(shadow_ptr, address, len, refresh_epoch)` already registered in
-/// `HostList::deferred.refreshed`.
-#[derive(Default)]
+/// `HostList::deferred.refreshed`, with O(1) generational `clear()`.
 pub(super) struct BufRefreshCache {
-    slots: Vec<(usize, u64, u64, u64)>,
+    slots: Vec<(usize, u64, u64, u64, u32)>,
+    clear_gen: u32,
+}
+
+impl Default for BufRefreshCache {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            clear_gen: 1,
+        }
+    }
 }
 
 impl BufRefreshCache {
@@ -3855,8 +4123,12 @@ impl BufRefreshCache {
 
     #[inline]
     pub(super) fn clear(&mut self) {
-        for slot in &mut self.slots {
-            slot.3 = 0;
+        self.clear_gen = self.clear_gen.wrapping_add(1);
+        if self.clear_gen == 0 {
+            self.clear_gen = 1;
+            for slot in &mut self.slots {
+                slot.4 = 0;
+            }
         }
     }
 
@@ -3871,13 +4143,19 @@ impl BufRefreshCache {
         refresh_epoch: u64,
     ) -> bool {
         if self.slots.is_empty() {
-            self.slots.resize(Self::LEN, (0, 0, 0, 0));
+            self.slots.resize(Self::LEN, (0, 0, 0, 0, 0));
         }
+        let cg = self.clear_gen;
         let slot = &mut self.slots[Self::idx(shadow_ptr, address, len)];
-        if slot.0 == shadow_ptr && slot.1 == address && slot.2 == len && slot.3 == refresh_epoch {
+        if slot.4 == cg
+            && slot.0 == shadow_ptr
+            && slot.1 == address
+            && slot.2 == len
+            && slot.3 == refresh_epoch
+        {
             return true;
         }
-        *slot = (shadow_ptr, address, len, refresh_epoch);
+        *slot = (shadow_ptr, address, len, refresh_epoch, cg);
         false
     }
 }
@@ -3897,12 +4175,14 @@ pub(super) fn view_validity_token() -> u64 {
 }
 
 /// Per-`State::tables()` invariant context hoisted out of `table_entry_in_heap`
-/// so `plan.direct` (~30k entries/frame) avoids redundant `OnceLock`,
-/// `view_validity_token`, and `list.epoch()`/`refresh_epoch()` loads per entry.
+/// so `plan.direct` (~75k entries/frame) avoids redundant `OnceLock`,
+/// `view_validity_token`, `frame::current()`, and `list.epoch()`/`refresh_epoch()`
+/// loads per entry.
 pub(super) struct DirectBatchCtx {
     pub(super) raw_cbv: bool,
     pub(super) dedup_enabled: bool,
     pub(super) gens: u64,
+    pub(super) frame: u64,
     pub(super) list_epoch: u64,
     pub(super) refresh_epoch: u64,
 }
@@ -3918,6 +4198,7 @@ impl DirectBatchCtx {
             raw_cbv,
             dedup_enabled,
             gens: if dedup_enabled { view_validity_token() } else { 0 },
+            frame: crate::frame::current(),
             list_epoch: list.epoch(),
             refresh_epoch: list.refresh_epoch(),
         }
@@ -4370,5 +4651,80 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+
+    #[test]
+    fn direct_ready_cache_two_way_and_o1_clear() {
+        use super::DirectReadyCache;
+        let mut cache = DirectReadyCache::default();
+        let h1 = 0x1000_0020u64;
+        let set1 = DirectReadyCache::set_idx(h1);
+        // Find a distinct handle mapping to the exact same set.
+        let h2 = (1..4096u64)
+            .map(|i| h1 + i * 32)
+            .find(|&h| DirectReadyCache::set_idx(h) == set1)
+            .expect("second handle in same set");
+        let w1 = [0x5649_4557, 1, 10];
+        let w2 = [0x5649_4557, 2, 20];
+        cache.insert(h1, w1, 5, 99, 0, false, true);
+        cache.insert(h2, w2, 7, 99, 123, true, false);
+        // Both survive in the 2-way set without evicting each other.
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0), Some(false));
+        assert_eq!(cache.hit(h2, w2, 7, 999, 99, 123), Some(true));
+        // Wrong words, epoch, gens, or tested_depth miss.
+        assert_eq!(cache.hit(h1, w2, 999, 5, 99, 0), None);
+        assert_eq!(cache.hit(h1, w1, 999, 6, 99, 0), None);
+        assert_eq!(cache.hit(h2, w2, 8, 999, 99, 123), None);
+        assert_eq!(cache.hit(h2, w2, 7, 999, 99, 456), None);
+        // O(1) generational clear invalidates all entries immediately.
+        cache.clear();
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0), None);
+        assert_eq!(cache.hit(h2, w2, 7, 999, 99, 123), None);
+        // Re-inserting after clear works cleanly.
+        cache.insert(h1, w1, 5, 99, 0, false, true);
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0), Some(false));
+    }
+
+    #[test]
+    fn buf_refresh_cache_o1_clear() {
+        use super::BufRefreshCache;
+        let mut cache = BufRefreshCache::default();
+        assert!(!cache.hit_or_insert(0x1000, 0x2000, 256, 3));
+        assert!(cache.hit_or_insert(0x1000, 0x2000, 256, 3));
+        assert!(!cache.hit_or_insert(0x1000, 0x2000, 256, 4));
+        assert!(cache.hit_or_insert(0x1000, 0x2000, 256, 4));
+        cache.clear();
+        assert!(!cache.hit_or_insert(0x1000, 0x2000, 256, 4));
+        assert!(cache.hit_or_insert(0x1000, 0x2000, 256, 4));
+    }
+
+    #[test]
+    fn root_bind_cache_dedup_and_clear() {
+        use super::{CachedRoot, RootBindCache};
+        let mut cache = RootBindCache::default();
+        // Scalar params dedup identical binds and miss on change.
+        assert!(!cache.check_scalar(1, CachedRoot::Srv(0x1111)));
+        assert!(cache.check_scalar(1, CachedRoot::Srv(0x1111)));
+        assert!(!cache.check_scalar(1, CachedRoot::Srv(0x2222)));
+        assert!(cache.check_scalar(1, CachedRoot::Srv(0x2222)));
+        assert!(!cache.check_scalar(1, CachedRoot::Cbv(0x2222)));
+        assert!(!cache.check_scalar(2, CachedRoot::Table(0x3333)));
+        assert!(cache.check_scalar(2, CachedRoot::Table(0x3333)));
+        // 32-bit root constants dedup equal slices and update on diff.
+        assert!(!cache.check_constants(0, &[1, 2, 3, 4]));
+        assert!(cache.check_constants(0, &[1, 2, 3, 4]));
+        assert!(!cache.check_constants(0, &[1, 2, 9, 4]));
+        assert!(cache.check_constants(0, &[1, 2, 9, 4]));
+        assert!(!cache.check_constants(0, &[1, 2, 9]));
+        assert!(cache.check_constants(0, &[1, 2, 9]));
+        // >4 distinct constant params gracefully fall back to always-issue.
+        for p in 3..8u32 {
+            assert!(!cache.check_constants(p, &[p, p + 1]));
+        }
+        assert!(!cache.check_constants(7, &[7, 8]));
+        // Clear invalidates everything.
+        cache.clear();
+        assert!(!cache.check_scalar(1, CachedRoot::Cbv(0x2222)));
+        assert!(!cache.check_constants(0, &[1, 2, 9]));
     }
 }

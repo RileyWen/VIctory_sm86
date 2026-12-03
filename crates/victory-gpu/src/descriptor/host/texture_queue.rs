@@ -1455,6 +1455,18 @@ impl HostHeap {
         self.tabled_in(index, false, crate::frame::current());
     }
 
+    /// Like [`HostHeap::slot_tabled`], reusing a caller-hoisted frame number.
+    #[inline]
+    pub(crate) fn slot_tabled_in(&self, index: u32, frame: u64) {
+        self.tabled_in(index, false, frame);
+    }
+
+    /// Like [`HostHeap::texture_slot_tabled`], reusing a caller-hoisted frame number.
+    #[inline]
+    pub(crate) fn texture_slot_tabled_in(&self, index: u32, read: bool, frame: u64) {
+        self.tabled_in(index, read, frame);
+    }
+
     /// Marks a contiguous range of title slots `[first, first + count)` as
     /// belonging to a descriptor table, reading `frame::current()` once instead
     /// of once per slot.

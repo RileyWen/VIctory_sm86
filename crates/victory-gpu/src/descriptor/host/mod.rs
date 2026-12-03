@@ -2250,12 +2250,12 @@ impl HostHeap {
         };
         self.quick_is(index, 0);
         self.made.set(index, key);
-        let at = self.at(index);
-        // SAFETY: `range` was validated against `shadow.width()`; `at` is our
-        // CPU staging slot or the heap slot itself.
-        unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), at) };
-        self.put(index);
         if self.twin(index).is_some() {
+            let at = self.at(index);
+            // SAFETY: `range` was validated against `shadow.width()`; `at` is our
+            // CPU staging slot.
+            unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), at) };
+            self.put(index);
             if let Some(from) = staged(false, 0) {
                 #[cfg(feature = "diagnostics")]
                 if let Some(written) = self.written.get((self.raw + index) as usize) {
@@ -2281,6 +2281,19 @@ impl HostHeap {
                 }
             }
             self.twins[index as usize].store(true, Ordering::Relaxed);
+        } else {
+            // NVIDIA (`raw == 0`): write the Raw SRV directly into the
+            // shader-visible slot, skipping staging + `CopyDescriptorsSimple(1)`.
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, Ordering::Relaxed);
+            }
+            // SAFETY: `range` was validated against `shadow.width()`; `self.cpu(index)`
+            // is protected by `self.made.lock(index)`.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), self.cpu(index));
+            }
         }
         if !was_cbv {
             self.write_stride(index, 16);
@@ -2501,6 +2514,155 @@ impl HostHeap {
         self.quick
             .get(index as usize)
             .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
+    /// Lightweight `note_buffer` equivalent for a buffer view resolved via
+    /// `SharedViewPool` (no `View` decode, no `VIEWS`/`PLACED_SHAPES` lock).
+    fn note_buffer_direct(&self, index: u32, stride_word: u32, frame: u64) -> Vec<(u32, u64)> {
+        if self.sampler {
+            return Vec::new();
+        }
+        self.queue_texture(index, false, true, frame);
+        let in_spans = {
+            let bit = 1u64 << (index % 64);
+            self.spanned
+                .0
+                .get(index as usize / 64)
+                .is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+        };
+        if in_spans || !spans_quick() {
+            SPANS_QUICK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.forget(index);
+            self.spanned.remove(index);
+        } else {
+            SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.write_stride(index, stride_word);
+        let has_stride = (stride_word & !(victory_shader::emit::VIEW_INTEGER | victory_shader::emit::VIEW_SIGNED)) != 0;
+        let was = if has_stride {
+            self.buffers.put(index);
+            true
+        } else {
+            self.buffers.remove(index)
+        };
+        if was {
+            self.changed.put(index);
+        }
+        Vec::new()
+    }
+
+    /// Fast path for `table_entry_in_heap` (`0..self.count`): performs a
+    /// read-only, lock-free probe of `THREAD_VIEW_L1` (never mutating
+    /// `SharedViewPool` or evicting overflow views on miss) to avoid
+    /// `mirror_words` + `view_at` + `buffer_copy` + per-slot `CreateSRV`.
+    ///
+    /// - When `already_matched` is true (`quick_matches(index, words)` held),
+    ///   returns `(kind, is_texture, ReadableInfo)` completely lock-free for
+    ///   both buffers and textures (verifying `slot_kept_matches` in 1 atomic load).
+    /// - When `already_matched` is false and the L1 entry is a buffer
+    ///   (`!entry.texture`), copies the pre-built CPU staging descriptor into
+    ///   `self.cpu(index)` via `CopyDescriptorsSimple(1)` (zero `CreateSRV`!)
+    ///   and updates metadata under `made.lock(index)`.
+    /// - Returns `None` on any L1 miss or texture rewrite (`!already_matched &&
+    ///   entry.texture`) so callers fall back cleanly to `mirror_words` without
+    ///   polluting `SharedViewPool` or `THREAD_VIEW_L1`.
+    pub(crate) fn direct_lookup_or_mirror(
+        &self,
+        index: u32,
+        words: [u32; 3],
+        frame: u64,
+        already_matched: bool,
+    ) -> Option<(Option<victory_shader::native::ResourceType>, bool, ReadableInfo)> {
+        if self.sampler || index >= self.count || words[0] != VIEW_TAG {
+            return None;
+        }
+        if list_view_mode() != ListViewMode::SharedWithL1 {
+            return None;
+        }
+        let key = ListViewKey(words);
+        let bgen = crate::shadow::buffer_views_gen();
+        let tgen = crate::resource::host_views_gen();
+        let entry = THREAD_VIEW_L1.with(|cell| {
+            let mut l1 = cell.borrow_mut();
+            l1.lookup_entry_only(key, |e| {
+                let expected = if e.texture { tgen } else { bgen };
+                e.generation == expected && !e.is_stale()
+            })
+        })?;
+        entry.touch_frame(frame);
+        if already_matched {
+            if entry.kept_raw != 0 && !self.slot_kept_matches(index, entry.kept_raw) {
+                // Underlying host buffer or texture was replaced: fall back to
+                // `mirror_words` + `ensure_shows` to refresh the host slot.
+                return None;
+            }
+            return Some((entry.kind, entry.texture, entry.readable.clone()));
+        }
+        // Only mirror buffers via the fast path; texture rewrites stay on
+        // `mirror_words` so `show_new_later` / `FLIPS` / `keep_shown` run intact.
+        if entry.texture {
+            return None;
+        }
+        let host = host()?;
+        let key64 = u64::from(words[2]) << 32 | u64::from(words[1]);
+        let held = self.made.lock(index);
+        let shown = self.made.get(index).unwrap_or(0);
+        if shown != key64 || (entry.kept_raw != 0 && !self.slot_kept_matches(index, entry.kept_raw)) {
+            let stale = self.note_buffer_direct(index, entry.stride_word, frame);
+            self.quick_is(index, 0);
+            self.made.set(index, key64);
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            // SAFETY: `&entry.chunk` keeps `entry.slot_main` live; `self.cpu(index)`
+            // is protected by `self.made.lock(index)`.
+            let _pin = &entry.chunk;
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.cpu(index),
+                    entry.slot_main,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+            if (index as usize) < self.twins.len() {
+                if entry.twin {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(written) = self.written.get((self.raw + index) as usize) {
+                        written.store(
+                            crate::host::coarse_ms() as u32,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    // SAFETY: `&entry.chunk` keeps `entry.slot_twin` live.
+                    unsafe {
+                        host.device.CopyDescriptorsSimple(
+                            1,
+                            self.cpu(self.raw + index),
+                            entry.slot_twin,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        );
+                    }
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+            }
+            self.write_tag_base(index, entry.tag_info);
+            if !self.slot_kept_matches(index, entry.kept_raw)
+                && let Some(old) = self.replace_kept_ref(index, entry.kept.as_ref())
+            {
+                crate::host::retire_resource(old);
+            }
+            self.quick_is(index, key64);
+            drop(held);
+            if !stale.is_empty() {
+                self.unmake_stale(index, stale);
+            }
+        }
+        Some((entry.kind, false, entry.readable.clone()))
     }
 
     /// Re-mirrors `index` if its retained COM resource no longer matches
