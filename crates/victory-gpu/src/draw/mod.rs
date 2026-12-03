@@ -39,7 +39,7 @@ mod tables;
 pub(crate) use heap_buffers::{
     BufferSweep, HEAP_BUFFER_MICROS, HEAP_BUFFER_PASSES,
 };
-pub(crate) use tables::{TABLES_SPLIT_CNT, TABLES_SPLIT_NS};
+pub(crate) use tables::{TABLES_SPLIT_CNT, TABLES_SPLIT_NS, overflow_slots_line};
 #[cfg(feature = "diagnostics")]
 pub(crate) use heap_buffers::{HEAP_SPLIT, HEAP_VIEWS_ELSEWHERE};
 use heap_buffers::heap_buffer_pass;
@@ -2724,31 +2724,16 @@ impl State {
         }
     }
 
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
-        };
-        let Some(handle) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else {
-            return;
-        };
-        self.table_entry_handle(list, handle, Some(u.kind));
-    }
-
-    fn table_entry_indexed(&mut self, list: &HostList, slot: u8, descriptor: u32, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            return;
-        };
-        let Some(handle) = table.checked_add(u64::from(descriptor) * 32) else {
-            return;
-        };
-        self.table_entry_handle(list, handle, None);
-    }
-
-    fn table_entry_handle(&mut self, list: &HostList, handle: u64, declared_kind: Option<ResourceType>) {
-        let Some(heap) = self.heap_of(handle) else {
-            return;
-        };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+    pub(super) fn table_entry_in_heap(
+        &mut self,
+        list: &HostList,
+        heap: &'static crate::descriptor::Heap,
+        host: &'static crate::descriptor::host::HostHeap,
+        handle: u64,
+        declared_kind: Option<ResourceType>,
+        ctx: &mut DirectBatchCtx,
+    ) {
+        let Some(index) = heap.index(handle) else {
             return;
         };
         let step = if heap.samplers() { 16u64 } else { 32u64 };
@@ -2758,22 +2743,17 @@ impl State {
         // SAFETY: `handle` lies within a validated descriptor slot of `heap`
         // with at least 12 readable bytes remaining inside that slot.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        let raw_cbv = victory_shader::emit::table_cbv_raw();
+        let raw_cbv = ctx.raw_cbv;
         let is_readonly = |k: ResourceType| k == ResourceType::Srv || (raw_cbv && k == ResourceType::Cbv);
-        static DIRECT_DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let dedup = declared_kind.is_some_and(is_readonly)
-            && *DIRECT_DEDUP.get_or_init(|| {
-                std::env::var_os("VICTORY_DIRECT_EPOCH_DEDUP").is_none_or(|v| v != "0")
-            });
-        let refresh_epoch = list.refresh_epoch();
+        let dedup = ctx.dedup_enabled && declared_kind.is_some_and(is_readonly);
+        let refresh_epoch = ctx.refresh_epoch;
         let (gens, tested) = if dedup {
-            let gens = view_validity_token();
-            let list_epoch = list.epoch();
+            let gens = ctx.gens;
             let tested = TESTED_DEPTH.get();
             if host.quick_matches(index, words)
                 && let Some(depth_hit) =
                     self.direct_ready
-                        .hit(handle, words, list_epoch, refresh_epoch, gens, tested.0)
+                        .hit(handle, words, ctx.list_epoch, refresh_epoch, gens, tested.0)
             {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
@@ -2841,9 +2821,13 @@ impl State {
                     }
                 } else if let Some(k) = kind {
                     readable(list, k, &view);
+                    ctx.list_epoch = list.epoch();
+                    ctx.refresh_epoch = list.refresh_epoch();
                 }
             } else if let Some(k) = kind {
                 readable(list, k, &view);
+                ctx.list_epoch = list.epoch();
+                ctx.refresh_epoch = list.refresh_epoch();
             }
             // Up to date by this draw: not the texture pass's to make.
             if is_tex {
@@ -2856,7 +2840,7 @@ impl State {
                 TESTED_DEPTH.set((tested.0, tested.1 || depth_hit));
                 if !crate::residency::take_staging_deferred() {
                     let is_buffer = !is_tex;
-                    let store_epoch = if is_buffer { refresh_epoch } else { list.epoch() };
+                    let store_epoch = if is_buffer { ctx.refresh_epoch } else { ctx.list_epoch };
                     self.direct_ready.insert(
                         handle,
                         words,
@@ -3912,6 +3896,34 @@ pub(super) fn view_validity_token() -> u64 {
         ^ d.wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(49)
 }
 
+/// Per-`State::tables()` invariant context hoisted out of `table_entry_in_heap`
+/// so `plan.direct` (~30k entries/frame) avoids redundant `OnceLock`,
+/// `view_validity_token`, and `list.epoch()`/`refresh_epoch()` loads per entry.
+pub(super) struct DirectBatchCtx {
+    pub(super) raw_cbv: bool,
+    pub(super) dedup_enabled: bool,
+    pub(super) gens: u64,
+    pub(super) list_epoch: u64,
+    pub(super) refresh_epoch: u64,
+}
+
+impl DirectBatchCtx {
+    #[inline]
+    pub(super) fn new(list: &HostList, raw_cbv: bool) -> Self {
+        static DIRECT_DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dedup_enabled = *DIRECT_DEDUP.get_or_init(|| {
+            std::env::var_os("VICTORY_DIRECT_EPOCH_DEDUP").is_none_or(|v| v != "0")
+        });
+        Self {
+            raw_cbv,
+            dedup_enabled,
+            gens: if dedup_enabled { view_validity_token() } else { 0 },
+            list_epoch: list.epoch(),
+            refresh_epoch: list.refresh_epoch(),
+        }
+    }
+}
+
 struct FreshTable {
     first: u32,
     /// Validity token at creation time: if any buffer/texture/view invalidation
@@ -3923,6 +3935,12 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
+    /// `list.refresh_epoch()` when `ready` was recorded: read-only buffer/CBV
+    /// tables (`readonly_buf_only`) remain valid across `list.epoch()` bumps
+    /// until `refresh_epoch` advances.
+    refresh_epoch: u64,
+    /// `true` when this table holds no texture views and no UAVs.
+    readonly_buf_only: bool,
     ready: Vec<((usize, usize, bool, usize), bool)>,
     /// Pre-resolved `(view_kind, ReadableInfo)` per slot `0..n` captured when
     /// this table was built (or lazily on first `fresh_hit`), avoiding

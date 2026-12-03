@@ -784,6 +784,9 @@ impl Batch {
                         front_dirty.push((shadow.clone(), from, to));
                     }
                 }
+                if !front_due.is_empty() {
+                    front_due.retain(|staging| !staging.nothing_new_with(j));
+                }
             });
             if skipped > 0 {
                 FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
@@ -992,6 +995,15 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
+        if crate::watch::light() {
+            crate::watch::with_journal(|j| {
+                self.due.retain(|staging| !staging.nothing_new_with(j));
+            });
+            if self.due.is_empty() {
+                STEPS_SPLIT[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return;
+            }
+        }
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             STEPS_SPLIT[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);

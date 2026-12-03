@@ -285,10 +285,22 @@ impl Meter {
             let gww_dirty = crate::watch::XRAY_KERNEL[4].swap(0, Ordering::Relaxed) as f64 / frames;
             let vp_calls = crate::watch::XRAY_PROTECT[0].swap(0, Ordering::Relaxed) as f64 / frames;
             let vp_ms = crate::watch::XRAY_PROTECT[1].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            let vp_fault = crate::watch::XRAY_PROTECT[2].swap(0, Ordering::Relaxed) as f64 / frames;
+            let vp_prot = crate::watch::XRAY_PROTECT[3].swap(0, Ordering::Relaxed) as f64 / frames;
+            let vp_alias = crate::watch::XRAY_PROTECT[4].swap(0, Ordering::Relaxed) as f64 / frames;
+            let vp_unguard = crate::watch::XRAY_PROTECT[5].swap(0, Ordering::Relaxed) as f64 / frames;
             tracing::info!(
-                "UMA kernel per frame: submits={submits:.1} ({submit_lists:.1} lists), ask_once={ask_calls:.1} ({ask_groups:.1} groups), GetWriteWatch={gww_calls:.1} ({gww_ms:.2} ms, {gww_dirty:.0} dirty 4K), VirtualProtect={vp_calls:.1} ({vp_ms:.2} ms)"
+                "UMA kernel per frame: submits={submits:.1} ({submit_lists:.1} lists), ask_once={ask_calls:.1} ({ask_groups:.1} groups), GetWriteWatch={gww_calls:.1} ({gww_ms:.2} ms, {gww_dirty:.0} dirty 4K), VirtualProtect={vp_calls:.1} ({vp_ms:.2} ms; fault={vp_fault:.0}, prot={vp_prot:.0}, alias={vp_alias:.0}, unguard={vp_unguard:.0})"
             );
+            let [cb_dirty, cb_take, cb_rec, cb_plan] =
+                [0, 1, 2, 3].map(|i| CARD_BEFORE_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            if cb_dirty + cb_take + cb_rec + cb_plan > 0.05 {
+                tracing::info!(
+                    "card_before split per frame: dirty={cb_dirty:.2} ms, take={cb_take:.2} ms, record+exec={cb_rec:.2} ms, plan+check={cb_plan:.2} ms"
+                );
+            }
         }
+        crate::draw::overflow_slots_line(frames);
         fresh_open_line(frames);
         crate::descriptor::host::list_views_stats_line(frames);
         write_tag::log_stats(frames);

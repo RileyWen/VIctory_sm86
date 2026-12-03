@@ -187,6 +187,10 @@ pub(super) fn rehash_runs() -> bool {
 /// hashed, and compare passes after the lists.
 pub(super) static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Sub-stage nanosecond split inside `Host::card_before`:
+/// `[0]=card_dirty, [1]=send::take, [2]=sync_record+exec, [3]=plan+check`.
+pub(super) static CARD_BEFORE_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
 /// default). The pieces the card's compare found differing come down in
@@ -445,9 +449,11 @@ impl Host {
             }
             None => 0,
         };
+        let t_dirty = std::time::Instant::now();
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        CARD_BEFORE_NS[0].fetch_add(t_dirty.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -506,9 +512,12 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
+        let t_take = std::time::Instant::now();
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        CARD_BEFORE_NS[1].fetch_add(t_take.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let t_rec = std::time::Instant::now();
         if !dirty.is_empty() {
             let Some((sync, sync_open)) = work.sync.pop().or_else(|| self.make_prelude().map(|p| (p, false))) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -628,8 +637,10 @@ impl Host {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
+            CARD_BEFORE_NS[2].fetch_add(t_rec.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         drop(order);
+        let t_plan = std::time::Instant::now();
         let mut card_copied = Vec::new();
         if tag_min_stamp != 0 {
             for list in runs {
@@ -803,6 +814,7 @@ impl Host {
             plan.lists.push((true, check));
         }
         work.out += 1;
+        CARD_BEFORE_NS[3].fetch_add(t_plan.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Some(plan)
     }
 

@@ -99,6 +99,15 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// Cached watch classification of `self.memory`:
+    /// `0` = unknown, `1` = kernel write-watched (`MEM_PRIVATE`),
+    /// `2` = guarded view memory (`MEM_MAPPED`), `3` = neither.
+    /// Avoids retrying failing `GetWriteWatch` calls on view-memory textures.
+    watched: std::sync::atomic::AtomicU8,
+    /// Lock-free mirror of `last.asked` for `Batch::refresh_front` pre-filtering.
+    asked_at: std::sync::atomic::AtomicU64,
+    /// Lock-free mirror of `last.hot_until` for `Batch::refresh_front` pre-filtering.
+    hot_until_fast: std::sync::atomic::AtomicU64,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -2104,6 +2113,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        watched: std::sync::atomic::AtomicU8::new(0),
+        asked_at: std::sync::atomic::AtomicU64::new(0),
+        hot_until_fast: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

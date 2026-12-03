@@ -405,33 +405,53 @@ pub(super) struct DynamicKeptSlot(pub(super) Mutex<Option<ID3D12Resource>>);
 /// took until it is reset (its submissions have run) or released.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
-/// Low/high watermarks for lookahead backpressure on `victory-list` workers
-/// (~19% / 25% of `DYNAMIC = 262,144`) so dense-forest frames never exhaust
-/// dynamic slots across two in-flight frames while preserving all 737,855
-/// title slots on NVIDIA's 1,000,000-view heap.
-pub(super) const DYNAMIC_LOW_WATERMARK: u32 = 49_152;
-pub(super) const DYNAMIC_RESUME_WATERMARK: u32 = 65_536;
+/// Minimum dynamic pool size on which lookahead backpressure is active.
+const DYNAMIC_PRESSURE_MIN_POOL: u32 = 16_384;
 
-/// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
-/// (0: none): up to four times as many where the host heap has the room (a
-/// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
-/// sets the most).
+/// Proportional low/resume watermarks (`20%` / `25%` of `total`, floored at
+/// `4,096` / `8,192`) so lookahead backpressure scales safely across both the
+/// default `262,144` pool and custom `VICTORY_DYNAMIC_SLOTS` overrides.
+#[inline]
+pub(super) fn dynamic_watermarks(total: u32) -> (u32, u32) {
+    let low = (total / 5).max(4_096);
+    let resume = (total / 4).max(8_192).max(low);
+    (low, resume)
+}
+
+/// Dynamic slot count for a heap of `count` title slots whose null slot is
+/// `null` (`0`: uncapped/probe disabled).
+/// - On capped hosts (`null < PORTABLE_VIEWS`, e.g., NVIDIA 1M): defaults to
+///   [`DYNAMIC`] (`262,144`, keeping GTA6's per-draw ring in `737k..1,245k`
+///   out of uncached 1:1 `mirror_words`); `VICTORY_DYNAMIC_SLOTS` overrides
+///   within `16,384..=DYNAMIC` (capped at `null / 2`).
+/// - On uncapped hosts (`null >= PORTABLE_VIEWS`, e.g., AMD 2M): up to 4x
+///   [`DYNAMIC`], capped by `VICTORY_DYNAMIC_SLOTS`.
 pub(super) fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let custom = *OVERRIDE.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
+            .and_then(|v| v.trim().parse::<u32>().ok())
     });
     if null < PORTABLE_VIEWS {
+        if let Some(req) = custom {
+            let max_cap = if null > 0 { (null / 2).min(DYNAMIC) } else { DYNAMIC };
+            return req.clamp(DYNAMIC_PRESSURE_MIN_POOL, max_cap.max(DYNAMIC_PRESSURE_MIN_POOL));
+        }
         return DYNAMIC;
     }
+    let most = custom.unwrap_or(DYNAMIC << 2);
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
 static DYNAMIC_PRESSURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static DYNAMIC_PEAK_USED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static DYNAMIC_TOTAL_CAP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static DYNAMIC_PRESSURE_TRIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static DYNAMIC_FREED_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static DYNAMIC_WAITERS: std::sync::atomic::AtomicUsize =
@@ -440,22 +460,34 @@ static DYNAMIC_FREED_LOCK: Mutex<()> = Mutex::new(());
 static DYNAMIC_FREED_CV: std::sync::Condvar = std::sync::Condvar::new();
 
 /// Whether any full-sized host view heap is currently below its dynamic-slot
-/// low watermark (`< DYNAMIC_LOW_WATERMARK` free slots).
+/// low watermark.
 #[inline]
 pub(crate) fn dynamic_pressure() -> bool {
     DYNAMIC_PRESSURE.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Returns `(peak_used_slots, dynamic_total_cap, pressure_trips)` since the
+/// previous snapshot, resetting the per-interval peak and trip counters.
+pub(crate) fn dynamic_usage_snapshot() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        DYNAMIC_PEAK_USED.swap(0, Relaxed),
+        DYNAMIC_TOTAL_CAP.load(Relaxed),
+        DYNAMIC_PRESSURE_TRIPS.swap(0, Relaxed),
+    )
+}
+
 #[inline]
 pub(super) fn update_dynamic_pressure(free: u32, total: u32) {
-    if total < DYNAMIC_RESUME_WATERMARK {
+    if total < DYNAMIC_PRESSURE_MIN_POOL {
         return;
     }
-    if free < DYNAMIC_LOW_WATERMARK {
-        if !DYNAMIC_PRESSURE.load(std::sync::atomic::Ordering::Relaxed) {
-            DYNAMIC_PRESSURE.store(true, std::sync::atomic::Ordering::Release);
+    let (low, resume) = dynamic_watermarks(total);
+    if free < low {
+        if !DYNAMIC_PRESSURE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            DYNAMIC_PRESSURE_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-    } else if free >= DYNAMIC_RESUME_WATERMARK
+    } else if free >= resume
         && DYNAMIC_PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
     {
         DYNAMIC_PRESSURE.store(false, std::sync::atomic::Ordering::Release);
@@ -517,6 +549,12 @@ pub(crate) fn dynamic_freed_seq() -> u64 {
 }
 
 impl HostHeap {
+    /// Total dynamic descriptor slots reserved past `self.count`.
+    #[inline]
+    pub(crate) fn dynamic_capacity(&self) -> u32 {
+        self.dynamic
+    }
+
     /// Silent non-blocking attempt to reserve `n` consecutive dynamic slots.
     pub(crate) fn try_dynamic(&self, n: u32) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
@@ -535,8 +573,10 @@ impl HostHeap {
                 self.too_long
                     .fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
-            if self.dynamic >= DYNAMIC_RESUME_WATERMARK {
-                DYNAMIC_PRESSURE.store(true, std::sync::atomic::Ordering::Release);
+            if self.dynamic >= DYNAMIC_PRESSURE_MIN_POOL
+                && !DYNAMIC_PRESSURE.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                DYNAMIC_PRESSURE_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
@@ -545,7 +585,13 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         let prev = self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
-        update_dynamic_pressure(prev.saturating_sub(n), self.dynamic);
+        let free_after = prev.saturating_sub(n);
+        if self.dynamic >= DYNAMIC_PRESSURE_MIN_POOL {
+            let used = self.dynamic.saturating_sub(free_after);
+            DYNAMIC_PEAK_USED.fetch_max(u64::from(used), std::sync::atomic::Ordering::Relaxed);
+            DYNAMIC_TOTAL_CAP.store(u64::from(self.dynamic), std::sync::atomic::Ordering::Relaxed);
+        }
+        update_dynamic_pressure(free_after, self.dynamic);
         Some(self.count + first as u32)
     }
 
@@ -658,6 +704,30 @@ impl HostHeap {
             drop(guard);
             notify_dynamic_freed();
         }
+    }
+}
+
+#[cfg(test)]
+mod dynamic_sizing_tests {
+    use super::*;
+
+    #[test]
+    fn watermarks_scale_proportionally_for_custom_and_default() {
+        let custom64 = 1u32 << 16;
+        let (low64, res64) = dynamic_watermarks(custom64);
+        assert_eq!(low64, custom64 / 5);
+        assert_eq!(res64, custom64 / 4);
+        assert!(low64 < res64 && res64 < custom64);
+
+        let (low256, res256) = dynamic_watermarks(DYNAMIC);
+        assert_eq!(low256, DYNAMIC / 5);
+        assert_eq!(res256, DYNAMIC / 4);
+        assert!(low256 < res256 && res256 < DYNAMIC);
+
+        // Floor guarantees safe hysteresis even for small custom overrides (16k).
+        let (low16, res16) = dynamic_watermarks(16_384);
+        assert_eq!(low16, 4_096);
+        assert_eq!(res16, 8_192);
     }
 }
 

@@ -31,7 +31,7 @@ pub(super) fn own() -> bool {
 const SHORT: usize = 256;
 
 /// Max byte gap to coalesce between consecutive dirty runs of a CPU-only
-/// (never shader-written) buffer copy (`VICTORY_SEND_MERGE_GAP`, default `32`;
+/// (never shader-written) buffer copy (`VICTORY_SEND_MERGE_GAP`, default `256`;
 /// `0` disables coalescing). Collapses fragmented 4–16B scatter writes into
 /// denser runs/copies without touching any buffer that shaders may write.
 fn merge_gap() -> usize {
@@ -40,7 +40,7 @@ fn merge_gap() -> usize {
         std::env::var("VICTORY_SEND_MERGE_GAP")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(32)
+            .unwrap_or(256)
     })
 }
 
@@ -225,8 +225,9 @@ pub(super) struct Own {
     copies: Vec<Copy>,
 }
 
-/// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 4096;
+/// Runs whose pairs are one piece of work (smaller chunks let submissions with
+/// 1k-2k short runs fan out WC scatter packing across `wide` workers).
+const RUNS_AT_A_TIME: usize = 512;
 
 /// Number of `[offset, word]` pairs staged in L1 cache before flushing to
 /// Write-Combined upload memory (`256 * 8 = 2 KiB`, 32 cache lines).

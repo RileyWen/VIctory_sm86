@@ -5,6 +5,23 @@ use super::*;
 pub(crate) static TABLES_SPLIT_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(crate) static TABLES_SPLIT_CNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Snapshot fallback logical slot buckets (`last_idx >= host.count()`):
+/// `[0]=<960k (shrink-DYNAMIC candidate), [1]=960k..1M, [2]=>=1M (past NV cap), [3]=max_idx`.
+static OVERFLOW_SLOTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn overflow_slots_line(frames: f64) {
+    let b0 = OVERFLOW_SLOTS[0].swap(0, Ordering::Relaxed) as f64 / frames;
+    let b1 = OVERFLOW_SLOTS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+    let b2 = OVERFLOW_SLOTS[2].swap(0, Ordering::Relaxed) as f64 / frames;
+    let max_idx = OVERFLOW_SLOTS[3].swap(0, Ordering::Relaxed);
+    let (dyn_peak, dyn_cap, dyn_pressure) = crate::descriptor::host::dynamic_usage_snapshot();
+    if b0 + b1 + b2 > 0.0 || dyn_peak > 0 {
+        tracing::info!(
+            "table snapshot overflow slots per frame: <960k={b0:.0}, 960k..1M={b1:.0}, >=1M={b2:.0} (max_idx={max_idx}); dyn_peak={dyn_peak}/{dyn_cap} (pressure={dyn_pressure})"
+        );
+    }
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -119,47 +136,68 @@ impl State {
         let mut local_cnt = [0u64; 6];
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        // Resolve each group's `(table, heap, host)` once for all three passes
+        // (snapshot check, direct entries, and snapshot emission).
+        let mut resolved: Few<
+            Option<(
+                u64,
+                &'static crate::descriptor::Heap,
+                &'static crate::descriptor::host::HostHeap,
+            )>,
+            16,
+        > = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
+            let bound = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => self
+                    .heap_of(table)
+                    .and_then(|heap| heap.host().map(|host| (table, heap, host))),
+                _ => None,
+            };
             let needs_snapshot = (group.has_cbv && !raw_cbv)
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host().is_some_and(|host| {
-                            group.needs_snapshot(heap, host.count(), table)
-                                || (!group.indexed.is_empty()
-                                    && group.indexed.iter().any(|index| {
-                                        let constant = self.user_value(
-                                            compute,
-                                            index.constant_slot,
-                                            RootType::Constants,
-                                            index.constant_dword,
-                                        );
-                                        let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
-                                        table
-                                            .checked_add(u64::from(k) * 32)
-                                            .and_then(|h| heap.index(h))
-                                            .is_some_and(|i| i >= host.count())
-                                    }))
-                        })
-                    }),
-                    _ => false,
-                };
+                || bound.is_some_and(|(table, heap, host)| {
+                    group.needs_snapshot(heap, host.count(), table)
+                        || (!group.indexed.is_empty()
+                            && group.indexed.iter().any(|index| {
+                                let constant = self.user_value(
+                                    compute,
+                                    index.constant_slot,
+                                    RootType::Constants,
+                                    index.constant_dword,
+                                );
+                                let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                                table
+                                    .checked_add(u64::from(k) * 32)
+                                    .and_then(|h| heap.index(h))
+                                    .is_some_and(|i| i >= host.count())
+                            }))
+                });
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
+            resolved.push(bound);
         }
         if !plan.direct.is_empty() {
             let t0 = xray.then(std::time::Instant::now);
             let mut direct_ran = 0u64;
+            let mut direct_ctx = DirectBatchCtx::new(list, raw_cbv);
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
                 if !selected_slot(&fresh, group.slot) {
-                    self.table_entry(list, &group.entries[e], compute);
+                    if let Some((table, heap, host)) = resolved.get(g).copied().flatten() {
+                        let u = &group.entries[e];
+                        if let Some(handle) = table.checked_add(u64::from(u.table_offset_dwords) * 4) {
+                            self.table_entry_in_heap(list, heap, host, handle, Some(u.kind), &mut direct_ctx);
+                        }
+                    }
                     direct_ran += 1;
                 }
             }
-            for group in &plan.groups {
+            for (g, group) in plan.groups.iter().enumerate() {
                 if !group.indexed.is_empty() && !selected_slot(&fresh, group.slot) {
+                    let Some((table, heap, host)) = resolved.get(g).copied().flatten() else {
+                        continue;
+                    };
                     for index in &group.indexed {
                         let constant = self.user_value(
                             compute,
@@ -169,7 +207,9 @@ impl State {
                         );
                         let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
                         if group.entry(k).is_none() {
-                            self.table_entry_indexed(list, group.slot, k, compute);
+                            if let Some(handle) = table.checked_add(u64::from(k) * 32) {
+                                self.table_entry_in_heap(list, heap, host, handle, None, &mut direct_ctx);
+                            }
                             direct_ran += 1;
                         }
                     }
@@ -183,24 +223,22 @@ impl State {
             }
         }
         let mut made = Few::default();
-        for group in &plan.groups {
+        let mut active_batch: Option<(
+            &'static crate::descriptor::host::HostHeap,
+            crate::descriptor::host::TableBatch,
+        )> = None;
+        for (g, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
                 continue;
             }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            let Some((table, heap, host)) = resolved.get(g).copied().flatten() else {
                 continue;
             };
             let entries = &group.entries;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
                 continue;
             }
-            let Some(host) = heap.host() else {
-                continue;
-            };
             thread_local! {
                 static SELECTED_SCRATCH: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
             }
@@ -222,12 +260,26 @@ impl State {
             }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
-            if n > crate::descriptor::host::DYNAMIC
-                || last.and_then(|handle| heap.index(handle)).is_none()
-            {
+            let Some(last_idx) = last.and_then(|handle| heap.index(handle)) else {
                 SELECTED_SCRATCH.set(selected);
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
+            };
+            if n > host.dynamic_capacity() {
+                SELECTED_SCRATCH.set(selected);
+                once!(slot, n, "fresh descriptor table exceeds the available span");
+                continue;
+            }
+            if last_idx >= host.count() {
+                let bucket = if last_idx < 960_000 {
+                    0
+                } else if last_idx < 1_000_000 {
+                    1
+                } else {
+                    2
+                };
+                OVERFLOW_SLOTS[bucket].fetch_add(1, Ordering::Relaxed);
+                OVERFLOW_SLOTS[3].fetch_max(u64::from(last_idx), Ordering::Relaxed);
             }
             // The table and what its entries hold (record words).
             // Cache the `[u32; 3]` records once in a thread-local buffer so
@@ -268,13 +320,26 @@ impl State {
                 let t_hit = xray.then(std::time::Instant::now);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
-                // list changed since: nothing to do again.
+                // list changed since: nothing to do again. Read-only buffer/CBV
+                // tables remain valid across `list.epoch()` bumps until
+                // `list.refresh_epoch()` advances.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
-                if once
-                    && known.epoch == list.epoch()
-                    && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
+                let ready_depth = if once && known.epoch == list.epoch() {
+                    known.ready.iter().find(|(r, _)| *r == reader).map(|&(_, d)| d)
+                } else if once
+                    && known.readonly_buf_only
+                    && known.refresh_epoch == refresh_epoch
                 {
-                    if *depth {
+                    known
+                        .ready
+                        .iter()
+                        .find(|(r, _)| r.0 == reader.0 && r.1 == reader.1)
+                        .map(|&(_, d)| d)
+                } else {
+                    None
+                };
+                if let Some(depth) = ready_depth {
+                    if depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     WORDS_SCRATCH.set(words_buf);
@@ -334,10 +399,16 @@ impl State {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     let epoch = list.epoch();
-                    if known.epoch != epoch {
-                        known.epoch = epoch;
+                    let stale = if known.readonly_buf_only {
+                        known.refresh_epoch != refresh_epoch
+                    } else {
+                        known.epoch != epoch
+                    };
+                    if stale {
                         known.ready.clear();
                     }
+                    known.epoch = epoch;
+                    known.refresh_epoch = refresh_epoch;
                     if known.ready.len() < 16 {
                         known.ready.push((reader, depth));
                     }
@@ -386,7 +457,23 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
-            let mut batch = crate::descriptor::host::TableBatch::take();
+            // Reuse one `TableBatch` across all overflow groups of this draw
+            // sharing the same `HostHeap` so `CopyDescriptors` and `RETIRED`
+            // locking happen once per draw instead of once per table group.
+            if let Some((prev_host, prev_batch)) = active_batch.as_mut()
+                && !std::ptr::eq(*prev_host, host)
+            {
+                let t_fl = xray.then(std::time::Instant::now);
+                prev_host.flush_table_batch(prev_batch);
+                if let Some(t_fl) = t_fl {
+                    local_ns[4] += t_fl.elapsed().as_nanos() as u64;
+                    local_cnt[4] += 1;
+                }
+                *prev_host = host;
+            }
+            let batch = &mut active_batch
+                .get_or_insert_with(|| (host, crate::descriptor::host::TableBatch::take()))
+                .1;
             let mut list_epoch = list.epoch();
             let heap_ptr = std::ptr::from_ref(heap) as usize;
             thread_local! {
@@ -396,6 +483,11 @@ impl State {
             let mut cbv_defers = CBV_DEFERS.take();
             cbv_defers.clear();
             let (mut cbv_cnt, mut listed_cnt) = (0u64, 0u64);
+            let mut has_texture = false;
+            let mut any_staging_deferred = false;
+            let depth_before = TESTED_DEPTH.get();
+            TESTED_DEPTH.set((depth_before.0, false));
+            let _ = crate::residency::take_staging_deferred();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -413,7 +505,7 @@ impl State {
                     if raw_cbv {
                         if let Some((shadow, offset, bytes, _)) =
                             crate::descriptor::host::resolve_raw_cbv(address, size)
-                            && host.raw_cbv_at_batched(index, &shadow, offset, bytes, &mut batch)
+                            && host.raw_cbv_at_batched(index, &shadow, offset, bytes, batch)
                         {
                             if !self.buf_refreshed.hit_or_insert(
                                 std::sync::Arc::as_ptr(&shadow) as usize,
@@ -434,25 +526,25 @@ impl State {
                             continue;
                         }
                         if size == 0 {
-                            host.make_null_into(index, &mut batch);
+                            host.make_null_into(index, batch);
                             continue;
                         }
                     }
                     if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
-                        host.constant_at_batched(index, &buffer, None, gpu, size, &mut batch);
+                        host.constant_at_batched(index, &buffer, None, gpu, size, batch);
                         continue;
                     }
                     let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) else {
-                        host.make_null_into(index, &mut batch);
+                        host.make_null_into(index, batch);
                         continue;
                     };
                     cbv_defers.push((to as usize, address as usize, size as usize, (heap_ptr, index)));
-                    host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, &mut batch);
+                    host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, batch);
                     continue;
                 }
                 // Fast null skip when slot does not even hold `VIEW_TAG`.
                 if !crate::descriptor::is_view_record(cached_words) {
-                    host.make_null_into(index, &mut batch);
+                    host.make_null_into(index, batch);
                     if group.entry(k).is_some() {
                         once!(slot, "a table entry without a view");
                     }
@@ -487,9 +579,10 @@ impl State {
                                 }
                             })
                         },
-                        &mut batch,
+                        batch,
                     ) {
                         listed_cnt += 1;
+                        has_texture |= listed.texture;
                         let kind = used_kind.or_else(|| in_selected.then_some(listed.kind).flatten());
                         let was = (listed.ready, listed.tabled);
                         if let Some(kind) = kind {
@@ -510,7 +603,9 @@ impl State {
                                 list_epoch = list.epoch();
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                                if is_readonly(kind) && !crate::residency::take_staging_deferred() {
+                                let deferred = crate::residency::take_staging_deferred();
+                                any_staging_deferred |= deferred;
+                                if is_readonly(kind) && !deferred {
                                     listed.ready = if !listed.texture {
                                         (refresh_epoch, 0, false)
                                     } else {
@@ -547,18 +642,20 @@ impl State {
                     Some(View::Constant(address, size)) if !raw_cbv => {
                         cbv_cnt += 1;
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
-                            host.constant_at_batched(index, &buffer, None, gpu, size, &mut batch);
+                            host.constant_at_batched(index, &buffer, None, gpu, size, batch);
                             continue;
                         }
                         let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) else {
-                            host.make_null_into(index, &mut batch);
+                            host.make_null_into(index, batch);
                             continue;
                         };
                         cbv_defers.push((to as usize, address as usize, size as usize, (heap_ptr, index)));
-                        host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, &mut batch);
+                        host.constant_at_batched(index, &buffer, Some(base_gpu), gpu, size, batch);
                     }
                     Some(view) => {
-                        host.make_at_into(index, &view, &mut batch);
+                        host.make_at_into(index, &view, batch);
+                        let is_tex = crate::descriptor::host::is_texture_view(&view);
+                        has_texture |= is_tex;
                         let vkind = view_kind(&view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| vkind)
@@ -566,11 +663,12 @@ impl State {
                         if let Some(kind) = kind {
                             let info = crate::descriptor::host::ReadableInfo::resolve(&view);
                             readable_fast_cached(list, kind, &info, &mut self.buf_refreshed, refresh_epoch);
+                            if is_tex && crate::residency::take_staging_deferred() {
+                                any_staging_deferred = true;
+                            }
                             fresh_slots[k as usize] = Some((vkind, info));
                         }
-                        if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
-                        {
+                        if let Some(title) = title_first && is_tex {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
@@ -578,20 +676,31 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null_into(index, &mut batch);
+                        host.make_null_into(index, batch);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
                 }
             }
+            let miss_depth = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((depth_before.0, depth_before.1 || miss_depth));
+            let once = ready_once() && selected.is_empty() && !group.has_uav;
+            let readonly_buf_only = !group.has_uav && !has_texture;
+            let (init_epoch, init_ready) = if once && !any_staging_deferred {
+                (list.epoch(), vec![(reader, miss_depth)])
+            } else {
+                (0, Vec::new())
+            };
             self.fresh_tables.insert(
                 key,
                 FreshTable {
                     first,
                     gens: current_gens,
-                    epoch: 0,
-                    ready: Vec::new(),
+                    epoch: init_epoch,
+                    refresh_epoch,
+                    readonly_buf_only,
+                    ready: init_ready,
                     slots: fresh_slots,
                 },
             );
@@ -605,16 +714,18 @@ impl State {
                 local_cnt[5] += cbv_cnt;
                 local_ns[5] += listed_cnt;
             }
+            WORDS_SCRATCH.set(words_buf);
+            SELECTED_SCRATCH.set(selected);
+            made.push((slot, first * 32));
+        }
+        if let Some((h, mut batch)) = active_batch {
             let t_fl = xray.then(std::time::Instant::now);
-            host.flush_table_batch(&mut batch);
+            h.flush_table_batch(&mut batch);
             batch.give_back();
             if let Some(t_fl) = t_fl {
                 local_ns[4] += t_fl.elapsed().as_nanos() as u64;
                 local_cnt[4] += 1;
             }
-            WORDS_SCRATCH.set(words_buf);
-            SELECTED_SCRATCH.set(selected);
-            made.push((slot, first * 32));
         }
         if xray {
             for i in 0..5 {

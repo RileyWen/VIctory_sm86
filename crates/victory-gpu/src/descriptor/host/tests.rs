@@ -1900,16 +1900,21 @@ mod bake_flip_tests {
 
     #[test]
     fn phase_i_dynamic_backpressure_hysteresis_and_condvar_wakeup() {
-        // Test hysteresis: below low watermark sets pressure; between low & resume keeps
-        // pressure; reaching resume watermark clears pressure.
-        update_dynamic_pressure(DYNAMIC, DYNAMIC);
-        assert!(!dynamic_pressure());
-        update_dynamic_pressure(DYNAMIC_LOW_WATERMARK - 1, DYNAMIC);
-        assert!(dynamic_pressure());
-        update_dynamic_pressure(DYNAMIC_LOW_WATERMARK + 1000, DYNAMIC);
-        assert!(dynamic_pressure(), "hysteresis must hold pressure until resume watermark");
-        update_dynamic_pressure(DYNAMIC_RESUME_WATERMARK, DYNAMIC);
-        assert!(!dynamic_pressure());
+        // Test hysteresis for both legacy 256k (`DYNAMIC`) and RAW-CBV 64k (`DYNAMIC_RAW_CBV`):
+        // below low watermark sets pressure; between low & resume keeps pressure; reaching resume
+        // watermark clears pressure.
+        for total in [DYNAMIC, 1u32 << 16] {
+            let (low, resume) = dynamic_watermarks(total);
+            assert!(low < resume && resume < total);
+            update_dynamic_pressure(total, total);
+            assert!(!dynamic_pressure());
+            update_dynamic_pressure(low - 1, total);
+            assert!(dynamic_pressure());
+            update_dynamic_pressure(low + 1000, total);
+            assert!(dynamic_pressure(), "hysteresis must hold pressure until resume watermark");
+            update_dynamic_pressure(resume, total);
+            assert!(!dynamic_pressure());
+        }
 
         // Test cross-thread condvar wakeup via `wait_dynamic_freed` + `notify_dynamic_freed`.
         let seq0 = dynamic_freed_seq();

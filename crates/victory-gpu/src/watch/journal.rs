@@ -738,17 +738,50 @@ pub(super) fn group_disjoint_pieces_with_regions(
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
+        let first_reg = cache.and_then(|c| c.lookup(first));
+        let first_base = first_reg.map(|(_, e)| e.alloc_base);
         let mut k = i + 1;
         while k < pieces.len() {
+            let p_start = pieces[k].0;
             let span_end = last.max(pieces[k].1);
-            let within_gap = pieces[k].0 <= last + gap && span_end - first <= AHEAD_MAX;
+            let end_probe = span_end.saturating_sub(1);
+            let within_gap = p_start <= last + gap && span_end - first <= AHEAD_MAX;
+            // Fast path: if `first_reg` already spans `end_probe`, all pages in
+            // `[first, span_end)` belong to the exact same contiguous region
+            // without any additional BTreeMap lookups.
+            let in_first_reg = first_reg.is_some_and(|(s, e)| p_start >= s && end_probe < e.end);
+            if in_first_reg {
+                let (_, e) = first_reg.unwrap();
+                if e.alloc_base == 0 {
+                    break;
+                }
+                let same_verified = wide_on && e.verified_watched && span_end - first <= WIDE_REGION_MAX;
+                if same_verified || within_gap {
+                    last = span_end;
+                    k += 1;
+                    continue;
+                }
+                break;
+            }
             let same_verified = wide_on
                 && span_end - first <= WIDE_REGION_MAX
-                && cache.is_some_and(|c| {
-                    c.same_verified_region(first, pieces[k].0)
-                        && c.same_verified_region(first, span_end.saturating_sub(1))
+                && first_reg.is_some_and(|(s, e)| {
+                    e.alloc_base != 0 && e.verified_watched && p_start >= s && end_probe < e.end
                 });
-            if same_verified || (within_gap && cache.is_none_or(|c| c.can_merge(first, pieces[k].0))) {
+            if same_verified
+                || (within_gap
+                    && cache.is_none_or(|c| {
+                        if first_base == Some(0) {
+                            return false;
+                        }
+                        let ok = |page: usize| match (first_base, c.alloc_base(page)) {
+                            (_, Some(0)) => false,
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        };
+                        ok(p_start) && (end_probe == p_start || ok(end_probe))
+                    }))
+            {
                 last = span_end;
                 k += 1;
             } else {
@@ -1025,8 +1058,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand, or cached unwatchable region: the kernel would refuse.)
-    let refused = guarded && ((light() && PROTECTED.any(first, last)) || regions::is_unwatchable_span(first, last));
+    // (View memory read-only by our hand, or cached unwatchable region: the kernel would refuse
+    // even when `guarded == false`, so skip the failing `GetWriteWatch` + `VirtualQuery` + write lock.)
+    let refused = (light() && PROTECTED.any(first, last)) || regions::is_unwatchable_span(first, last);
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -1113,6 +1147,26 @@ impl JournalView {
             }
         }
         true
+    }
+
+    /// Exact check under this held `JOURNAL` read lock whether no page in
+    /// `[start, end)` was recorded written after asking `since`.
+    #[inline]
+    pub(crate) fn range_clean_since(&self, start: usize, end: usize, since: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        if since == 0 {
+            return false;
+        }
+        if self.bucket_clean_since(start, end, since) {
+            return true;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        match self.0.range_slice(first, last) {
+            Some(slice) => slice.iter().all(|&(_, write)| write <= since),
+            None => self.0.written.range(first..last).all(|(_, &write)| write <= since),
+        }
     }
 
     /// As [`nothing_new`], reusing this already-held `JOURNAL` read lock.

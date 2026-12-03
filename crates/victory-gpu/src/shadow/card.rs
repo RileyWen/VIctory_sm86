@@ -694,10 +694,10 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// `send::take`) avoid two sequential thread-pool barriers.
 pub(crate) fn copy_all_with(copies: Vec<(usize, usize, usize)>, extra: Vec<Box<dyn FnOnce() + Send>>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes >= 512 << 10 || extra.len() >= 2 {
+    if bytes >= 128 << 10 || extra.len() >= 2 || (bytes >= 64 << 10 && !extra.is_empty()) {
         let threads = (wide_threads() + 1).max(2);
         let mut jobs = if bytes > 0 {
-            let chunk = bytes.div_ceil(threads).clamp(128 << 10, WIDE_JOB);
+            let chunk = bytes.div_ceil(threads).clamp(64 << 10, WIDE_JOB);
             copy_jobs_sized(copies, chunk)
         } else {
             Vec::new()

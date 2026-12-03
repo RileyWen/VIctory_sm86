@@ -20,7 +20,7 @@
 //!    coalesce pieces across gaps > 16 MiB inside the same verified region.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use super::PAGE;
@@ -43,6 +43,8 @@ pub(super) fn watch_region_wide_on() -> bool {
 
 /// Fast lock-free flag indicating whether `REGIONS` currently holds any cached entries.
 static HAS_REGIONS: AtomicBool = AtomicBool::new(false);
+/// Monotonic invalidation generation for thread-local `note_watched_span` fast-path filtering.
+static REGIONS_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RegionEntry {
@@ -94,6 +96,7 @@ impl RegionCache {
     /// Returns `true` iff `page_a` and `page_b` belong to the exact same
     /// contiguous `MEM_PRIVATE + MEM_COMMIT` region that has already succeeded
     /// in `GetWriteWatch` (guarantees no holes or unwatchable views between them).
+    #[cfg(test)]
     #[inline]
     pub(super) fn same_verified_region(&self, page_a: usize, page_b: usize) -> bool {
         let Some((start, entry)) = self.lookup(page_a) else {
@@ -109,6 +112,7 @@ impl RegionCache {
     /// different reservations (or either lies in an unwatchable region),
     /// telling `group_disjoint_pieces_into` to split the group before calling
     /// `GetWriteWatch`.
+    #[cfg(test)]
     #[inline]
     pub(super) fn can_merge(&self, page_a: usize, page_b: usize) -> bool {
         let base_a = self.alloc_base(page_a);
@@ -184,6 +188,20 @@ impl RegionCache {
         }
     }
 
+    /// Removes entries overlapping `[start_page, end_page)` or belonging to
+    /// `alloc_base_page` (when non-zero).
+    pub(super) fn invalidate_alloc(&mut self, alloc_base_page: usize, start_page: usize, end_page: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        if start_page < end_page {
+            self.invalidate_pages(start_page, end_page);
+        }
+        if alloc_base_page != 0 {
+            self.entries.retain(|_, e| e.alloc_base != alloc_base_page);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -248,21 +266,44 @@ pub(super) fn is_unwatchable_span(first_page: usize, last_page_excl: usize) -> b
     guard.is_unwatchable_span(first_page, last_page_excl)
 }
 
-/// Invalidates cached region entries overlapping `[at, at + len)`, or clears
-/// the cache when `len == 0` (whole-allocation free of unknown length).
+/// Invalidates cached region entries overlapping `[at, at + len)`.
+/// When `len == 0` (whole-allocation `VirtualFree(at, 0, MEM_RELEASE)`), queries
+/// the actual allocation extent via `VirtualQuery` before clearing so stable
+/// unrelated reservations stay cached instead of forcing every submission to
+/// re-learn boundaries via failing `GetWriteWatch` binary splits.
 pub(super) fn invalidate_range(at: usize, len: usize) {
     if !HAS_REGIONS.load(Ordering::Acquire) {
         return;
     }
-    let mut guard = REGIONS.write().unwrap_or_else(|e| e.into_inner());
-    if len == 0 {
-        guard.clear();
-    } else {
+    if len != 0 {
         let start_page = at / PAGE;
         let end_page = at.saturating_add(len).div_ceil(PAGE);
+        let mut guard = REGIONS.write().unwrap_or_else(|e| e.into_inner());
         guard.invalidate_pages(start_page, end_page);
+        HAS_REGIONS.store(!guard.entries.is_empty(), Ordering::Release);
+        REGIONS_GEN.fetch_add(1, Ordering::Release);
+        return;
     }
+    if at == 0 {
+        let mut guard = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        HAS_REGIONS.store(false, Ordering::Release);
+        REGIONS_GEN.fetch_add(1, Ordering::Release);
+        return;
+    }
+    let end = super::mapping::allocation_end(at, at);
+    let alloc_base_page = (at / PAGE).max(1);
+    let (start_page, end_page) = if end > at {
+        (at / PAGE, end.div_ceil(PAGE))
+    } else if let Some((qs, qe, _)) = query_region(at / PAGE) {
+        (qs, qe)
+    } else {
+        (at / PAGE, (at / PAGE).saturating_add(1))
+    };
+    let mut guard = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    guard.invalidate_alloc(alloc_base_page, start_page, end_page);
     HAS_REGIONS.store(!guard.entries.is_empty(), Ordering::Release);
+    REGIONS_GEN.fetch_add(1, Ordering::Release);
 }
 
 /// Records the `VirtualQuery` reservation boundaries of a failed multi-piece
@@ -327,22 +368,61 @@ pub(super) fn note_unwatchable_span(first_page: usize, last_page_excl: usize) {
 
 /// Learns the contiguous `MEM_PRIVATE + MEM_COMMIT` region of a successful
 /// `GetWriteWatch` span (only queries Windows on first sight of the region).
+/// Even when `watch_region_wide_on()` is off, recording `alloc_base` lets
+/// `can_merge` split distinct reservations up front before hitting the kernel,
+/// while keeping `verified_watched = false` so >16 MiB wide merging stays off.
 pub(super) fn note_watched_span(first_page: usize, last_page_excl: usize) {
-    if !watch_regions_on() || !watch_region_wide_on() || first_page >= last_page_excl {
+    if !watch_regions_on() || first_page >= last_page_excl {
         return;
     }
+    let region_gen = REGIONS_GEN.load(Ordering::Acquire);
+    thread_local! {
+        // Small ring of recently confirmed `(start_page, end_page)` spans at `region_gen`,
+        // avoiding `REGIONS.read()` + BTreeMap lookups on steady-state `GetWriteWatch` hits.
+        static WATCHED_TLS: std::cell::Cell<(u64, [(usize, usize); 8], usize)> =
+            const { std::cell::Cell::new((0, [(0, 0); 8], 0)) };
+    }
+    let tls_hit = WATCHED_TLS.with(|cell| {
+        let (g, spans, _) = cell.get();
+        if g != region_gen {
+            return false;
+        }
+        spans
+            .iter()
+            .any(|&(s, e)| s < e && first_page >= s && last_page_excl <= e)
+    });
+    if tls_hit {
+        return;
+    }
+    let record_tls = |s: usize, e: usize| {
+        if s >= e {
+            return;
+        }
+        WATCHED_TLS.with(|cell| {
+            let (g, mut spans, mut idx) = cell.get();
+            if g != region_gen {
+                spans = [(0, 0); 8];
+                idx = 0;
+            }
+            spans[idx & 7] = (s, e);
+            cell.set((region_gen, spans, idx.wrapping_add(1)));
+        });
+    };
+    let wide_on = watch_region_wide_on();
     let end_probe = last_page_excl - 1;
     if HAS_REGIONS.load(Ordering::Acquire) {
         let guard = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-        let first_ok = guard
-            .lookup(first_page)
-            .is_some_and(|(_, e)| e.alloc_base != 0 && e.verified_watched);
-        let last_ok = end_probe == first_page
-            || guard
-                .lookup(end_probe)
-                .is_some_and(|(_, e)| e.alloc_base != 0 && e.verified_watched);
-        if first_ok && last_ok {
-            return;
+        let ok = |entry: RegionEntry| entry.alloc_base != 0 && (!wide_on || entry.verified_watched);
+        let first_hit = guard.lookup(first_page).filter(|&(_, e)| ok(e));
+        if let Some((fs, fe)) = first_hit {
+            if last_page_excl <= fe.end {
+                record_tls(fs, fe.end);
+                return;
+            }
+            if guard.lookup(end_probe).is_some_and(|(_, e)| ok(e)) {
+                record_tls(first_page, last_page_excl);
+                return;
+            }
         }
     }
     let gen_before = super::mapping::mapping_gen();
@@ -363,7 +443,12 @@ pub(super) fn note_watched_span(first_page: usize, last_page_excl: usize) {
         return;
     }
     for (s, e, b) in [q_first, q_last].into_iter().flatten() {
-        guard.insert(s, e, b, true);
+        let verified = wide_on
+            || guard
+                .lookup(s)
+                .is_some_and(|(os, oe)| os == s && oe.end == e && oe.alloc_base == b && oe.verified_watched);
+        guard.insert(s, e, b, verified);
+        record_tls(s, e);
     }
     HAS_REGIONS.store(!guard.entries.is_empty(), Ordering::Release);
 }
@@ -427,5 +512,20 @@ mod tests {
         assert_eq!(cache.alloc_base(8010), None);
         assert_eq!(cache.alloc_base(1010), Some(1000));
         assert!(cache.same_verified_region(1010, 2109));
+    }
+
+    #[test]
+    fn invalidate_alloc_preserves_other_reservations() {
+        let mut cache = RegionCache::new();
+        // Reservation A with two sub-regions sharing alloc_base=1000.
+        cache.insert(1000, 1200, 1000, false);
+        cache.insert(1300, 1500, 1000, false);
+        // Unrelated reservation B.
+        cache.insert(5000, 5500, 5000, false);
+
+        cache.invalidate_alloc(1000, 1000, 1200);
+        assert_eq!(cache.alloc_base(1050), None);
+        assert_eq!(cache.alloc_base(1350), None);
+        assert_eq!(cache.alloc_base(5100), Some(5000));
     }
 }

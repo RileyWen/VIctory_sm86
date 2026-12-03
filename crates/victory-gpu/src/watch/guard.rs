@@ -329,9 +329,10 @@ pub(super) static FAULTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync
 /// under the lock, as before, with nothing changed here but what that does
 /// again (another thread is opening it, every view is to be opened, or its
 /// protection could not be changed).
-/// Phase A X-ray: `[0]=VirtualProtect calls, [1]=VirtualProtect ns`.
-pub(crate) static XRAY_PROTECT: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Phase A X-ray: `[0]=VirtualProtect calls, [1]=VirtualProtect ns,
+/// [2]=fault_unlocked, [3]=protect_here, [4]=protect_alias, [5]=unguard`.
+pub(crate) static XRAY_PROTECT: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 pub(super) fn open_unlocked(block: usize) -> bool {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
@@ -376,6 +377,7 @@ pub(super) fn open_unlocked(block: usize) -> bool {
     }
     XRAY_PROTECT[0].fetch_add(1, Relaxed);
     XRAY_PROTECT[1].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+    XRAY_PROTECT[2].fetch_add(1, Relaxed);
     if done {
         OPEN_DONE.set(block);
     }
@@ -1463,6 +1465,7 @@ pub(super) fn protect_alias(g: &mut Guards, block: usize) -> bool {
     let elapsed_ns = started.elapsed().as_nanos() as u64;
     XRAY_PROTECT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     XRAY_PROTECT[1].fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+    XRAY_PROTECT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
@@ -1508,6 +1511,7 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
         let elapsed_ns = started.elapsed().as_nanos() as u64;
         XRAY_PROTECT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         XRAY_PROTECT[1].fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+        XRAY_PROTECT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             tally(5, (to - from) as u64);
@@ -1653,6 +1657,7 @@ pub(super) fn unguard(g: &mut Guards, blocks: &[usize]) {
     let elapsed_ns = started.elapsed().as_nanos() as u64;
     XRAY_PROTECT[0].fetch_add(vp_calls, std::sync::atomic::Ordering::Relaxed);
     XRAY_PROTECT[1].fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+    XRAY_PROTECT[5].fetch_add(vp_calls, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     tally(8, elapsed_ns);
 }

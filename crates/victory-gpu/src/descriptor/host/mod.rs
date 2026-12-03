@@ -35,8 +35,8 @@ mod view_meta;
 mod tests;
 
 pub(crate) use alloc::{
-    DYNAMIC, TableBatch, dynamic_freed_seq, dynamic_pressure, notify_dynamic_freed,
-    wait_dynamic_freed,
+    TableBatch, dynamic_freed_seq, dynamic_pressure, dynamic_usage_snapshot,
+    notify_dynamic_freed, wait_dynamic_freed,
 };
 use alloc::*;
 pub(crate) use sampler_table::{
@@ -349,8 +349,14 @@ impl HostHeap {
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
-                tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
+                let direct = null - extra;
+                tracing::warn!(
+                    count,
+                    direct,
+                    dynamic = extra,
+                    "host view heap capped at {size} (direct={direct}, dynamic={extra}); views past {direct} snapshot or read null"
+                );
+                direct
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),

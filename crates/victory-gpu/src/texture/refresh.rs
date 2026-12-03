@@ -29,6 +29,38 @@ fn is_all_zero(bytes: &[u8]) -> bool {
     rem.iter().all(|&b| b == 0)
 }
 
+/// Cached watch-type tags for `Staging::watched`.
+const TEX_WATCH_UNKNOWN: u8 = 0;
+const TEX_WATCH_KERNEL: u8 = 1;
+const TEX_WATCH_GUARDED: u8 = 2;
+const TEX_WATCH_NONE: u8 = 3;
+
+#[inline]
+fn texture_guard_on() -> bool {
+    static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
+}
+
+#[inline]
+fn blind_hash_every() -> u64 {
+    static HASH_EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HASH_EVERY.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BLIND_HASH_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(8)
+            .max(1)
+    })
+}
+
+#[inline]
+fn tex_published_skip() -> bool {
+    static PUB_SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PUB_SKIP.get_or_init(|| {
+        std::env::var_os("VICTORY_TEX_PUBLISHED_SKIP").is_some_and(|v| v == "1")
+    })
+}
+
 impl Staging {
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
@@ -89,7 +121,54 @@ impl Staging {
     /// Forgets what the staging buffer was last filled from: the next
     /// refresh detiles anew, whether the memory changed or not.
     pub(super) fn forget(&self) {
+        use std::sync::atomic::Ordering::Release;
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
+        self.watched.store(TEX_WATCH_UNKNOWN, Release);
+        self.asked_at.store(0, Release);
+        self.hot_until_fast.store(0, Release);
+    }
+
+    /// Lock-free pre-filter using a caller-held [`crate::watch::JournalView`]
+    /// so `Batch::refresh_front` and `Batch::refresh_textures` skip already-clean
+    /// textures before waking `wide` workers or taking `self.last`.
+    /// Returns `true` ONLY when `refresh()` is guaranteed to return `0` without
+    /// changing any visible state (`last.asked` stays `>=` all writes in range).
+    #[inline]
+    pub(crate) fn nothing_new_with(&self, j: &crate::watch::JournalView) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.exact.load(Relaxed) || self.once.load(Relaxed) {
+            return false;
+        }
+        let asked = self.asked_at.load(Acquire);
+        if asked == 0 {
+            return false;
+        }
+        let start = self.memory as usize;
+        let end = start + self.read;
+        match self.watched.load(Acquire) {
+            TEX_WATCH_KERNEL => j.covers(start, end) && j.range_clean_since(start, end, asked),
+            TEX_WATCH_GUARDED => {
+                if !texture_guard_on() || !crate::watch::range_published(start, end) {
+                    return false;
+                }
+                let hot_until = self.hot_until_fast.load(Acquire);
+                if hot_until == 0 {
+                    return false;
+                }
+                let frame = crate::frame::current();
+                if hot_textures() && frame < hot_until {
+                    return false;
+                }
+                let turn = frame
+                    .wrapping_add((start >> 16) as u64)
+                    .is_multiple_of(blind_hash_every());
+                if turn && !tex_published_skip() {
+                    return false;
+                }
+                j.range_clean_since(start, end, asked)
+            }
+            _ => false,
+        }
     }
 
     /// The title memory the texture is read from: address and bytes.
@@ -196,11 +275,19 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
+        let watch_kind = self.watched.load(std::sync::atomic::Ordering::Acquire);
+        if !alone
+            && matches!(watch_kind, TEX_WATCH_UNKNOWN | TEX_WATCH_KERNEL)
+            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false))
+        {
+            if watch_kind != TEX_WATCH_KERNEL {
+                self.watched.store(TEX_WATCH_KERNEL, std::sync::atomic::Ordering::Release);
+            }
             if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
             last.asked = now;
+            self.asked_at.store(now, std::sync::atomic::Ordering::Release);
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
@@ -221,60 +308,51 @@ impl Staging {
         // the hash, which is taken every eighth frame only, by the
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
-        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
         if !alone
-            && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && texture_guard_on()
+            && watch_kind != TEX_WATCH_NONE
         {
-            // Blind re-hash cadence for guarded textures that saw no write fault
-            // (`VICTORY_TEXTURE_BLIND_HASH_EVERY`; default 32 frames; dynamic
-            // blind-written textures are still caught in the initial hot window
-            // and promoted to per-frame checks via `hot_textures()`).
-            // When `VICTORY_TEX_PUBLISHED_SKIP=1` (default ON), textures whose
-            // entire range is `PUBLISHED` (every alias view hardware read-only
-            // guarded, no `MANY_VIEWS` overflow or `BESIDE` writes) skip blind
-            // hashing altogether (Zero-Read, zero stale latency).
-            static HASH_EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            let hash_every = *HASH_EVERY.get_or_init(|| {
-                std::env::var("VICTORY_TEXTURE_BLIND_HASH_EVERY")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .unwrap_or(8)
-                    .max(1)
-            });
-            static PUB_SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let pub_skip = *PUB_SKIP.get_or_init(|| {
-                std::env::var_os("VICTORY_TEX_PUBLISHED_SKIP").is_some_and(|v| v == "1")
-            });
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
-            last.asked = now;
-            let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(hash_every);
-            // A texture starts with a short probe window (`initial_hot_frames`,
-            // default 4): dynamic textures written blindly are caught immediately
-            // and promoted to the full `HOT_FRAMES` (64), while static streamed
-            // textures stop redundant per-frame hashing after 4 frames.
-            if last.hot_until == 0 {
-                last.hot_until = frame + initial_hot_frames();
+            if let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true)) {
+                if watch_kind != TEX_WATCH_GUARDED {
+                    self.watched.store(TEX_WATCH_GUARDED, std::sync::atomic::Ordering::Release);
+                }
+                let hash_every = blind_hash_every();
+                let pub_skip = tex_published_skip();
+                let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+                last.asked = now;
+                self.asked_at.store(now, std::sync::atomic::Ordering::Release);
+                let frame = crate::frame::current();
+                let turn = frame
+                    .wrapping_add((start >> 16) as u64)
+                    .is_multiple_of(hash_every);
+                // A texture starts with a short probe window (`initial_hot_frames`,
+                // default 4): dynamic textures written blindly are caught immediately
+                // and promoted to the full `HOT_FRAMES` (64), while static streamed
+                // textures stop redundant per-frame hashing after 4 frames.
+                if last.hot_until == 0 {
+                    last.hot_until = frame + initial_hot_frames();
+                    self.hot_until_fast.store(last.hot_until, std::sync::atomic::Ordering::Release);
+                }
+                let hot = hot_textures() && frame < last.hot_until;
+                if !exact
+                    && unwritten
+                    && !hot
+                    && (!turn || (pub_skip && crate::watch::range_published(start, start + size)))
+                {
+                    return 0;
+                }
+                blind = unwritten;
+            } else if watch_kind == TEX_WATCH_UNKNOWN {
+                self.watched.store(TEX_WATCH_NONE, std::sync::atomic::Ordering::Release);
             }
-            let hot = hot_textures() && frame < last.hot_until;
-            if !exact
-                && unwritten
-                && !hot
-                && (!turn || (pub_skip && crate::watch::range_published(start, start + size)))
-            {
-                return 0;
-            }
-            blind = unwritten;
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
+                self.hot_until_fast.store(last.hot_until, std::sync::atomic::Ordering::Release);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHot, 1);
             }

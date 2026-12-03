@@ -1889,17 +1889,64 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         let mut uploads: Vec<(crate::texture::PreludeUpload, bool)> = Vec::new();
+        let parallel_preludes = wide_preludes() && runs.len() >= 4;
+        let mut pending_preludes: Vec<(usize, usize, PreludePlan)> = Vec::new();
+        let mut seen_prelude_lists: Vec<usize> = Vec::new();
+        let mut prelude_dup = false;
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             let prelude_start = std::time::Instant::now();
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             list.prelude_uploads_into(&mut batch, &mut uploads);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if parallel_preludes {
+                if let Some(plan) = list.plan_prelude(&uploads) {
+                    let list_ptr = std::ptr::from_ref(*list) as usize;
+                    if seen_prelude_lists.contains(&list_ptr) {
+                        prelude_dup = true;
+                    } else {
+                        seen_prelude_lists.push(list_ptr);
+                    }
+                    let slot = lists.len();
+                    lists.push(None);
+                    pending_preludes.push((slot, list_ptr, plan));
+                }
+            } else if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }
             STEPS_SPLIT[1].fetch_add(prelude_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lists.push(list.list.cast().ok());
+        }
+        if !pending_preludes.is_empty() {
+            let prelude_record_start = std::time::Instant::now();
+            if pending_preludes.len() >= 4 && !prelude_dup {
+                let count = pending_preludes.len();
+                let plans_ptr = pending_preludes.as_ptr() as usize;
+                let out: std::sync::Arc<Vec<Mutex<SendCommandList>>> = std::sync::Arc::new(
+                    (0..count).map(|_| Mutex::new(SendCommandList(None))).collect(),
+                );
+                let out_w = out.clone();
+                crate::shadow::wide_each(count, move |i| {
+                    // SAFETY: `pending_preludes` and `runs` (and every `HostList`
+                    // pointed to by `list_ptr`) stay live and immutable on this
+                    // thread's stack until synchronous `wide_each` joins; each
+                    // `list_ptr` is distinct (`!prelude_dup`).
+                    let (_, list_ptr, plan) = unsafe { &*(plans_ptr as *const (usize, usize, PreludePlan)).add(i) };
+                    let list = unsafe { &*(*list_ptr as *const HostList) };
+                    let recorded = list.record_prelude(plan);
+                    *out_w[i].lock().unwrap_or_else(|e| e.into_inner()) = SendCommandList(recorded);
+                });
+                for (i, &(slot, _, _)) in pending_preludes.iter().enumerate() {
+                    lists[slot] = out[i].lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                }
+            } else {
+                for (slot, list_ptr, plan) in &pending_preludes {
+                    // SAFETY: `list_ptr` came from `runs` above and stays live.
+                    let list = unsafe { &*(*list_ptr as *const HostList) };
+                    lists[*slot] = list.record_prelude(plan);
+                }
+            }
+            STEPS_SPLIT[1].fetch_add(prelude_record_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         batch.fill();
         stage.next("submit: the last refreshes");
