@@ -176,7 +176,7 @@ impl<'a> Lower<'a> {
     /// tag). Used for both head and tail pieces so cross-page writes also avoid
     /// 32-lane redundant L2 UAV traffic.
     fn emit_wave_coalesced_tag(&mut self, tags: V, stamp: V, piece: V) {
-        if !self.s.pixel {
+        if !self.s.pixel && !self.leader_defer_to.contains_key(&self.cur_ir) {
             let bc = self.cur;
             let i32t = self.s.t.i32;
             let i1t = self.s.t.i1;
@@ -349,6 +349,36 @@ impl<'a> Lower<'a> {
     ) -> Result<(), Why> {
         if !self.write_tag {
             return Ok(());
+        }
+        // Inside a single-leader diamond (`if (lane == first) { atomic }`), defer
+        // constant-offset buffer dirty-tags to the immediate post-merge block so
+        // the leader block stays a branch-free 2-way diamond before
+        // `WaveReadLaneFirst` (preventing SM86 ITS multi-exit reconvergence loss).
+        if guard.is_none()
+            && elem_index.is_none()
+            && let Some(&merge) = self.leader_defer_to.get(&self.cur_ir)
+        {
+            let const_off = match byte_off {
+                None => Some(0u32),
+                Some(b) => match self.s.m.decompose_tag_offset(b) {
+                    (TagBase::Const, off) => Some(off),
+                    _ => None,
+                },
+            };
+            let src_dom = match src {
+                Source::Loaded { load, .. } => Self::dominates_block(&self.idom, load.0, merge),
+                Source::Built { .. } => true,
+                _ => false,
+            };
+            if let Some(off) = const_off
+                && src_dom
+            {
+                self.deferred_leader_tags
+                    .entry(merge)
+                    .or_default()
+                    .push((src.clone(), off, store_bytes));
+                return Ok(());
+            }
         }
         let Some((word0, view_off)) = self.tag_source_info(src)? else {
             return Ok(());

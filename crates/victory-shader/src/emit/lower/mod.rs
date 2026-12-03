@@ -325,6 +325,22 @@ struct Lower<'a> {
     /// Deferred intra-block dirty-page tags awaiting coalesced flush at IR block
     /// end (or before a pixel `discard`).
     pending_tags: Vec<write_tag::PendingDirtyTag>,
+    /// Single-leader diamond blocks (`B_leader -> B_merge`) whose constant-offset
+    /// `write_tag` dirty marks are deferred to `B_merge` (after `WaveReadLaneFirst`)
+    /// so leader-only atomic blocks stay a strict 2-way structured diamond with
+    /// zero nested wave ops or multi-exit merges that could break SM86 ITS
+    /// reconvergence.
+    leader_defer_to: HashMap<usize, usize>,
+    /// Deferred leader-block dirty tags `(source, byte_offset, store_bytes)` to
+    /// emit at the end of `B_merge` (after `WaveReadLaneFirst` broadcast).
+    deferred_leader_tags: HashMap<usize, Vec<(Source, u32, u32)>>,
+    /// Immediate dominators per IR block (computed once from RPO).
+    idom: Vec<usize>,
+    /// In `local_native32` mode: active-subwarp 32-bit `waveActiveBallot(true)`
+    /// cached by logical mask `Bool` along with the IR block where it was emitted,
+    /// so `s_ff1` (leader), `s_bcnt1` (count), and `v_mbcnt` (rank) all share
+    /// the exact same sub-warp ballot under NVIDIA SM86 ITS.
+    local_ballots: HashMap<Bool, (usize, V)>,
     /// Whether buffer UAV stores emit GPU dirty-page write-tags.
     write_tag: bool,
     /// Blocks splitting the edge from one IR block to another.
@@ -842,6 +858,62 @@ fn mbcnt_lane_only_for_first(p: &Program) -> bool {
         }
     }
     true
+}
+
+/// Identifies single-leader diamond blocks (`B_leader -> B_merge`) whose
+/// predecessor `B_enter` elects the first active lane (`s_ff1_i32_b64` compared
+/// against a lane index) and branches directly to `B_leader` and `B_merge`,
+/// with `B_leader` jumping unconditionally to `B_merge`. Deferring constant-
+/// offset `write_tag` dirty marks from `B_leader` to `B_merge` keeps `B_leader`
+/// a clean 2-way structured diamond so NVIDIA SM86 ITS always reconverges
+/// before `WaveReadLaneFirst` in `B_merge`.
+fn find_leader_defer_targets(
+    p: &Program,
+    st: &Structured,
+    idom: &[usize],
+) -> HashMap<usize, usize> {
+    let mut map = HashMap::new();
+    for (enter, blk) in p.blocks.iter().enumerate() {
+        let LaneExit::Branch { taken: then, not_taken: else_, .. } = st.exits[enter] else {
+            continue;
+        };
+        if then == else_ {
+            continue;
+        }
+        // Check whether `enter` computes `s_ff1_i32_b64` and compares its result
+        // in a first-lane equality check (`v_cmp_eq_*` / `v_cmpx_eq_*`).
+        let mut ff1_vals: HashSet<Value> = HashSet::new();
+        let mut has_leader_cmp = false;
+        for inst in &blk.insts {
+            if inst.name() == "s_ff1_i32_b64" {
+                for &(r, w) in &inst.writes {
+                    if matches!(r, Reg::S(_)) {
+                        ff1_vals.insert(w);
+                    }
+                }
+            } else if matches!(
+                inst.name(),
+                "v_cmp_eq_i32" | "v_cmp_eq_u32" | "v_cmpx_eq_i32" | "v_cmpx_eq_u32"
+            ) && inst.reads.iter().any(|(_, v)| ff1_vals.contains(v))
+            {
+                has_leader_cmp = true;
+            }
+        }
+        if !has_leader_cmp {
+            continue;
+        }
+        let check_arm = |arm: usize, merge: usize| {
+            p.blocks[arm].preds.as_slice() == [enter]
+                && matches!(st.exits[arm], LaneExit::Jump(t) if t == merge)
+                && Lower::dominates_block(idom, enter, merge)
+        };
+        if check_arm(then, else_) {
+            map.insert(then, else_);
+        } else if check_arm(else_, then) {
+            map.insert(else_, then);
+        }
+    }
+    map
 }
 
 /// Whether a console wave64 program may run with each host wave as a wave of its own
@@ -2326,6 +2398,10 @@ impl<'a> Lower<'a> {
             tag_bases: HashMap::new(),
             root_tag_bases: HashMap::new(),
             pending_tags: Vec::new(),
+            leader_defer_to: HashMap::new(),
+            deferred_leader_tags: HashMap::new(),
+            idom: vec![usize::MAX; p.blocks.len()],
+            local_ballots: HashMap::new(),
             write_tag: super::write_tag_emit(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -3036,6 +3112,10 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        self.idom = crate::ir::idoms(&p.blocks, &order, &self.rpo);
+        if self.write_tag {
+            self.leader_defer_to = find_leader_defer_targets(p, self.x.st, &self.idom);
+        }
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -3103,6 +3183,13 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 i += 1;
+            }
+            if let Some(tags) = self.deferred_leader_tags.remove(&b) {
+                for (src, byte_off, store_bytes) in tags {
+                    let off = self.s.m.i32(byte_off);
+                    self.emit_dirty_tag(&src, Some(off), None, store_bytes, None)
+                        .map_err(|w| unsupported(0, w))?;
+                }
             }
             self.flush_dirty_tags();
             self.mask_ok = self.mask_data == MaskData::Console;
@@ -3678,6 +3765,34 @@ impl<'a> Lower<'a> {
     }
 
 
+    /// Returns `true` iff IR block `def_b` dominates `use_b`.
+    pub(super) fn dominates_block(idom: &[usize], def_b: usize, mut use_b: usize) -> bool {
+        while use_b != def_b {
+            let next = idom.get(use_b).copied().unwrap_or(usize::MAX);
+            if next == use_b || next == usize::MAX {
+                return false;
+            }
+            use_b = next;
+        }
+        true
+    }
+
+    /// Returns `true` iff a `local_native32` ballot emitted in `def_ir` dominates
+    /// `cur_ir` without crossing any intervening loop header.
+    fn local_ballot_valid(&self, def_ir: usize, mut cur_ir: usize) -> bool {
+        while cur_ir != def_ir {
+            if self.counters.contains_key(&cur_ir) {
+                return false;
+            }
+            let next = self.idom.get(cur_ir).copied().unwrap_or(usize::MAX);
+            if next == cur_ir || next == usize::MAX {
+                return false;
+            }
+            cur_ir = next;
+        }
+        true
+    }
+
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
@@ -3686,6 +3801,40 @@ impl<'a> Lower<'a> {
             None => (v, false),
         };
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
+        // In `local_native32` mode, all 32 lanes live in one native host warp
+        // (high word is always 0). Take the active sub-warp's ballot ONCE inside
+        // the current executing block (`m == reach[cur_ir]`) instead of reaching
+        // back to a pre-branch `def_block`, and reuse that exact dominating
+        // ballot across `s_ff1` (leader), `s_bcnt1` (count), and `v_mbcnt`
+        // (rank). This guarantees leader/count/rank are computed on the exact
+        // same active sub-warp even if NVIDIA SM86 ITS splits the warp across
+        // branches.
+        if self.local_native32 {
+            if high {
+                return Ok(self.s.m.i32(0));
+            }
+            if !self.local_ok && !self.local_any {
+                return Err("a lane mask read as data in a half-wave");
+            }
+            if let Some(&(def_ir, mask_v)) = self.local_ballots.get(&m)
+                && self.local_ballot_valid(def_ir, self.cur_ir)
+            {
+                return Ok(mask_v);
+            }
+            if m == self.x.st.reach[self.cur_ir] {
+                let c = self.cur;
+                let i32t = self.s.t.i32;
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let yes = self.s.m.bool(true);
+                let r = self
+                    .s
+                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+                self.s.flags |= flags::WAVE_OPS;
+                let lo_v = self.s.m.extract(c, r, 0);
+                self.local_ballots.insert(m, (self.cur_ir, lo_v));
+                return Ok(lo_v);
+            }
+        }
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.

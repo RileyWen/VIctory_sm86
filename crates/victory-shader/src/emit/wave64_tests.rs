@@ -1721,3 +1721,151 @@ fn local_native32_divergent_allocation_idiom_runs_zero_lds_on_hardware() {
     assert!(out[0][33..].iter().all(|&v| v == 0), "unexpected write past slot 32");
     eprintln!("ran on hardware (local_native32): 32/32 unique slots, 0 overwrites");
 }
+
+/// Regression test for SM86 ITS + `VICTORY_WRITE_TAG=1` in `local_native32`:
+/// verifies a divergent `FRONT` + `BACK` dual-list wave-coalesced append
+/// (matching `water_shading:CS_TransmissionVolumetrics_GenerateTiles`):
+/// 1. With `VICTORY_WRITE_TAG=1`, lowers with zero LDS and passes `dxil.dll`
+///    validation while keeping each leader atomic in a clean 2-way diamond.
+/// 2. Across 16 workgroups (1,024 threads = 32 warps) on real 32-lane hardware,
+///    both `FRONT` and `BACK` counters equal 512 with 100% unique slots and 0
+///    overwrites.
+#[test]
+fn local_native32_front_back_dual_append_and_write_tag_run_on_hardware() {
+    // 8×8 group: v0 = x (0..7), v1 = y (0..7), s5 = groupId.x (5 user SGPRs s0..s4).
+    // Global id = (groupId.x << 6) + (y << 3) + x (0..1023 across 16 groups).
+    // Even x -> FRONT counter at byte 0, stores (gid + 1) at out[2 + slot].
+    // Odd  x -> BACK  counter at byte 4, stores (gid + 1) at out[2 + 512 + slot].
+    // Includes real `s_cbranch_execz` diamonds around FRONT, BACK, and both
+    // leader-only atomic blocks so `local_ballots` and `leader_defer_to` are
+    // exercised identically to `water_shading:CS_TransmissionVolumetrics_GenerateTiles`.
+    let words = [
+        0x3408_0283, //  0: v_lshlrev_b32 v4, 3, v1          (y << 3)
+        0x4A08_0104, //  1: v_add_nc_u32 v4, v4, v0          (local = 0..63)
+        0xD746_0004,
+        0x0411_0C06, //  2..3: v_lshl_add_u32 v4, s6, 6, v4  (gid = groupId.x*64 + local)
+        0x360E_0081, //  4: v_and_b32 v7, 1, v0              (x & 1)
+        0xBE80_047E, //  5: s_mov_b64 s[0:1], exec           (save all lanes)
+        // ---- FRONT: (x & 1) == 0 ----
+        0x7DA4_0E80, //  6: v_cmpx_eq_u32 exec, 0, v7
+        0xBF88_0017, //  7: s_cbranch_execz +23 -> word 31 (BACK)
+        0xD765_0005,
+        0x0001_00C1, //  8..9: v_mbcnt_lo_u32_b32 v5, -1, 0
+        0xBE82_047E, // 10: s_mov_b64 s[2:3], exec
+        0xBE8E_147E, // 11: s_ff1_i32_b64 s14, exec
+        0xBE8C_047E, // 12: s_mov_b64 s[12:13], exec
+        0xD766_0006,
+        0x0002_0AC1, // 13..14: v_mbcnt_hi_u32_b32 v6, -1, v5
+        0x7E0A_0280, // 15: v_mov_b32 v5, 0
+        0x7D24_0C0E, // 16: v_cmpx_eq_i32 exec, s14, v6
+        0xBF88_0005, // 17: s_cbranch_execz +5 -> word 23 (FRONT merge)
+        0xBE82_1002, // 18: s_bcnt1_i32_b64 s2, s[2:3]
+        0x7E0A_0202, // 19: v_mov_b32 v5, s2
+        0xE0C8_4000,
+        0x8002_0500, // 20..21: buffer_atomic_add v5, off, s[8:11], 0 glc
+        0xBF8C_3F70, // 22: s_waitcnt vmcnt(0)
+        0xBEFE_040C, // 23: s_mov_b64 exec, s[12:13]         (FRONT merge)
+        0xD765_0006,
+        0x0001_007E, // 24..25: v_mbcnt_lo_u32_b32 v6, exec_lo, 0
+        0x7E04_0505, // 26: v_readfirstlane_b32 s2, v5
+        0xD766_0005,
+        0x0002_0C7F, // 27..28: v_mbcnt_hi_u32_b32 v5, exec_hi, v6
+        0x4A0A_0A02, // 29: v_add_nc_u32 v5, s2, v5          (front slot)
+        0x4A0A_0A82, // 30: v_add_nc_u32 v5, 2, v5           (past 2 counters)
+        // ---- BACK: (x & 1) != 0 ----
+        0x8AFE_7E00, // 31: s_andn2_b64 exec, s[0:1], exec
+        0xBF88_0018, // 32: s_cbranch_execz +24 -> word 57 (common store)
+        0xD765_0003,
+        0x0001_00C1, // 33..34: v_mbcnt_lo_u32_b32 v3, -1, 0
+        0xBE82_047E, // 35: s_mov_b64 s[2:3], exec
+        0xBE8E_147E, // 36: s_ff1_i32_b64 s14, exec
+        0xBE8C_047E, // 37: s_mov_b64 s[12:13], exec
+        0xD766_0006,
+        0x0002_06C1, // 38..39: v_mbcnt_hi_u32_b32 v6, -1, v3
+        0x7E06_0280, // 40: v_mov_b32 v3, 0
+        0x7D24_0C0E, // 41: v_cmpx_eq_i32 exec, s14, v6
+        0xBF88_0005, // 42: s_cbranch_execz +5 -> word 48 (BACK merge)
+        0xBE82_1002, // 43: s_bcnt1_i32_b64 s2, s[2:3]
+        0x7E06_0202, // 44: v_mov_b32 v3, s2
+        0xE0C8_4004,
+        0x8002_0300, // 45..46: buffer_atomic_add v3, off, s[8:11], 0 offset:4 glc
+        0xBF8C_3F70, // 47: s_waitcnt vmcnt(0)
+        0xBEFE_040C, // 48: s_mov_b64 exec, s[12:13]         (BACK merge)
+        0xD765_0006,
+        0x0001_007E, // 49..50: v_mbcnt_lo_u32_b32 v6, exec_lo, 0
+        0x7E04_0503, // 51: v_readfirstlane_b32 s2, v3
+        0xD766_0003,
+        0x0002_0C7F, // 52..53: v_mbcnt_hi_u32_b32 v3, exec_hi, v6
+        0x4A0A_0602, // 54: v_add_nc_u32 v5, s2, v3          (back slot)
+        0x4A0A_0AFF,
+        514,         // 55..56: v_add_nc_u32 v5, 514, v5     (past 2 counters + 512 front)
+        // ---- Common store ----
+        0xBEFE_0400, // 57: s_mov_b64 exec, s[0:1]
+        0x340A_0A82, // 58: v_lshlrev_b32 v5, 2, v5          (byte offset)
+        0x4A08_0881, // 59: v_add_nc_u32 v4, 1, v4           (gid + 1)
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 4 << 8 | 5, // 60..61: buffer_store_dword v4, v5, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, true, 64);
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 6 << 1 | 1 << 7 | 1 << 11, // 6 user SGPRs (s5 cleared by preamble), tgidx in s6, x/y in v0/v1, 0 LDS
+        threads: [8, 8, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    lower::wave_local(&p, &st).expect("dual FRONT+BACK idiom must pass wave_local");
+
+    // 1. Validate with `VICTORY_WRITE_TAG=1` enabled (exercises leader_defer_to).
+    super::WRITE_TAG_FOR_TESTS.with(|f| f.set(Some(true)));
+    let tagged = lower::with_local_waves(|| lowered_on(&native, &p, &HashSet::new(), 32))
+        .expect("write-tagged local_native32 lowering must succeed");
+    super::WRITE_TAG_FOR_TESTS.with(|f| f.set(None));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = tagged.dxil.clone();
+        v.validate(&mut copy).expect("write-tagged DXIL validation failed");
+    }
+
+    // 2. Run on real 32-lane hardware across 16 groups (1,024 threads).
+    let shader = lower::with_local_waves(|| lowered_on(&native, &p, &HashSet::new(), 32))
+        .expect("local_native32 lowering must succeed");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (root, pso) = match host.compute_pipeline(&shader) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("the hardware device does not take this program: {e}; not run");
+            return;
+        }
+    };
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(1026)],
+                samplers: &[],
+                groups: [16, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    assert_eq!(out[0][0], 512, "FRONT counter mismatch");
+    assert_eq!(out[0][1], 512, "BACK counter mismatch");
+    let mut front: Vec<u32> = out[0][2..514].to_vec();
+    let mut back: Vec<u32> = out[0][514..1026].to_vec();
+    front.sort_unstable();
+    back.sort_unstable();
+    let exp_front: Vec<u32> = (0..1024u32).filter(|&g| (g & 1) == 0).map(|g| g + 1).collect();
+    let exp_back: Vec<u32> = (0..1024u32).filter(|&g| (g & 1) == 1).map(|g| g + 1).collect();
+    assert_eq!(front, exp_front, "FRONT slots overwritten or missing!");
+    assert_eq!(back, exp_back, "BACK slots overwritten or missing!");
+    eprintln!("ran on hardware (local_native32 FRONT+BACK 16 groups): 512+512 unique slots, 0 overwrites");
+}

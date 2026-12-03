@@ -757,11 +757,13 @@ pub fn emit(
                 false
             }
         };
-        // Exact local-wave allocation idiom FIRST on 32-lane hosts: runs each
-        // host warp independently with zero LDS exchange, zero barriers, full
-        // immunity to NVIDIA ITS divergence, and original early-outs/skips
-        // intact (e.g. `water_shading:CS_TransmissionVolumetrics_GenerateTiles`).
-        if local_on && !exact_only && idiom(p, st) {
+        // Exact local-wave allocation idiom FIRST on 32-lane hosts for zero-LDS
+        // compute shaders (`local_native32`): runs each host warp independently
+        // with zero LDS, zero barriers, full immunity to NVIDIA ITS divergence,
+        // and original early-outs/skips intact (e.g.
+        // `water_shading:CS_TransmissionVolumetrics_GenerateTiles`).
+        let zero_lds = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.lds_bytes() == 0);
+        if local_on && !exact_only && zero_lds && idiom(p, st) {
             let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
             report("local waves (idiom, direct)", &local);
             if done(&local) {
