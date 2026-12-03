@@ -47,6 +47,18 @@ pub(crate) fn overflow_slots_line(frames: f64) {
             );
         }
     }
+    if victory_shader::emit::virtual_buf_srv() {
+        let b = &crate::descriptor::host::VBUF_SRV_STATS;
+        let dv = b[0].swap(0, Ordering::Relaxed) as f64 / frames;
+        let dn = b[1].swap(0, Ordering::Relaxed) as f64 / frames;
+        let mv = b[2].swap(0, Ordering::Relaxed) as f64 / frames;
+        let ta = b[3].swap(0, Ordering::Relaxed) as f64 / frames;
+        if dv + dn + mv + ta > 0.0 {
+            tracing::info!(
+                "virtual Buffer SRV per frame (VICTORY_VIRTUAL_BUF_SRV=1): direct={dv:.0} (null={dn:.0}), miss={mv:.0}, typed_also={ta:.0}"
+            );
+        }
+    }
 }
 
 /// Shader interface metadata shared by every pipeline variant and draw.
@@ -159,6 +171,7 @@ impl State {
         let xray = crate::list::thin::xray_thin();
         let raw_cbv = victory_shader::emit::table_cbv_raw();
         let virtual_cbv = victory_shader::emit::virtual_cbv();
+        let virtual_buf_srv = victory_shader::emit::virtual_buf_srv();
         let refresh_epoch = list.refresh_epoch();
         let mut local_ns = [0u64; 6];
         let mut local_cnt = [0u64; 6];
@@ -210,7 +223,7 @@ impl State {
         if !plan.direct.is_empty() {
             let t0 = xray.then(std::time::Instant::now);
             let mut direct_ran = 0u64;
-            let mut direct_ctx = DirectBatchCtx::new(list, raw_cbv, virtual_cbv, xray);
+            let mut direct_ctx = DirectBatchCtx::new(list, raw_cbv, virtual_cbv, virtual_buf_srv, xray);
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
                 if !selected_slot(&fresh, group.slot) {
@@ -650,6 +663,93 @@ impl State {
                         miss_cnt[4] += 1;
                     }
                     continue;
+                }
+                // Stage C2: virtualize read-only Raw/Structured Buffer SRVs directly
+                // into `SLOT_V_HEAP[index]` using `VBufPool` (zero `make_listed_into`,
+                // zero `SharedViewPool`, zero `CreateShaderResourceView`, zero `CopyDescriptors`).
+                // Always populate `SLOT_V_HEAP[index]` for EVERY read-only Buffer SRV
+                // slot in the table (not just Draw 1's `group.entries`) so subsequent
+                // draws hitting `FreshTable` never read stale `SLOT_V_HEAP` entries.
+                if virtual_buf_srv {
+                    let used_is_srv = group.entry(k).is_some_and(|u| u.kind == ResourceType::Srv);
+                    let can_skip_d3d = used_is_srv && group.indexed.is_empty();
+                    match crate::descriptor::host::resolve_virtual_buf_srv_words(cached_words) {
+                        crate::descriptor::host::VirtualBufSrv::VirtualOnly {
+                            shadow,
+                            address,
+                            offset,
+                            bytes,
+                        } => {
+                            let t_vb = can_skip_d3d.then(|| xray.then(std::time::Instant::now)).flatten();
+                            if let Some((copy_slot, local_off, clamped)) =
+                                host.vbuf_slot_for_shadow(&shadow, offset, bytes)
+                            {
+                                host.write_vcbv(index, copy_slot, local_off, clamped);
+                                crate::descriptor::host::VBUF_SRV_STATS[2]
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if can_skip_d3d {
+                                    if !self.buf_refreshed.hit_or_insert(
+                                        std::sync::Arc::as_ptr(&shadow) as usize,
+                                        address,
+                                        bytes,
+                                        refresh_epoch,
+                                    ) {
+                                        shadow.refresh(list, address, bytes);
+                                    }
+                                    fresh_slots[k as usize] = Some((
+                                        Some(ResourceType::Srv),
+                                        crate::descriptor::host::ReadableInfo::Buffer {
+                                            shadow,
+                                            address,
+                                            len: bytes,
+                                        },
+                                    ));
+                                }
+                            } else {
+                                host.write_vcbv_null(index);
+                            }
+                            if can_skip_d3d {
+                                if let Some(title) = title_first {
+                                    host.slot_tabled(title + k);
+                                }
+                                if let Some(t) = t_vb {
+                                    miss_ns[1] += t.elapsed().as_nanos() as u64;
+                                    miss_cnt[1] += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        crate::descriptor::host::VirtualBufSrv::VirtualNull => {
+                            let t_vb = can_skip_d3d.then(|| xray.then(std::time::Instant::now)).flatten();
+                            host.write_vcbv_null(index);
+                            if can_skip_d3d {
+                                if let Some(title) = title_first {
+                                    host.slot_tabled(title + k);
+                                }
+                                if let Some(t) = t_vb {
+                                    miss_ns[1] += t.elapsed().as_nanos() as u64;
+                                    miss_cnt[1] += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        crate::descriptor::host::VirtualBufSrv::TypedAlso {
+                            shadow,
+                            offset,
+                            bytes,
+                        } => {
+                            if let Some((copy_slot, local_off, clamped)) =
+                                host.vbuf_slot_for_shadow(&shadow, offset, bytes)
+                            {
+                                host.write_vcbv(index, copy_slot, local_off, clamped);
+                                crate::descriptor::host::VBUF_SRV_STATS[3]
+                                    .fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                host.write_vcbv_null(index);
+                            }
+                        }
+                        crate::descriptor::host::VirtualBufSrv::NotBuffer => {}
+                    }
                 }
                 // A view this list has made before: its descriptor copied in
                 // one batch at table end, and nothing more if nothing changed

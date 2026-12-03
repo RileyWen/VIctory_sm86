@@ -1391,14 +1391,12 @@ impl PlacedShapes {
 /// Lock-free thread-local mirror of append-only [`PLACED_SHAPES::shapes`],
 /// taking `PLACED_SHAPES.read()` only when a newly registered shape index is
 /// first observed on this thread.
-fn placed_of_tls(i: u32, generation: u32) -> Option<View> {
-    let payload = payload(i, generation);
-    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-    let shape_idx = (payload >> PLACED_ADDRESS_BITS) as usize;
+#[inline]
+fn placed_shape_tls(shape_idx: usize) -> Option<Shape> {
     thread_local! {
         static TLS_SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let shape = TLS_SHAPES.with(|cell| {
+    TLS_SHAPES.with(|cell| {
         let mut tls = cell.borrow_mut();
         if shape_idx >= tls.len() {
             let have = tls.len();
@@ -1408,7 +1406,14 @@ fn placed_of_tls(i: u32, generation: u32) -> Option<View> {
             }
         }
         tls.get(shape_idx).copied()
-    })?;
+    })
+}
+
+fn placed_of_tls(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let shape_idx = (payload >> PLACED_ADDRESS_BITS) as usize;
+    let shape = placed_shape_tls(shape_idx)?;
     let (unordered, resource, rest) = shape;
     let mut desc = [0u32; 16];
     desc[..10].copy_from_slice(&rest[..10]);
@@ -1899,6 +1904,59 @@ pub(crate) fn constant_from_words(words: [u32; 3]) -> Option<(u64, u32)> {
         }
     } else {
         None
+    }
+}
+
+/// Fast lock-free extraction of a read-only Buffer SRV `(base_addr, width, srv_words)`
+/// directly from already-read descriptor record `words`:
+/// - `PLACED`: lock-free lookup via thread-local `TLS_SHAPES` (handles ~95% of dynamic Buffer SRVs)
+/// - `0` (`View::Shader`): zero-clone read under `views_read()` for object buffers
+/// Returns `None` for textures, UAVs, CBVs, samplers, or invalid records.
+#[inline]
+pub(crate) fn buffer_srv_from_words(words: [u32; 3]) -> Option<(u64, u64, [u32; 10])> {
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    const BUFFER: u32 = 1;
+    let i = words[1];
+    let generation = words[2];
+    match generation >> KIND_SHIFT {
+        PLACED => {
+            let p = payload(i, generation);
+            let address = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+            let shape_idx = (p >> PLACED_ADDRESS_BITS) as usize;
+            let (unordered, resource, rest) = placed_shape_tls(shape_idx)?;
+            if unordered || resource[0] != BUFFER {
+                return None;
+            }
+            let width = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+            let srv: [u32; 10] = rest[..10].try_into().ok()?;
+            Some((address, width, srv))
+        }
+        0 => {
+            let (res, desc) = {
+                let views = views_read();
+                let (view, current) = views.list.get(i as usize)?;
+                if *current != generation {
+                    return None;
+                }
+                match view {
+                    View::Shader(r, Some(d)) if d[1] == BUFFER => (*r, *d),
+                    _ => return None,
+                }
+            };
+            #[cfg(windows)]
+            {
+                let (data, len) = crate::resource::buffer_bytes(res as crate::object::This)?;
+                Some((data as u64, len, desc))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (res, desc);
+                None
+            }
+        }
+        _ => None,
     }
 }
 

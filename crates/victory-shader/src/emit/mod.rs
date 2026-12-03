@@ -386,17 +386,50 @@ pub fn fast_float() -> u32 {
 thread_local! {
     static TEST_TABLE_CBV_RAW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_VIRTUAL_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_VIRTUAL_BUF_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether descriptor-table non-typed read-only Buffer SRVs (`RootType::Table`,
+/// `ResourceType::Srv`) resolve their backing buffer and byte offset on the GPU
+/// via [`SLOT_V_HEAP`] + persistent whole-buffer Raw SRVs at [`USER_BUF_BASE`],
+/// eliminating per-draw `CreateShaderResourceView`, `CopyDescriptors`, and
+/// `SharedViewPool` misses. Opt-in via `VICTORY_VIRTUAL_BUF_SRV=1` (implies
+/// [`virtual_cbv`] and [`table_cbv_raw`]).
+pub fn virtual_buf_srv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VIRTUAL_BUF_SRV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIRTUAL_BUF_SRV").is_some_and(|v| v == "1"))
+}
+
+/// Runs `f` with [`virtual_buf_srv`] forced to `on` on this thread (unit tests).
+#[cfg(test)]
+pub fn with_virtual_buf_srv<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_VIRTUAL_BUF_SRV.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_VIRTUAL_BUF_SRV.replace(Some(on)));
+    f()
 }
 
 /// Whether descriptor-table CBVs (`RootType::Table`, `ResourceType::Cbv`)
 /// resolve their backing buffer and byte offset on the GPU via
 /// [`SLOT_V_HEAP`] + persistent whole-buffer Raw SRVs at [`USER_BUF_BASE`],
 /// eliminating per-draw `CreateShaderResourceView` and `made` locking.
-/// Opt-in via `VICTORY_VIRTUAL_CBV=1` (implies [`table_cbv_raw`]).
+/// Opt-in via `VICTORY_VIRTUAL_CBV=1` (also implied by `VICTORY_VIRTUAL_BUF_SRV=1`;
+/// implies [`table_cbv_raw`]).
 pub fn virtual_cbv() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_VIRTUAL_CBV.get() {
         return on;
+    }
+    if virtual_buf_srv() {
+        return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIRTUAL_CBV").is_some_and(|v| v == "1"))

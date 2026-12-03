@@ -155,6 +155,10 @@ pub(crate) struct Shadow {
     /// shadow in `HostHeap`'s persistent whole-buffer Raw SRV pool
     /// (`VICTORY_VIRTUAL_CBV=1`). Zero until registered on a heap.
     pub(crate) vbuf_slot: AtomicU64,
+    /// Last frame in which `HostHeap::vbuf_slot_for_shadow` referenced this
+    /// shadow (read-before-write atomic), enabling idle LRU reclamation in
+    /// `VBufPool` without locking on fast-path hits.
+    pub(crate) vbuf_last_frame: AtomicU64,
     /// Phase A X-ray: per-buffer UMA refresh & read-back byte/call counters.
     xray_ref_bytes: AtomicU64,
     xray_ref_cnt: AtomicU64,
@@ -597,6 +601,7 @@ impl Shadow {
             place: None,
             stale: Arc::new(AtomicBool::new(false)),
             vbuf_slot: AtomicU64::new(0),
+            vbuf_last_frame: AtomicU64::new(0),
             xray_ref_bytes: AtomicU64::new(0),
             xray_ref_cnt: AtomicU64::new(0),
             xray_land_fetch_bytes: AtomicU64::new(0),

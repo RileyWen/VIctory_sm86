@@ -485,18 +485,22 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
 const LIBRARY_FILE: &str = "host-pipelines.bin";
 const RAW_CBV_LIBRARY_FILE: &str = "host-pipelines-rawcbv.bin";
 const VCBV_LIBRARY_FILE: &str = "host-pipelines-vcbv.bin";
+const VBUF_LIBRARY_FILE: &str = "host-pipelines-vbuf.bin";
 /// A saved library that could not replace [`LIBRARY_FILE`] while this run
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const RAW_CBV_NEXT_FILE: &str = "host-pipelines-rawcbv.next";
 const VCBV_NEXT_FILE: &str = "host-pipelines-vcbv.next";
+const VBUF_NEXT_FILE: &str = "host-pipelines-vbuf.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 
-/// Active host pipeline library filename: isolated when `VICTORY_VIRTUAL_CBV=1`
-/// or `VICTORY_TABLE_CBV_RAW=1` so baseline caches are never overwritten.
+/// Active host pipeline library filename: isolated when `VICTORY_VIRTUAL_BUF_SRV=1`,
+/// `VICTORY_VIRTUAL_CBV=1`, or `VICTORY_TABLE_CBV_RAW=1` so baseline caches are never overwritten.
 fn library_file() -> &'static str {
-    if victory_shader::emit::virtual_cbv() {
+    if victory_shader::emit::virtual_buf_srv() {
+        VBUF_LIBRARY_FILE
+    } else if victory_shader::emit::virtual_cbv() {
         VCBV_LIBRARY_FILE
     } else if victory_shader::emit::table_cbv_raw() {
         RAW_CBV_LIBRARY_FILE
@@ -506,7 +510,9 @@ fn library_file() -> &'static str {
 }
 
 fn next_file() -> &'static str {
-    if victory_shader::emit::virtual_cbv() {
+    if victory_shader::emit::virtual_buf_srv() {
+        VBUF_NEXT_FILE
+    } else if victory_shader::emit::virtual_cbv() {
         VCBV_NEXT_FILE
     } else if victory_shader::emit::table_cbv_raw() {
         RAW_CBV_NEXT_FILE
@@ -1111,9 +1117,14 @@ mod tests {
         assert_ne!(LIBRARY_FILE, RAW_CBV_LIBRARY_FILE);
         assert_ne!(LIBRARY_FILE, VCBV_LIBRARY_FILE);
         assert_ne!(RAW_CBV_LIBRARY_FILE, VCBV_LIBRARY_FILE);
+        assert_ne!(VCBV_LIBRARY_FILE, VBUF_LIBRARY_FILE);
         assert_ne!(NEXT_FILE, RAW_CBV_NEXT_FILE);
         assert_ne!(NEXT_FILE, VCBV_NEXT_FILE);
-        if victory_shader::emit::virtual_cbv() {
+        assert_ne!(VCBV_NEXT_FILE, VBUF_NEXT_FILE);
+        if victory_shader::emit::virtual_buf_srv() {
+            assert_eq!(library_file(), VBUF_LIBRARY_FILE);
+            assert_eq!(next_file(), VBUF_NEXT_FILE);
+        } else if victory_shader::emit::virtual_cbv() {
             assert_eq!(library_file(), VCBV_LIBRARY_FILE);
             assert_eq!(next_file(), VCBV_NEXT_FILE);
         } else if victory_shader::emit::table_cbv_raw() {

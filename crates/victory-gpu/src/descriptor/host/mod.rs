@@ -68,23 +68,35 @@ use view_make::*;
 #[cfg(feature = "diagnostics")]
 pub(crate) use view_meta::{describe_slots, shown_bytes, slot_story};
 pub(crate) use view_meta::{
-    OBJECT_TEXTURE_SLOTS, PLACED_TEXTURE_SLOTS, REFUSED_VIEWS, buffer_copy, buffer_range,
-    device_removed, near_heaps, raw_view_counts, resolve_raw_cbv, resolve_virtual_cbv, view_address,
+    OBJECT_TEXTURE_SLOTS, PLACED_TEXTURE_SLOTS, REFUSED_VIEWS, VirtualBufSrv, buffer_copy,
+    buffer_range, device_removed, near_heaps, raw_view_counts, resolve_raw_cbv,
+    resolve_virtual_buf_srv_words, resolve_virtual_cbv, view_address,
 };
 use view_meta::*;
 
 /// Number of persistent whole-buffer Raw SRV slots (`1..=VBUF_SLOTS`) reserved
 /// per shader-visible view heap under `VICTORY_VIRTUAL_CBV=1` (slot `0` is a
 /// hardware-null Raw SRV).
-const VBUF_SLOTS: u32 = 4095;
+/// Default persistent whole-buffer Raw SRV slots reserved in the view heap
+/// for `VICTORY_VIRTUAL_CBV=1` / `VICTORY_VIRTUAL_BUF_SRV=1` (slot 0 is the
+/// hardware-null Raw SRV; `1..=cap` hold live buffers). Falls back to
+/// `VBUF_SLOTS_SMALL` on tiny heaps.
+const VBUF_SLOTS: u32 = 16_383;
+const VBUF_SLOTS_SMALL: u32 = 4_095;
 
 /// Diagnostic counters for `VICTORY_VIRTUAL_CBV=1`:
 /// `[0]=direct_writes, [1]=direct_scratch, [2]=miss_writes, [3]=miss_scratch, [4]=vbuf_created, [5]=vbuf_reclaimed`.
 pub(crate) static VCBV_STATS: [std::sync::atomic::AtomicU64; 6] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Diagnostic counters for `VICTORY_VIRTUAL_BUF_SRV=1`:
+/// `[0]=direct_virtual, [1]=direct_null, [2]=miss_virtual, [3]=typed_also`.
+pub(crate) static VBUF_SRV_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 struct VBufEntry {
     resource: ID3D12Resource,
+    shadow: Option<std::sync::Weak<crate::shadow::Shadow>>,
     stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     last_frame: u64,
     key: (usize, u32),
@@ -92,6 +104,7 @@ struct VBufEntry {
 
 struct VBufPool {
     base: u32,
+    cap: u32,
     by_key: std::collections::HashMap<
         (usize, u32),
         u32,
@@ -99,54 +112,160 @@ struct VBufPool {
     >,
     entries: Vec<Option<VBufEntry>>,
     free: Vec<u32>,
+    /// Quarantined slots `(ready_frame, slot)` whose live `Shadow` was evicted
+    /// via idle LRU; held for 8 frames after `v_quick` / `buffer_views_gen`
+    /// invalidation before the descriptor slot can be overwritten.
+    quarantine: std::collections::VecDeque<(u64, u32)>,
     next: u32,
+    last_sweep_frame: u64,
 }
 
 impl VBufPool {
-    fn new(base: u32) -> Self {
+    fn new(base: u32, cap: u32) -> Self {
         Self {
             base,
+            cap,
             by_key: std::collections::HashMap::with_hasher(
                 std::hash::BuildHasherDefault::default(),
             ),
-            entries: (0..=VBUF_SLOTS).map(|_| None).collect(),
+            entries: (0..=cap).map(|_| None).collect(),
             free: Vec::new(),
+            quarantine: std::collections::VecDeque::new(),
             next: 1,
+            last_sweep_frame: 0,
         }
     }
 
-    fn reclaim_stale(&mut self, frame: u64) {
-        let mut reclaimed = 0u64;
-        for slot in 1..=VBUF_SLOTS {
-            let dead = self.entries[slot as usize].as_ref().is_some_and(|e| {
-                e.stale
-                    .as_ref()
-                    .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
-                    && e.last_frame.saturating_add(8) < frame
-            });
-            if dead && let Some(entry) = self.entries[slot as usize].take() {
-                self.by_key.remove(&entry.key);
-                crate::host::retire_resource(entry.resource);
+    fn drain_quarantine(&mut self, frame: u64) {
+        while self
+            .quarantine
+            .front()
+            .is_some_and(|&(ready, _)| ready <= frame)
+        {
+            if let Some((_, slot)) = self.quarantine.pop_front() {
                 self.free.push(slot);
-                reclaimed += 1;
+            }
+        }
+    }
+
+    /// Reclaims stale/dropped entries immediately and quarantines idle entries
+    /// (not referenced for `idle_age` frames) so `shadow::exact` / `LOOSE`
+    /// never deadlock on COM refcounts and `VBufPool` never exhausts its slots.
+    /// Returns `true` if any live `Shadow` was quarantined (caller must clear
+    /// `v_quick` and bump `buffer_views_gen`).
+    fn reclaim(&mut self, heap_id: u64, frame: u64, idle_age: u64, force_lru: bool) -> bool {
+        self.drain_quarantine(frame);
+        let mut reclaimed = 0u64;
+        let mut evicted_live = false;
+        let mut idle_candidates: Vec<(u64, u32)> = Vec::new();
+        for slot in 1..=self.cap {
+            let Some(e) = self.entries[slot as usize].as_ref() else {
+                continue;
+            };
+            let shadow_ref = e.shadow.as_ref().map(|w| w.upgrade());
+            let eff_last = match &shadow_ref {
+                Some(Some(sh)) => e
+                    .last_frame
+                    .max(sh.vbuf_last_frame.load(std::sync::atomic::Ordering::Relaxed)),
+                _ => e.last_frame,
+            };
+            let is_dead = match &shadow_ref {
+                Some(None) => true,
+                _ => e
+                    .stale
+                    .as_ref()
+                    .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)),
+            };
+            if is_dead && eff_last.saturating_add(8) < frame {
+                if let Some(entry) = self.entries[slot as usize].take() {
+                    self.by_key.remove(&entry.key);
+                    crate::host::retire_resource(entry.resource);
+                    self.free.push(slot);
+                    reclaimed += 1;
+                }
+            } else if eff_last.saturating_add(idle_age) < frame {
+                idle_candidates.push((eff_last, slot));
+            }
+        }
+        if force_lru || !idle_candidates.is_empty() {
+            if force_lru && idle_candidates.is_empty() {
+                // Emergency fallback: collect anything untouched for at least 8 frames.
+                for slot in 1..=self.cap {
+                    let Some(e) = self.entries[slot as usize].as_ref() else {
+                        continue;
+                    };
+                    let eff_last = match e.shadow.as_ref().and_then(|w| w.upgrade()) {
+                        Some(sh) => e
+                            .last_frame
+                            .max(sh.vbuf_last_frame.load(std::sync::atomic::Ordering::Relaxed)),
+                        None => e.last_frame,
+                    };
+                    if eff_last.saturating_add(8) < frame {
+                        idle_candidates.push((eff_last, slot));
+                    }
+                }
+            }
+            if idle_candidates.len() > 2048 {
+                idle_candidates.sort_unstable_by_key(|&(last, _)| last);
+                idle_candidates.truncate(2048);
+            }
+            let ready_frame = frame.saturating_add(8);
+            for (_, slot) in idle_candidates {
+                if let Some(entry) = self.entries[slot as usize].take() {
+                    if let Some(sh) = entry.shadow.as_ref().and_then(|w| w.upgrade()) {
+                        if entry.key.1 == 0 && heap_id <= u64::from(u32::MAX) {
+                            let expected = (heap_id << 32) | u64::from(slot);
+                            let _ = sh.vbuf_slot.compare_exchange(
+                                expected,
+                                0,
+                                std::sync::atomic::Ordering::Release,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        evicted_live = true;
+                    } else {
+                        evicted_live = true;
+                    }
+                    self.by_key.remove(&entry.key);
+                    crate::host::retire_resource(entry.resource);
+                    self.quarantine.push_back((ready_frame, slot));
+                    reclaimed += 1;
+                }
             }
         }
         if reclaimed > 0 {
             VCBV_STATS[5].fetch_add(reclaimed, std::sync::atomic::Ordering::Relaxed);
         }
+        self.last_sweep_frame = frame;
+        evicted_live
     }
 
-    fn alloc_slot(&mut self, frame: u64) -> Option<u32> {
-        if let Some(slot) = self.free.pop() {
-            return Some(slot);
+    fn alloc_slot(&mut self, heap_id: u64, frame: u64) -> (Option<u32>, bool) {
+        self.drain_quarantine(frame);
+        let mut evicted_live = false;
+        // Proactive periodic sweep once >2048 entries are live so idle
+        // `shadow::exact` / `LOOSE` buffers are retired before the pool fills.
+        if self.by_key.len() > 2048 && self.last_sweep_frame.saturating_add(60) <= frame {
+            evicted_live |= self.reclaim(heap_id, frame, 60, false);
         }
-        if self.next <= VBUF_SLOTS {
+        if let Some(slot) = self.free.pop() {
+            return (Some(slot), evicted_live);
+        }
+        if self.next <= self.cap {
             let slot = self.next;
             self.next += 1;
-            return Some(slot);
+            return (Some(slot), evicted_live);
         }
-        self.reclaim_stale(frame);
-        self.free.pop()
+        evicted_live |= self.reclaim(heap_id, frame, 16, true);
+        if let Some(slot) = self.free.pop() {
+            return (Some(slot), evicted_live);
+        }
+        // Only if the pool was completely full with no immediately dead entries,
+        // pop the oldest quarantined slot (already >8 frames idle before quarantine).
+        if let Some((_, slot)) = self.quarantine.pop_front() {
+            return (Some(slot), evicted_live);
+        }
+        (None, evicted_live)
     }
 }
 
@@ -240,6 +359,10 @@ pub(crate) struct HostHeap {
     /// descriptor (`[copy_slot, base_byte_off, byte_len, flags]`) bound as
     /// `SLOT_V_HEAP` (`(buffer, gpu, mapped_ptr, slot_cap)`).
     v_heap: Option<(ID3D12Resource, u64, usize, u32)>,
+    /// Per-title-slot record key (`generation << 32 | index`) currently mirrored
+    /// in `SLOT_V_HEAP[slot]` (kept separate from `quick`, which strictly tracks
+    /// real D3D12 descriptors at `self.cpu(slot)`). Empty when virtual heap is off.
+    v_quick: Vec<std::sync::atomic::AtomicU64>,
     /// Starting host view-heap slot of the persistent whole-buffer Raw SRV run
     /// (`USER_BUF_BASE`) for `VICTORY_VIRTUAL_CBV=1` (0 when inactive).
     vbuf_base: u32,
@@ -526,6 +649,7 @@ impl HostHeap {
             strides,
             tag_bases,
             v_heap: None,
+            v_quick: Vec::new(),
             vbuf_base: 0,
             vbufs: None,
             buffers: Slots::new(count as usize),
@@ -559,10 +683,15 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
-        if !sampler && victory_shader::emit::virtual_cbv() && extra > VBUF_SLOTS + 1 {
+        if !sampler && victory_shader::emit::virtual_cbv() && extra > VBUF_SLOTS_SMALL + 1 {
+            let vbuf_slots = if extra > VBUF_SLOTS + 1024 {
+                VBUF_SLOTS
+            } else {
+                VBUF_SLOTS_SMALL
+            };
             let slot_cap = count + extra;
             let bytes = u64::from(slot_cap) * 16;
-            if let Some(base) = h.dynamic(VBUF_SLOTS + 1)
+            if let Some(base) = h.dynamic(vbuf_slots + 1)
                 && let Some((buffer, data)) = host.upload_buffer(bytes)
             {
                 // SAFETY: freshly allocated upload buffer of `bytes` bytes; live resource.
@@ -597,13 +726,16 @@ impl HostHeap {
                 tracing::info!(
                     slot_cap,
                     vbuf_base = base,
-                    vbuf_slots = VBUF_SLOTS,
+                    vbuf_slots,
                     "VICTORY_VIRTUAL_CBV=1: initialized SLOT_V_HEAP ({} MiB) and USER_BUF_BASE={base}",
                     bytes >> 20
                 );
                 h.v_heap = Some((buffer, gpu, data as usize, slot_cap));
+                h.v_quick = (0..count)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect();
                 h.vbuf_base = base;
-                h.vbufs = Some(Mutex::new(VBufPool::new(base)));
+                h.vbufs = Some(Mutex::new(VBufPool::new(base, vbuf_slots)));
             }
         }
         Some(h)
@@ -737,8 +869,18 @@ impl HostHeap {
         if slot >= cap {
             return;
         }
-        // SAFETY: `v_heap` is a persistently mapped upload buffer of `cap * 16` bytes.
-        // Writing offset/len before `copy_slot` keeps entries well-formed.
+        // SAFETY: `v_heap` is a persistently mapped D3D12 upload buffer (64 KiB
+        // aligned) of `cap * 16` bytes, so `at` is strictly 16-byte aligned.
+        // Emit a single 16-byte aligned SSE store on x86_64 so concurrent GPU
+        // reads never observe a torn `[copy_slot, base_off, byte_len]` tuple.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{__m128i, _mm_set_epi32, _mm_store_si128};
+            let at = (ptr as *mut __m128i).add(slot as usize);
+            let v = _mm_set_epi32(0, byte_len as i32, base_off as i32, copy_slot as i32);
+            _mm_store_si128(at, v);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         unsafe {
             let at = (ptr as *mut u32).add(slot as usize * 4);
             at.add(1).write_volatile(base_off);
@@ -752,15 +894,31 @@ impl HostHeap {
     #[inline]
     pub(crate) fn write_vcbv_null(&self, slot: u32) {
         self.write_vcbv(slot, 0, 0, 0);
+        if slot < self.count {
+            self.v_quick_is(slot, 0);
+        }
     }
 
-    /// Registers (or looks up) a persistent 2 GiB-windowed Raw SRV in `USER_BUF_BASE`
+    /// Clears all `v_quick` entries after `VBufPool` idle LRU eviction so no
+    /// title slot can reuse a quarantined/reclaimed `copy_slot` without
+    /// re-resolving its `Shadow`.
+    fn invalidate_v_quick(&self) {
+        for vq in &self.v_quick {
+            if vq.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                vq.store(0, std::sync::atomic::Ordering::Release);
+            }
+        }
+        crate::shadow::bump_buffer_views_gen();
+    }
+
+    /// Registers (or looks up) a persistent ~4 GiB-windowed Raw SRV in `USER_BUF_BASE`
     /// for `(resource, chunk)` where `chunk = offset >> 30` (1 GiB step).
     fn vbuf_slot_register(
         &self,
         resource: &ID3D12Resource,
         width: u64,
         chunk: u32,
+        shadow: Option<std::sync::Weak<crate::shadow::Shadow>>,
         stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Option<u32> {
         use windows::core::Interface;
@@ -768,54 +926,68 @@ impl HostHeap {
         let host = host()?;
         let key = (Interface::as_raw(resource) as usize, chunk);
         let frame = crate::frame::current();
-        let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&slot) = pool.by_key.get(&key) {
-            if let Some(entry) = pool.entries[slot as usize].as_mut() {
-                entry.last_frame = frame;
+        let (slot, evicted_live) = {
+            let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&slot) = pool.by_key.get(&key) {
+                if let Some(entry) = pool.entries[slot as usize].as_mut() {
+                    entry.last_frame = frame;
+                }
+                return Some(slot);
             }
-            return Some(slot);
-        }
-        let slot = pool.alloc_slot(frame)?;
-        let chunk_base = u64::from(chunk) << 30;
-        let window_bytes = width.saturating_sub(chunk_base).min(2u64 << 30);
-        let num_elements = (window_bytes / 4).clamp(1, ((2u64 << 30) / 4) as u64) as u32;
-        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: chunk_base / 4,
-                    NumElements: num_elements,
-                    StructureByteStride: 0,
-                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            let (slot_opt, evicted_live) = pool.alloc_slot(self.id, frame);
+            let Some(slot) = slot_opt else {
+                drop(pool);
+                if evicted_live {
+                    self.invalidate_v_quick();
+                }
+                return None;
+            };
+            let chunk_base = u64::from(chunk) << 30;
+            let window_bytes = width.saturating_sub(chunk_base).min(0xFFFF_FFFCu64);
+            let num_elements = (window_bytes / 4).clamp(1, 0xFFFF_FFFCu64 / 4) as u32;
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: chunk_base / 4,
+                        NumElements: num_elements,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
                 },
-            },
+            };
+            // SAFETY: `pool.base + slot` is reserved exclusively for `VBufPool` in this
+            // shader-visible heap; `resource` stays alive in `pool.entries[slot]`.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(resource, Some(&desc), self.cpu(pool.base + slot));
+            }
+            pool.entries[slot as usize] = Some(VBufEntry {
+                resource: resource.clone(),
+                shadow,
+                stale,
+                last_frame: frame,
+                key,
+            });
+            pool.by_key.insert(key, slot);
+            VCBV_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (slot, evicted_live)
         };
-        // SAFETY: `pool.base + slot` is reserved exclusively for `VBufPool` in this
-        // shader-visible heap; `resource` stays alive in `pool.entries[slot]`.
-        unsafe {
-            host.device
-                .CreateShaderResourceView(resource, Some(&desc), self.cpu(pool.base + slot));
+        if evicted_live {
+            self.invalidate_v_quick();
         }
-        pool.entries[slot as usize] = Some(VBufEntry {
-            resource: resource.clone(),
-            stale,
-            last_frame: frame,
-            key,
-        });
-        pool.by_key.insert(key, slot);
-        VCBV_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(slot)
     }
 
     /// Resolves `(copy_slot, local_byte_off, clamped_byte_len)` for a virtual CBV
-    /// backed by `shadow`. O(1) lock-free fast-path via `shadow.vbuf_slot` for
-    /// chunk 0 (`offset < 1 GiB`).
+    /// or Buffer SRV backed by `shadow`. O(1) lock-free fast-path via
+    /// `shadow.vbuf_slot` for chunk 0 (`offset < 1 GiB`).
     #[inline]
     pub(crate) fn vbuf_slot_for_shadow(
         &self,
-        shadow: &crate::shadow::Shadow,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
         offset: u64,
         bytes: u64,
     ) -> Option<(u32, u32, u32)> {
@@ -823,11 +995,23 @@ impl HostHeap {
         if offset >= width || self.v_heap.is_none() {
             return None;
         }
+        let frame = crate::frame::current();
+        if shadow
+            .vbuf_last_frame
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != frame
+        {
+            shadow
+                .vbuf_last_frame
+                .store(frame, std::sync::atomic::Ordering::Relaxed);
+        }
         let chunk = (offset >> 30) as u32;
         let chunk_base = u64::from(chunk) << 30;
         let local_off = (offset - chunk_base) as u32;
         let avail = width.saturating_sub(offset);
-        let clamped = bytes.min(avail).min(u64::from(u32::MAX)) as u32;
+        let clamped = bytes
+            .min(avail)
+            .min(0xFFFF_FFFCu64.saturating_sub(u64::from(local_off))) as u32;
         if chunk == 0 && self.id <= u64::from(u32::MAX) {
             let packed = shadow.vbuf_slot.load(std::sync::atomic::Ordering::Acquire);
             if (packed >> 32) == self.id {
@@ -837,8 +1021,13 @@ impl HostHeap {
                 }
             }
         }
-        let slot =
-            self.vbuf_slot_register(&shadow.buffer, width, chunk, Some(shadow.stale.clone()))?;
+        let slot = self.vbuf_slot_register(
+            &shadow.buffer,
+            width,
+            chunk,
+            Some(std::sync::Arc::downgrade(shadow)),
+            Some(shadow.stale.clone()),
+        )?;
         if chunk == 0 && self.id <= u64::from(u32::MAX) {
             shadow.vbuf_slot.store(
                 (self.id << 32) | u64::from(slot),
@@ -869,8 +1058,10 @@ impl HostHeap {
         let chunk_base = u64::from(chunk) << 30;
         let local_off = (offset - chunk_base) as u32;
         let avail = width.saturating_sub(offset);
-        let clamped = bytes.min(avail).min(u64::from(u32::MAX)) as u32;
-        let slot = self.vbuf_slot_register(resource, width, chunk, None)?;
+        let clamped = bytes
+            .min(avail)
+            .min(0xFFFF_FFFCu64.saturating_sub(u64::from(local_off))) as u32;
+        let slot = self.vbuf_slot_register(resource, width, chunk, None, None)?;
         Some((slot, local_off, clamped))
     }
 
@@ -883,7 +1074,7 @@ impl HostHeap {
         &self,
         index: u32,
         words: [u32; 3],
-        shadow: &crate::shadow::Shadow,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
         offset: u64,
         bytes: u64,
     ) -> bool {
@@ -896,9 +1087,69 @@ impl HostHeap {
         };
         self.write_vcbv(index, copy_slot, local_off, clamped);
         let key = u64::from(words[2]) << 32 | u64::from(words[1]);
-        self.quick_is(index, key);
+        self.v_quick_is(index, key);
         VCBV_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// Lock-free virtual Buffer SRV mirror for direct table slot `index`
+    /// (`VICTORY_VIRTUAL_BUF_SRV=1`): writes `[copy_slot, local_off, clamped, 0]`
+    /// into `SLOT_V_HEAP[index]` and marks `v_quick` without touching `quick`,
+    /// `made`, `kept`, or issuing any D3D12 `CreateShaderResourceView`.
+    #[inline]
+    pub(crate) fn mirror_virtual_buf(
+        &self,
+        index: u32,
+        words: [u32; 3],
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        offset: u64,
+        bytes: u64,
+    ) -> bool {
+        if self.sampler || index >= self.count {
+            return false;
+        }
+        let Some((copy_slot, local_off, clamped)) = self.vbuf_slot_for_shadow(shadow, offset, bytes)
+        else {
+            return false;
+        };
+        self.write_vcbv(index, copy_slot, local_off, clamped);
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        self.v_quick_is(index, key);
+        VBUF_SRV_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Marks `SLOT_V_HEAP[index]` as null for `words` (zero-sized / OOB virtual Buffer SRV).
+    #[inline]
+    pub(crate) fn mirror_virtual_buf_null(&self, index: u32, words: [u32; 3]) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        self.write_vcbv_null(index);
+        if words[0] == VIEW_TAG {
+            let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+            self.v_quick_is(index, key);
+        }
+        VBUF_SRV_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether `SLOT_V_HEAP[index]` already holds the virtual descriptor for `words`.
+    #[inline]
+    pub(crate) fn v_quick_matches(&self, index: u32, words: [u32; 3]) -> bool {
+        if words[0] != VIEW_TAG || !quick_mirror() {
+            return false;
+        }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        self.v_quick
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
+    #[inline]
+    pub(crate) fn v_quick_is(&self, index: u32, key: u64) {
+        if let Some(vq) = self.v_quick.get(index as usize) {
+            vq.store(key, std::sync::atomic::Ordering::Release);
+        }
     }
 
 
@@ -3234,6 +3485,9 @@ impl HostHeap {
     fn quick_is(&self, index: u32, key: u64) {
         if let Some(quick) = self.quick.get(index as usize) {
             quick.store(key, std::sync::atomic::Ordering::Release);
+        }
+        if key == 0 {
+            self.v_quick_is(index, 0);
         }
     }
 

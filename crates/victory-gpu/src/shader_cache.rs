@@ -112,6 +112,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_WRITE_TAG=1");
             bytes.push(0);
         }
+        if victory_shader::emit::virtual_buf_srv() {
+            tracing::info!(
+                "VICTORY_VIRTUAL_BUF_SRV=1: descriptor-table read-only Buffer SRVs + CBVs resolve via SLOT_V_HEAP + USER_BUF_BASE persistent Raw SRVs"
+            );
+            bytes.extend_from_slice(b"VICTORY_VIRTUAL_BUF_SRV=1");
+            bytes.push(0);
+        }
         if victory_shader::emit::virtual_cbv() {
             tracing::info!(
                 "VICTORY_VIRTUAL_CBV=1: descriptor-table constant buffers resolve via SLOT_V_HEAP + USER_BUF_BASE persistent Raw SRVs"

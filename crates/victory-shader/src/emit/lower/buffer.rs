@@ -204,7 +204,12 @@ impl<'a> Lower<'a> {
                 }
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let virtual_srv = !store && !uav && self.is_virtual_table_buf_srv(src, used);
+            let h = if virtual_srv {
+                None
+            } else {
+                Some(self.handle(site, src, false, (11 | u, 0))?)
+            };
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -217,7 +222,11 @@ impl<'a> Lower<'a> {
             if !store {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
-                let dword = |l: &mut Self, at: V| {
+                let dword = |l: &mut Self, at: V| -> Result<V, Why> {
+                    if virtual_srv {
+                        return Ok(l.virtual_cbv_dwords(src, at, 1)?[0]);
+                    }
+                    let h = h.expect("narrow buffer handle");
                     let bc = l.cur;
                     let r = l.s.op(
                         bc,
@@ -228,9 +237,9 @@ impl<'a> Lower<'a> {
                         &[h, at, iu, mask, align],
                     );
                     let f = l.s.m.extract(bc, r, 0);
-                    l.as_int(f)
+                    Ok(l.as_int(f))
                 };
-                let low = dword(self, aligned);
+                let low = dword(self, aligned)?;
                 let mut x = self.s.m.bin(self.cur, Bin::LShr, low, shift);
                 if may_straddle {
                     let bc = self.cur;
@@ -239,7 +248,7 @@ impl<'a> Lower<'a> {
                     let g = self.begin_guarded(Some(straddles));
                     let four = self.s.m.i32(4);
                     let next = self.s.m.bin(self.cur, Bin::Add, aligned, four);
-                    let high = dword(self, next);
+                    let high = dword(self, next)?;
                     let high = self.s.m.bin(self.cur, Bin::Shl, high, k8);
                     let high = self.end_guarded(g, &[(high, zero)])[0];
                     x = self.s.m.bin(self.cur, Bin::Or, x, high);
@@ -256,6 +265,7 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            let h = h.expect("narrow buffer store handle");
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -451,15 +461,36 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            let mut xs = self.format_load(h, off, f, count)?;
+            let mut xs = if !uav && self.is_virtual_table_buf_srv(src, used) {
+                self.format_load(None, Some(src), off, f, count)?
+            } else {
+                let h = self.handle(site, src, false, (11 | u, 0))?;
+                self.format_load(Some(h), None, off, f, count)?
+            };
             if d16 {
                 xs = self.d16_channels(f, xs)?;
             }
             for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        if !typed && !d16 && !uav && self.is_virtual_table_buf_srv(src, used) {
+            let byte = match index {
+                Some(index) if used.is_some_and(|u| u.stride == 1) => {
+                    self.s.m.bin(c, Bin::Add, index, off)
+                }
+                Some(_) => return Err("a structured buffer of unknown stride"),
+                None => off,
+            };
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let vals = self.virtual_cbv_dwords(src, byte, count)?;
+            for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

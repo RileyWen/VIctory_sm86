@@ -1048,4 +1048,76 @@ mod tests {
             v.validate(&mut vcbv.dxil.clone()).unwrap();
         }
     }
+
+    #[test]
+    fn virtual_buf_srv_lowers_table_srv_via_slot_v_heap_and_validates_dxil() {
+        let words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+            0xFA00_0000,
+            0xF408_0302, // s_load_dwordx4 s[12:15], s[4:5], 16 (Table Buffer SRV)
+            0xFA00_0010,
+            // Scalar load + structured indexed vector load from the same table Buffer SRV
+            0xF428_0406, // s_buffer_load_dwordx4 s[16:19], s[12:15], 0
+            0xFA00_0000,
+            0x7E00_0281, // v_mov_b32 v0, 1
+            0xE030_2000, // buffer_load_dword v0, v0, s[12:15], 0 idxen (stride=16)
+            0x8003_0000,
+            0x7E02_0211, // v_mov_b32 v1, s17
+            0x7E04_0212, // v_mov_b32 v2, s18
+            0x7E06_0213, // v_mov_b32 v3, s19
+            0xE07C_0000, // buffer_store_dwordx4 v[0:3], off, s[8:11], 0
+            0x8002_0000,
+            S_ENDPGM,
+        ];
+        let uav = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let srv = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 4,
+            lower_bound: 0,
+            stride: 16,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let layout = vec![root(RootType::Table, 4, 1)];
+        let legacy = crate::emit::with_virtual_buf_srv(false, || {
+            crate::emit::with_virtual_cbv(true, || {
+                lower_with(&words, layout.clone(), vec![uav, srv]).unwrap()
+            })
+        });
+        let vbuf = crate::emit::with_virtual_buf_srv(true, || {
+            lower_with(&words, layout.clone(), vec![uav, srv]).unwrap()
+        });
+        assert!(!legacy.root_srvs.contains(&crate::emit::SLOT_V_HEAP));
+        assert!(
+            vbuf.root_srvs.contains(&crate::emit::SLOT_V_HEAP),
+            "expected SLOT_V_HEAP root SRV in {:?}",
+            vbuf.root_srvs
+        );
+        assert!(
+            vbuf.user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(crate::emit::USER_BUF_BASE)),
+            "expected USER_BUF_BASE user-data read in {:?}",
+            vbuf.user_data
+        );
+        assert_ne!(legacy.dxil, vbuf.dxil);
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut vbuf.dxil.clone()).unwrap();
+        }
+    }
 }

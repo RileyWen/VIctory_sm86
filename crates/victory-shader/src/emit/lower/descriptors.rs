@@ -160,7 +160,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let raw_table_cbv = self.is_raw_table_cbv(src, kind);
-        if self.is_virtual_table_cbv(src, kind) {
+        if self.is_virtual_table_cbv(src, kind) || self.is_virtual_table_buf_srv(src, kind) {
             let vals = self.virtual_cbv_dwords(src, addr, count)?;
             for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -347,8 +347,8 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (first, props, image, uav, used) = if let Some(kind) = unused {
-            kind
+        let (first, props, image, uav, used, is_buf_srv_op) = if let Some(kind) = unused {
+            (kind.0, kind.1, kind.2, kind.3, kind.4, false)
         } else {
         let Some((at, first)) = use_at.or(sized.map(|_| (site, 0))) else {
             // A descriptor kept per lane in VGPRs (`Resources::lane_copied`): the code only
@@ -473,22 +473,41 @@ impl<'a> Lower<'a> {
             }
             _ => return Err("a scalar memory read as data"),
         };
-        (first, props, image, uav, used)
+        let is_buf_srv_op = sized.is_none()
+            && matches!(ui.fields, Fields::Buffer { .. } | Fields::Smem { .. })
+            && !un.starts_with("buffer_load_format")
+            && !un.starts_with("buffer_store_format");
+        (first, props, image, uav, used, is_buf_srv_op)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
         let c = self.cur;
-        let i32t = self.s.t.i32;
-        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
-            self.s.m.i32(0)
+        let virtual_buf_len = if image.is_none()
+            && !uav
+            && props.0 & 0xFF == 11
+            && is_buf_srv_op
+            && self.is_virtual_table_buf_srv(&src, used)
+        {
+            Some(self.virtual_cbv_descriptor(&src)?.2)
         } else {
-            self.s.m.undef(i32t)
+            None
         };
-        let d = self
-            .s
-            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
+        let d = if virtual_buf_len.is_none() {
+            let h = self.handle(site, &src, false, props)?;
+            let i32t = self.s.t.i32;
+            let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+            let mip = if image.is_some() && !uav {
+                self.s.m.i32(0)
+            } else {
+                self.s.m.undef(i32t)
+            };
+            Some(
+                self.s
+                    .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]),
+            )
+        } else {
+            None
+        };
+        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d.expect("getDimensions"), k);
         let words: Vec<(u32, V)> = match image {
             Some(kind) => {
                 let one = self.s.m.i32(1);
@@ -528,7 +547,7 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
+                let n = virtual_buf_len.unwrap_or_else(|| field(self, 0));
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -820,12 +839,23 @@ impl<'a> Lower<'a> {
     // shortcut: the descriptor's channel swizzle is taken as the identity
     // (it is for raw views and the descriptors code builds), elements of 4
     // bytes or more as dword-aligned.
-    pub(super) fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
+    pub(super) fn format_load(
+        &mut self,
+        h: Option<V>,
+        vsrc: Option<&Source>,
+        off: V,
+        format: u8,
+        channels: u32,
+    ) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-        let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
+        let load = |l: &mut Self, at: V, n: u32| -> Result<Vec<V>, Why> {
+            if let Some(src) = vsrc {
+                return l.virtual_cbv_dwords(src, at, n);
+            }
+            let h = h.expect("format_load handle");
             let mask = l.s.m.i8((1u8 << n) - 1);
             let r = l.s.op(
                 c,
@@ -835,23 +865,23 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, at, u, mask, align],
             );
-            (0..n)
+            Ok((0..n)
                 .map(|k| {
                     let x = l.s.m.extract(c, r, k);
                     l.as_int(x)
                 })
-                .collect()
+                .collect())
         };
         let words = if total < 32 {
             // A byte or half inside the dword that holds it.
             let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
             let at = self.s.m.bin(c, Bin::And, off, not3);
-            let w = load(self, at, 1)[0];
+            let w = load(self, at, 1)?[0];
             let byte = self.s.m.bin(c, Bin::And, off, three);
             let sh = self.s.m.bin(c, Bin::Shl, byte, three);
             vec![self.s.m.bin(c, Bin::LShr, w, sh)]
         } else {
-            load(self, off, total / 32)
+            load(self, off, total / 32)?
         };
         let float = |l: &mut Self, f: V| l.as_int(f);
         let mut out = Vec::new();
@@ -1265,6 +1295,34 @@ impl<'a> Lower<'a> {
     /// SRVs at [`crate::emit::shader::USER_BUF_BASE`] (`VICTORY_VIRTUAL_CBV=1`).
     pub(super) fn is_virtual_table_cbv(&self, src: &Source, used: Option<&UsedResource>) -> bool {
         crate::emit::virtual_cbv() && self.is_raw_table_cbv(src, used)
+    }
+
+    /// Whether `src` is a descriptor-table read-only Buffer SRV whose host
+    /// descriptor is resolved through [`crate::emit::shader::SLOT_V_HEAP`] +
+    /// persistent whole-buffer Raw SRVs at [`crate::emit::shader::USER_BUF_BASE`]
+    /// (`VICTORY_VIRTUAL_BUF_SRV=1`).
+    pub(super) fn is_virtual_table_buf_srv(
+        &self,
+        src: &Source,
+        used: Option<&UsedResource>,
+    ) -> bool {
+        if !crate::emit::virtual_buf_srv() {
+            return false;
+        }
+        if !used.is_some_and(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
+            return false;
+        }
+        let leaves = src.leaves();
+        !leaves.is_empty()
+            && leaves.iter().all(|leaf| {
+                let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                    return false;
+                };
+                self.scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::Table)
+            })
     }
 
     /// Computes `(host_view_heap_index, per_lane)` for a table-sourced descriptor.

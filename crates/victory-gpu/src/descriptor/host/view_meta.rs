@@ -96,6 +96,319 @@ pub(super) fn raw_view_range_width(
     range
 }
 
+/// Result of resolving a descriptor record `words` as a read-only Buffer SRV
+/// for `VICTORY_VIRTUAL_BUF_SRV=1`.
+pub(crate) enum VirtualBufSrv {
+    /// Not a read-only buffer SRV (texture, UAV, CBV, sampler, or non-view record).
+    NotBuffer,
+    /// Raw or Structured read-only Buffer SRV backed by `shadow` at `offset`
+    /// bytes (4-byte aligned): shader reads purely via `SLOT_V_HEAP` + `VBufPool`
+    /// with zero D3D12 `CreateShaderResourceView` and zero `CopyDescriptors`.
+    VirtualOnly {
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        offset: u64,
+        bytes: u64,
+    },
+    /// Raw or Structured read-only Buffer SRV that is empty, out-of-bounds, or
+    /// unbacked: clears `SLOT_V_HEAP[slot]` to null (reads zeros).
+    VirtualNull,
+    /// Typed Buffer SRV (`stride == 0 && !raw`) backed by `shadow` at `offset`:
+    /// populates `SLOT_V_HEAP[slot]` (for untyped `s_buffer_load`/`buffer_load_dword`
+    /// reads) AND falls through to standard D3D12 Typed SRV mirroring.
+    TypedAlso {
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        offset: u64,
+        bytes: u64,
+    },
+}
+
+/// Lock-free / zero-clone resolution of a read-only Buffer SRV from descriptor
+/// `words` for `VICTORY_VIRTUAL_BUF_SRV=1`, backed by a per-thread 1,024-entry
+/// 2-way L1 cache (`VIRTUAL_BUF_L1`) so repeat lookups avoid global `BUFFERS` /
+/// `LOOSE` RwLock contention.
+#[inline]
+pub(crate) fn resolve_virtual_buf_srv_words(words: [u32; 3]) -> VirtualBufSrv {
+    if words[0] != VIEW_TAG {
+        return VirtualBufSrv::NotBuffer;
+    }
+    let bgen = crate::shadow::buffer_views_gen();
+    let fgen = crate::descriptor::views_forgot_gen();
+    if let Some(hit) = virtual_buf_l1_lookup(words, bgen, fgen) {
+        return hit;
+    }
+    let res = resolve_virtual_buf_srv_uncached(words);
+    if !matches!(res, VirtualBufSrv::NotBuffer) {
+        virtual_buf_l1_insert(words, bgen, fgen, &res);
+    }
+    res
+}
+
+#[derive(Clone)]
+enum CachedVirtualBuf {
+    VirtualOnly {
+        shadow: std::sync::Weak<crate::shadow::Shadow>,
+        address: u64,
+        offset: u64,
+        bytes: u64,
+    },
+    VirtualNull,
+    TypedAlso {
+        shadow: std::sync::Weak<crate::shadow::Shadow>,
+        offset: u64,
+        bytes: u64,
+    },
+}
+
+struct VirtualBufL1Slot {
+    words: [u32; 3],
+    bgen: u64,
+    fgen: u64,
+    val: Option<CachedVirtualBuf>,
+}
+
+impl Default for VirtualBufL1Slot {
+    fn default() -> Self {
+        Self {
+            words: [0; 3],
+            bgen: 0,
+            fgen: 0,
+            val: None,
+        }
+    }
+}
+
+struct VirtualBufL1 {
+    sets: Vec<[VirtualBufL1Slot; 2]>,
+    victims: Vec<u8>,
+}
+
+impl VirtualBufL1 {
+    const SETS: usize = 512;
+
+    fn new() -> Self {
+        Self {
+            sets: Vec::new(),
+            victims: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn set_idx(words: [u32; 3]) -> usize {
+        let key = (u64::from(words[2]) << 32) | u64::from(words[1]);
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h ^ (h >> 24)) as usize) & (Self::SETS - 1)
+    }
+
+    #[inline]
+    fn lookup(&self, words: [u32; 3], bgen: u64, fgen: u64) -> Option<VirtualBufSrv> {
+        let set = self.sets.get(Self::set_idx(words))?;
+        for slot in set {
+            if slot.words == words && slot.bgen == bgen && slot.fgen == fgen {
+                return match slot.val.as_ref()? {
+                    CachedVirtualBuf::VirtualOnly {
+                        shadow,
+                        address,
+                        offset,
+                        bytes,
+                    } => {
+                        let shadow = shadow.upgrade()?;
+                        if shadow.stale.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        Some(VirtualBufSrv::VirtualOnly {
+                            shadow,
+                            address: *address,
+                            offset: *offset,
+                            bytes: *bytes,
+                        })
+                    }
+                    CachedVirtualBuf::VirtualNull => Some(VirtualBufSrv::VirtualNull),
+                    CachedVirtualBuf::TypedAlso {
+                        shadow,
+                        offset,
+                        bytes,
+                    } => {
+                        let shadow = shadow.upgrade()?;
+                        if shadow.stale.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        Some(VirtualBufSrv::TypedAlso {
+                            shadow,
+                            offset: *offset,
+                            bytes: *bytes,
+                        })
+                    }
+                };
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, words: [u32; 3], bgen: u64, fgen: u64, res: &VirtualBufSrv) {
+        let cached = match res {
+            VirtualBufSrv::VirtualOnly {
+                shadow,
+                address,
+                offset,
+                bytes,
+            } => CachedVirtualBuf::VirtualOnly {
+                shadow: std::sync::Arc::downgrade(shadow),
+                address: *address,
+                offset: *offset,
+                bytes: *bytes,
+            },
+            VirtualBufSrv::VirtualNull => CachedVirtualBuf::VirtualNull,
+            VirtualBufSrv::TypedAlso {
+                shadow,
+                offset,
+                bytes,
+            } => CachedVirtualBuf::TypedAlso {
+                shadow: std::sync::Arc::downgrade(shadow),
+                offset: *offset,
+                bytes: *bytes,
+            },
+            VirtualBufSrv::NotBuffer => return,
+        };
+        if self.sets.is_empty() {
+            self.sets
+                .resize_with(Self::SETS, || [VirtualBufL1Slot::default(), VirtualBufL1Slot::default()]);
+            self.victims.resize(Self::SETS, 0);
+        }
+        let idx = Self::set_idx(words);
+        let set = &mut self.sets[idx];
+        let entry = VirtualBufL1Slot {
+            words,
+            bgen,
+            fgen,
+            val: Some(cached),
+        };
+        if set[0].val.is_none() || set[0].words == words || set[0].bgen != bgen || set[0].fgen != fgen {
+            set[0] = entry;
+        } else if set[1].val.is_none() || set[1].words == words || set[1].bgen != bgen || set[1].fgen != fgen {
+            set[1] = entry;
+        } else {
+            let v = (self.victims[idx] & 1) as usize;
+            self.victims[idx] = self.victims[idx].wrapping_add(1);
+            set[v] = entry;
+        }
+    }
+}
+
+thread_local! {
+    static VIRTUAL_BUF_L1: std::cell::RefCell<VirtualBufL1> =
+        std::cell::RefCell::new(VirtualBufL1::new());
+}
+
+#[inline]
+fn virtual_buf_l1_lookup(words: [u32; 3], bgen: u64, fgen: u64) -> Option<VirtualBufSrv> {
+    VIRTUAL_BUF_L1.with(|cell| cell.borrow().lookup(words, bgen, fgen))
+}
+
+#[inline]
+fn virtual_buf_l1_insert(words: [u32; 3], bgen: u64, fgen: u64, res: &VirtualBufSrv) {
+    VIRTUAL_BUF_L1.with(|cell| cell.borrow_mut().insert(words, bgen, fgen, res));
+}
+
+fn resolve_virtual_buf_srv_uncached(words: [u32; 3]) -> VirtualBufSrv {
+    let Some((base_addr, width, desc_words)) = crate::descriptor::buffer_srv_from_words(words) else {
+        return VirtualBufSrv::NotBuffer;
+    };
+    let desc = srv_desc(&desc_words);
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+        return VirtualBufSrv::NotBuffer;
+    }
+    // SAFETY: `ViewDimension == D3D12_SRV_DIMENSION_BUFFER` verified above.
+    let buf = unsafe { desc.Anonymous.Buffer };
+    let raw = buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    let stride = buf.StructureByteStride;
+    let virtual_only = raw || stride > 0;
+    let reject = || {
+        if virtual_only {
+            VirtualBufSrv::VirtualNull
+        } else {
+            VirtualBufSrv::NotBuffer
+        }
+    };
+    let element = if raw {
+        if desc.Format != DXGI_FORMAT_R32_TYPELESS || stride != 0 {
+            return reject();
+        }
+        4u64
+    } else if stride > 0 {
+        if desc.Format != DXGI_FORMAT_UNKNOWN || stride > 2048 || !stride.is_multiple_of(4) {
+            return reject();
+        }
+        u64::from(stride)
+    } else {
+        let f = desc.Format.0 as u32;
+        let typeless = crate::resource::family(f) == f && crate::resource::family(f + 1) == f;
+        match crate::resource::element(f) {
+            Some((bytes, 1)) if f != 0 && !typeless && bytes > 0 => bytes,
+            _ => return VirtualBufSrv::NotBuffer,
+        }
+    };
+    if width == 0 || buf.NumElements == 0 || element == 0 {
+        return reject();
+    }
+    let Some(first_bytes) = buf.FirstElement.checked_mul(element) else {
+        return reject();
+    };
+    let Some(byte_len) = u64::from(buf.NumElements).checked_mul(element) else {
+        return reject();
+    };
+    let Some(end_bytes) = first_bytes.checked_add(byte_len) else {
+        return reject();
+    };
+    if end_bytes > width {
+        return reject();
+    }
+    let start_addr = base_addr.wrapping_add(first_bytes);
+    let shadow = if view_extent() && first_bytes < width.max(1) {
+        crate::shadow::find(base_addr, width)
+    } else {
+        None
+    }
+    .or_else(|| crate::shadow::find(start_addr, byte_len));
+    let Some(shadow) = shadow else {
+        return reject();
+    };
+    // Match `buffer_srv` / `buffer_uav` / `buffer_copy`: views at unaligned
+    // offsets share `shadow::exact` with GPU UAV writers (e.g., face network).
+    let shadow = view_home(shadow, start_addr, byte_len, (stride, raw, desc.Format.0 as u32));
+    let Some(offset) = shadow.offset_in(start_addr).map(|_| shadow.offset(start_addr)) else {
+        return reject();
+    };
+    if !offset.is_multiple_of(4) {
+        if virtual_only
+            && let Some(exact) = crate::shadow::exact(start_addr, byte_len)
+        {
+            return VirtualBufSrv::VirtualOnly {
+                shadow: exact,
+                address: start_addr,
+                offset: 0,
+                bytes: byte_len,
+            };
+        }
+        return reject();
+    }
+    if virtual_only {
+        VirtualBufSrv::VirtualOnly {
+            shadow,
+            address: start_addr,
+            offset,
+            bytes: byte_len,
+        }
+    } else {
+        VirtualBufSrv::TypedAlso {
+            shadow,
+            offset,
+            bytes: byte_len,
+        }
+    }
+}
+
 /// Resolves the `Shadow`, byte offset, and clamped byte length for a virtual
 /// table CBV (`VICTORY_VIRTUAL_CBV=1`). Unlike [`resolve_raw_cbv`], whole-buffer
 /// Raw SRVs only require 4-byte alignment (no 16-byte `FirstElement` alignment

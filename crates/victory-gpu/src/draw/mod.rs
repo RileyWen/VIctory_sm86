@@ -2983,13 +2983,21 @@ impl State {
         let dedup = ctx.dedup_enabled && declared_kind.is_some_and(is_readonly);
         let refresh_epoch = ctx.refresh_epoch;
         let quick_hit = host.quick_matches(index, words);
+        let v_quick_hit = ctx.virtual_cbv && host.v_quick_matches(index, words);
         let (gens, tested) = if dedup {
             let gens = ctx.gens;
             let tested = TESTED_DEPTH.get();
-            if quick_hit
-                && let Some(depth_hit) =
-                    self.direct_ready
-                        .hit(handle, words, ctx.tex_srv_epoch, refresh_epoch, gens, tested.0)
+            if (quick_hit || v_quick_hit)
+                && let Some(depth_hit) = self.direct_ready.hit(
+                    handle,
+                    words,
+                    ctx.tex_srv_epoch,
+                    refresh_epoch,
+                    gens,
+                    tested.0,
+                    quick_hit,
+                    v_quick_hit,
+                )
             {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
@@ -3004,7 +3012,7 @@ impl State {
         if ctx.xray {
             if !dedup {
                 ctx.xray_why[0] += 1;
-            } else if !quick_hit {
+            } else if !quick_hit && !v_quick_hit {
                 ctx.xray_why[1] += 1;
             } else {
                 ctx.xray_why[2] += 1;
@@ -3038,8 +3046,16 @@ impl State {
                     }
                     host.slot_tabled_in(index, ctx.frame);
                     if dedup {
-                        self.direct_ready
-                            .insert(handle, words, refresh_epoch, gens, 0, false, true);
+                        self.direct_ready.insert(
+                            handle,
+                            words,
+                            refresh_epoch,
+                            gens,
+                            0,
+                            false,
+                            true,
+                            QUICK_VIRTUAL,
+                        );
                     }
                     ctx.record_xray(1, t0);
                     return;
@@ -3056,6 +3072,7 @@ impl State {
                 {
                     list.defer_fill(to, address as *const u8, size as usize);
                     host.write_vcbv(index, copy_slot, local_off, clamped);
+                    host.v_quick_is(index, 0);
                     crate::descriptor::host::VCBV_STATS[1].fetch_add(1, Ordering::Relaxed);
                     host.slot_tabled_in(index, ctx.frame);
                     ctx.record_xray(1, t0);
@@ -3090,7 +3107,8 @@ impl State {
                 }
                 host.slot_tabled_in(index, ctx.frame);
                 if dedup {
-                    self.direct_ready.insert(handle, words, refresh_epoch, gens, 0, false, true);
+                    self.direct_ready
+                        .insert(handle, words, refresh_epoch, gens, 0, false, true, QUICK_D3D);
                 }
                 ctx.record_xray(1, t0);
                 return;
@@ -3151,10 +3169,97 @@ impl State {
                     tested.0,
                     depth_hit,
                     false,
+                    QUICK_D3D,
                 );
             }
             ctx.record_xray(2, t0);
             return;
+        }
+        // Stage C2: lock-free virtual Read-Only Buffer SRV mirror directly into
+        // `SLOT_V_HEAP[index]` using `VBufPool` (zero `CreateShaderResourceView`,
+        // zero `CopyDescriptorsSimple`, zero `made.lock`, zero `kept` refcounts).
+        let mut quick_mask = QUICK_D3D;
+        if ctx.virtual_buf_srv && declared_kind == Some(ResourceType::Srv) {
+            if !crate::descriptor::is_view_record(words) {
+                host.write_vcbv_null(index);
+            } else {
+                match crate::descriptor::host::resolve_virtual_buf_srv_words(words) {
+                    crate::descriptor::host::VirtualBufSrv::VirtualOnly {
+                        shadow,
+                        address,
+                        offset,
+                        bytes,
+                    } => {
+                        if host.mirror_virtual_buf(index, words, &shadow, offset, bytes) {
+                            if !self.buf_refreshed.hit_or_insert(
+                                std::sync::Arc::as_ptr(&shadow) as usize,
+                                address,
+                                bytes,
+                                refresh_epoch,
+                            ) {
+                                shadow.refresh(list, address, bytes);
+                            }
+                            host.slot_tabled_in(index, ctx.frame);
+                            if dedup {
+                                self.direct_ready.insert(
+                                    handle,
+                                    words,
+                                    refresh_epoch,
+                                    gens,
+                                    0,
+                                    false,
+                                    true,
+                                    QUICK_VIRTUAL,
+                                );
+                            }
+                            ctx.record_xray(3, t0);
+                            return;
+                        }
+                        host.mirror_virtual_buf_null(index, words);
+                        host.slot_tabled_in(index, ctx.frame);
+                        ctx.record_xray(3, t0);
+                        return;
+                    }
+                    crate::descriptor::host::VirtualBufSrv::VirtualNull => {
+                        host.mirror_virtual_buf_null(index, words);
+                        host.slot_tabled_in(index, ctx.frame);
+                        if dedup {
+                            self.direct_ready.insert(
+                                handle,
+                                words,
+                                refresh_epoch,
+                                gens,
+                                0,
+                                false,
+                                true,
+                                QUICK_VIRTUAL,
+                            );
+                        }
+                        ctx.record_xray(3, t0);
+                        return;
+                    }
+                    crate::descriptor::host::VirtualBufSrv::TypedAlso {
+                        shadow,
+                        offset,
+                        bytes,
+                    } => {
+                        if let Some((copy_slot, local_off, clamped)) =
+                            host.vbuf_slot_for_shadow(&shadow, offset, bytes)
+                        {
+                            host.write_vcbv(index, copy_slot, local_off, clamped);
+                            let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+                            host.v_quick_is(index, key);
+                            quick_mask = QUICK_BOTH;
+                            crate::descriptor::host::VBUF_SRV_STATS[3]
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            host.write_vcbv_null(index);
+                        }
+                        // Fall through to standard D3D12 Typed SRV mirroring.
+                    }
+                    crate::descriptor::host::VirtualBufSrv::NotBuffer => {}
+                }
+            }
         }
         // Fast path through lock-free `THREAD_VIEW_L1` / `SharedViewPool`:
         // avoids `mirror_words` + `view_at` + `buffer_copy` + per-slot `CreateSRV`
@@ -3193,6 +3298,7 @@ impl State {
                         if is_buffer { 0 } else { tested.0 },
                         !is_buffer && depth_hit,
                         is_buffer,
+                        quick_mask,
                     );
                 }
             }
@@ -3284,6 +3390,7 @@ impl State {
                         if is_buffer { 0 } else { tested.0 },
                         !is_buffer && depth_hit,
                         is_buffer,
+                        quick_mask,
                     );
                 }
             }
@@ -4202,6 +4309,10 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+const QUICK_D3D: u8 = 1;
+const QUICK_VIRTUAL: u8 = 2;
+const QUICK_BOTH: u8 = QUICK_D3D | QUICK_VIRTUAL;
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 #[derive(Clone, Copy, Default)]
 struct DirectReadyEntry {
@@ -4213,6 +4324,7 @@ struct DirectReadyEntry {
     tested_depth: usize,
     depth_hit: bool,
     is_buffer: bool,
+    quick_mask: u8,
 }
 
 /// 4-way set-associative (512 sets × 4 ways = 2,048 entries) per-list cache of
@@ -4258,6 +4370,7 @@ impl DirectReadyCache {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn hit(
         &self,
         handle: u64,
@@ -4266,6 +4379,8 @@ impl DirectReadyCache {
         refresh_epoch: u64,
         gens: u64,
         tested_depth: usize,
+        d3d_quick_hit: bool,
+        v_quick_hit: bool,
     ) -> Option<bool> {
         let set = self.sets.get(Self::set_idx(handle))?;
         let cg = self.clear_gen;
@@ -4275,6 +4390,11 @@ impl DirectReadyCache {
                 && slot.words == words
                 && slot.gens == gens
             {
+                let need_d3d = (slot.quick_mask & QUICK_D3D) != 0;
+                let need_virt = (slot.quick_mask & QUICK_VIRTUAL) != 0;
+                if (need_d3d && !d3d_quick_hit) || (need_virt && !v_quick_hit) {
+                    return None;
+                }
                 return if slot.is_buffer {
                     (slot.epoch == refresh_epoch).then_some(false)
                 } else {
@@ -4287,6 +4407,7 @@ impl DirectReadyCache {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
         handle: u64,
@@ -4296,6 +4417,7 @@ impl DirectReadyCache {
         tested_depth: usize,
         depth_hit: bool,
         is_buffer: bool,
+        quick_mask: u8,
     ) {
         if self.sets.is_empty() {
             self.sets.resize(Self::SETS, [DirectReadyEntry::default(); 4]);
@@ -4313,6 +4435,7 @@ impl DirectReadyCache {
             tested_depth,
             depth_hit,
             is_buffer,
+            quick_mask,
         };
         for slot in set.iter_mut() {
             if slot.clear_gen != cg || slot.handle == handle {
@@ -4513,6 +4636,7 @@ pub(super) fn view_validity_token() -> u64 {
 pub(super) struct DirectBatchCtx {
     pub(super) raw_cbv: bool,
     pub(super) virtual_cbv: bool,
+    pub(super) virtual_buf_srv: bool,
     pub(super) dedup_enabled: bool,
     pub(super) gens: u64,
     pub(super) frame: u64,
@@ -4526,7 +4650,13 @@ pub(super) struct DirectBatchCtx {
 
 impl DirectBatchCtx {
     #[inline]
-    pub(super) fn new(list: &HostList, raw_cbv: bool, virtual_cbv: bool, xray: bool) -> Self {
+    pub(super) fn new(
+        list: &HostList,
+        raw_cbv: bool,
+        virtual_cbv: bool,
+        virtual_buf_srv: bool,
+        xray: bool,
+    ) -> Self {
         static DIRECT_DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let dedup_enabled = *DIRECT_DEDUP.get_or_init(|| {
             std::env::var_os("VICTORY_DIRECT_EPOCH_DEDUP").is_none_or(|v| v != "0")
@@ -4534,6 +4664,7 @@ impl DirectBatchCtx {
         Self {
             raw_cbv,
             virtual_cbv,
+            virtual_buf_srv,
             dedup_enabled,
             gens: if dedup_enabled { view_validity_token() } else { 0 },
             frame: crate::frame::current(),
@@ -5005,7 +5136,7 @@ mod record_hash_tests {
 
     #[test]
     fn direct_ready_cache_two_way_and_o1_clear() {
-        use super::DirectReadyCache;
+        use super::{DirectReadyCache, QUICK_BOTH, QUICK_D3D, QUICK_VIRTUAL};
         let mut cache = DirectReadyCache::default();
         let h1 = 0x1000_0020u64;
         let set1 = DirectReadyCache::set_idx(h1);
@@ -5016,23 +5147,30 @@ mod record_hash_tests {
             .expect("second handle in same set");
         let w1 = [0x5649_4557, 1, 10];
         let w2 = [0x5649_4557, 2, 20];
-        cache.insert(h1, w1, 5, 99, 0, false, true);
-        cache.insert(h2, w2, 7, 99, 123, true, false);
-        // Both survive in the 2-way set without evicting each other.
-        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0), Some(false));
-        assert_eq!(cache.hit(h2, w2, 7, 999, 99, 123), Some(true));
-        // Wrong words, epoch, gens, or tested_depth miss.
-        assert_eq!(cache.hit(h1, w2, 999, 5, 99, 0), None);
-        assert_eq!(cache.hit(h1, w1, 999, 6, 99, 0), None);
-        assert_eq!(cache.hit(h2, w2, 8, 999, 99, 123), None);
-        assert_eq!(cache.hit(h2, w2, 7, 999, 99, 456), None);
+        cache.insert(h1, w1, 5, 99, 0, false, true, QUICK_D3D);
+        cache.insert(h2, w2, 7, 99, 123, true, false, QUICK_D3D);
+        // Both survive in the 4-way set without evicting each other.
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0, true, false), Some(false));
+        assert_eq!(cache.hit(h2, w2, 7, 999, 99, 123, true, false), Some(true));
+        // Wrong words, epoch, gens, tested_depth, or quick flag miss.
+        assert_eq!(cache.hit(h1, w2, 999, 5, 99, 0, true, false), None);
+        assert_eq!(cache.hit(h1, w1, 999, 6, 99, 0, true, false), None);
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0, false, true), None);
+        assert_eq!(cache.hit(h2, w2, 8, 999, 99, 123, true, false), None);
+        assert_eq!(cache.hit(h2, w2, 7, 999, 99, 456, true, false), None);
         // O(1) generational clear invalidates all entries immediately.
         cache.clear();
-        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0), None);
-        assert_eq!(cache.hit(h2, w2, 7, 999, 99, 123), None);
-        // Re-inserting after clear works cleanly.
-        cache.insert(h1, w1, 5, 99, 0, false, true);
-        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0), Some(false));
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0, true, false), None);
+        assert_eq!(cache.hit(h2, w2, 7, 999, 99, 123, true, false), None);
+        // Re-inserting as virtual entry requires `v_quick_hit` (not `d3d_quick_hit`).
+        cache.insert(h1, w1, 5, 99, 0, false, true, QUICK_VIRTUAL);
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0, true, false), None);
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0, false, true), Some(false));
+        // TypedAlso (`QUICK_BOTH`) requires BOTH `d3d_quick_hit` and `v_quick_hit`.
+        cache.insert(h1, w1, 5, 99, 0, false, true, QUICK_BOTH);
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0, true, false), None);
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0, false, true), None);
+        assert_eq!(cache.hit(h1, w1, 999, 5, 99, 0, true, true), Some(false));
     }
 
     #[test]
