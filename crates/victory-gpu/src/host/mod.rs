@@ -1108,7 +1108,10 @@ mod relay;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use batch::{AddressHash, ByCopy, copy_mapped, read_into, read_there, write_mapped};
+pub(crate) use batch::{
+    AddressHash, ByCopy, copy_host_to_title, copy_mapped, read_into, read_there, write_mapped,
+};
+pub(crate) use present::PooledReadback;
 use batch::*;
 #[cfg(test)]
 pub(crate) use card_sync::{CARD_COMPARE, piece_hash};

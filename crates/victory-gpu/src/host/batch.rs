@@ -1191,6 +1191,30 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
 }
 
+/// Like [`copy_mapped`] with `title_dst = true` when `src` is known to be plain
+/// host memory (e.g. a Rust scratch buffer, never a `SoftViews` title mapping):
+/// skips the redundant `soft.read` lookup on `src` while preserving exact
+/// `watch::materialize`, `watch::writing`, `again_after_change`, and fallback
+/// semantics on `dst`.
+pub(crate) fn copy_host_to_title(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    crate::watch::materialize(dst as usize, len);
+    crate::watch::writing(dst as usize, len);
+    let since = crate::watch::changes();
+    let whole = read_plain(src, dst, len)
+        || crate::watch::again_after_change(since, || read_plain(src, dst, len));
+    if whole {
+        return;
+    }
+    if !crate::texture::committed(dst, len) {
+        crate::watch::lost("a copy of the title's", dst as usize, len);
+        return;
+    }
+    read_pieces(src, dst, len);
+}
+
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
 pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {

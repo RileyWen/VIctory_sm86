@@ -1331,7 +1331,7 @@ impl Host {
         let mut last = 0;
         let mut landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)> = Vec::new();
         let mut all_dynamic: Vec<(usize, u64, u32, u32)> = Vec::new();
-        let mut reclaim_rb: Vec<ID3D12Resource> = Vec::new();
+        let mut reclaim_rb: Vec<present::PooledReadback> = Vec::new();
         let mut pending_card_plans = 0u32;
         let mut pending_card_lists: Vec<(bool, Prelude)> = Vec::new();
         let mut pending_owns: Vec<card_steps::Taken> = Vec::new();
@@ -1339,7 +1339,7 @@ impl Host {
         let mut telling = std::time::Instant::now();
 
         let flush_runs = |flights_run: &mut Vec<Flight>,
-                          reclaim_rb: &mut Vec<ID3D12Resource>,
+                          reclaim_rb: &mut Vec<present::PooledReadback>,
                           pending_card_plans: &mut u32,
                           pending_card_lists: &mut Vec<(bool, Prelude)>,
                           pending_owns: &mut Vec<card_steps::Taken>,

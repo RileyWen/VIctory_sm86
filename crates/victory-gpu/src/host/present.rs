@@ -1,75 +1,91 @@
 use super::*;
 
+/// A persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer borrowed from
+/// `READBACK_POOL`. Carrying `(size, ptr)` eliminates per-frame `Map`/`Unmap`,
+/// `GetDesc()`, and temporary `Vec` allocations when recycling completed
+/// read-back buffers in a landing batch.
+pub(crate) struct PooledReadback {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) ptr: *const u8,
+    pub(crate) size: u64,
+}
+
+// SAFETY: D3D12 resources and persistently mapped read-back pointers are
+// free-threaded; ownership transfers exclusively from record -> GPU flight ->
+// relay_land -> READBACK_POOL.
+unsafe impl Send for PooledReadback {}
+unsafe impl Sync for PooledReadback {}
+
+impl PooledReadback {
+    fn unmap_and_drop(self) {
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: `buffer` was persistently mapped on creation and is no longer
+        // referenced by any GPU flight or caller.
+        unsafe { self.buffer.Unmap(0, Some(&empty)) };
+        drop(self.buffer);
+    }
+}
+
 /// Pooled `D3D12_HEAP_TYPE_READBACK` buffers keyed by power-of-two byte size.
 /// Avoids per-list kernel-mode `CreateCommittedResource` / `Release` churn on
 /// frequent texture read-backs (`texback`), while keeping all D3D12 creation
 /// and destruction strictly outside the pool lock.
 struct ReadbackPoolEntry {
-    size: u64,
-    buffer: ID3D12Resource,
+    rb: PooledReadback,
     last_used_ms: u64,
 }
 
-// SAFETY: D3D12 resources are free-threaded; entries in the pool are owned
-// exclusively by the pool and only returned after their GPU flight has landed.
-unsafe impl Send for ReadbackPoolEntry {}
-
-const READBACK_POOL_MAX_TOTAL: usize = 48;
-const READBACK_POOL_MAX_PER_BUCKET: usize = 8;
+const READBACK_POOL_MAX_TOTAL: usize = 96;
+const READBACK_POOL_MAX_PER_BUCKET: usize = 24;
 
 static READBACK_POOL: Mutex<Vec<ReadbackPoolEntry>> = Mutex::new(Vec::new());
 
 /// Returns a batch of landed read-back buffers to the pool under a single lock
-/// acquire. Any overflow buffers are dropped strictly outside the lock.
-pub(crate) fn return_read_back_buffers(bufs: Vec<ID3D12Resource>) {
+/// acquire. Any overflow buffers are unmapped and dropped strictly outside the lock.
+pub(crate) fn return_read_back_buffers(bufs: Vec<PooledReadback>) {
     if bufs.is_empty() {
         return;
     }
     let now = now_ms();
-    let sized: Vec<(u64, ID3D12Resource)> = bufs
-        .into_iter()
-        .map(|b| {
-            // SAFETY: live read-back buffer.
-            let w = unsafe { b.GetDesc() }.Width;
-            (w, b)
-        })
-        .collect();
-    let mut overflow: Vec<ID3D12Resource> = Vec::new();
+    let mut overflow: Vec<PooledReadback> = Vec::new();
     {
         let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        for (size, buffer) in sized {
-            let per_bucket = pool.iter().filter(|e| e.size == size).count();
+        for rb in bufs {
+            let per_bucket = pool.iter().filter(|e| e.rb.size == rb.size).count();
             if pool.len() < READBACK_POOL_MAX_TOTAL && per_bucket < READBACK_POOL_MAX_PER_BUCKET {
                 pool.push(ReadbackPoolEntry {
-                    size,
-                    buffer,
+                    rb,
                     last_used_ms: now,
                 });
             } else {
-                overflow.push(buffer);
+                overflow.push(rb);
             }
         }
     }
-    drop(overflow);
+    for rb in overflow {
+        rb.unmap_and_drop();
+    }
 }
 
 /// Drops idle pooled read-back buffers once they have been unused past
-/// [`ram_idle_ms`]; D3D12 `Release` happens outside the pool lock.
+/// [`ram_idle_ms`]; D3D12 `Unmap` + `Release` happen outside the pool lock.
 pub(crate) fn let_go_idle_readback() {
     let cutoff = now_ms().saturating_sub(ram_idle_ms(None));
-    let mut dropped: Vec<ID3D12Resource> = Vec::new();
+    let mut dropped: Vec<PooledReadback> = Vec::new();
     {
         let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < pool.len() {
             if pool[i].last_used_ms < cutoff {
-                dropped.push(pool.swap_remove(i).buffer);
+                dropped.push(pool.swap_remove(i).rb);
             } else {
                 i += 1;
             }
         }
     }
-    drop(dropped);
+    for rb in dropped {
+        rb.unmap_and_drop();
+    }
 }
 
 impl Host {
@@ -80,18 +96,29 @@ impl Host {
         &self.queue
     }
 
-    /// Borrows a pooled `D3D12_HEAP_TYPE_READBACK` buffer of at least `size`
-    /// bytes (rounded to a power-of-two bucket >= 4 KiB), or allocates one
-    /// outside the pool lock on miss.
-    pub(crate) fn take_read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+    /// Borrows a persistently mapped pooled `D3D12_HEAP_TYPE_READBACK` buffer
+    /// of at least `size` bytes (rounded to a power-of-two bucket >= 4 KiB), or
+    /// allocates and maps one outside the pool lock on miss.
+    pub(crate) fn take_read_back_buffer(&self, size: u64) -> Option<PooledReadback> {
         let bucket = size.max(4096).next_power_of_two();
         {
             let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = pool.iter().rposition(|e| e.size == bucket) {
-                return Some(pool.swap_remove(pos).buffer);
+            if let Some(pos) = pool.iter().rposition(|e| e.rb.size == bucket) {
+                return Some(pool.swap_remove(pos).rb);
             }
         }
-        self.read_back_buffer(bucket)
+        let buffer = self.read_back_buffer(bucket)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: newly created `D3D12_HEAP_TYPE_READBACK` buffer; persistent
+        // CPU read mapping stays valid until `unmap_and_drop`.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+            return None;
+        }
+        Some(PooledReadback {
+            buffer,
+            ptr: data.cast::<u8>().cast_const(),
+            size: bucket,
+        })
     }
 
     /// A buffer in the upload heap, mapped for writing.
