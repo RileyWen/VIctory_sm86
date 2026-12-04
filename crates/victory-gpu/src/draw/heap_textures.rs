@@ -215,6 +215,13 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
 /// permutations beyond `BAKE_PIXEL_SHADERS`.
 const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
 
+/// Whether `hash` matches a known decoration-bake pixel or geometry shader
+/// (used at `HostPipeline::new` to precompute `HostPipeline::has_bake_shader`).
+#[inline]
+pub(crate) fn is_bake_shader_hash(hash: &str) -> bool {
+    BAKE_PIXEL_SHADERS.contains(&hash) || BAKE_GEOMETRY_SHADERS.contains(&hash)
+}
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -608,10 +615,7 @@ impl State {
     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        if p.stages.iter().any(|s| {
-            let h = s.shader.hash.as_str();
-            BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
-        }) {
+        if p.has_bake_shader {
             return true;
         }
         self.depth == 0
@@ -851,22 +855,20 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        // Wave 5A: read-before-write fast path avoids cross-core atomic `swap`
+        // cache-line dirtying on every draw after the first draw of a frame.
+        let first = FRAME.load(Ordering::Relaxed) != frame
+            && FRAME.swap(frame, Ordering::Relaxed) != frame;
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         if !is_bake && !(first && early_ms > 0) {
             return;
         }
-        let Some(heap) = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())
-        else {
+        if self.heaps[0] == 0 {
             return;
-        };
+        }
+        let heap = crate::descriptor::heap(self.heaps[0] as This);
         let Some(host) = heap.host() else {
             return;
         };

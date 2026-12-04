@@ -517,8 +517,8 @@ impl Batch {
         for list in runs {
             let deferred = list.deferred();
             if deferred.pre_built {
-                for (shadow, from, to) in &deferred.pre_spans {
-                    let (from, to) = (*from, *to);
+                for &(copy_idx, from, to) in &deferred.pre_spans {
+                    let shadow = deferred.pre_span_shadow(copy_idx);
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
                     let at = if last.0 == key && key != 0 {
                         last.1
@@ -699,7 +699,7 @@ impl Batch {
                 for step in &d.pre_front {
                     match step {
                         super::list::PreFrontStep::Refresh(si, from, to) => {
-                            let key = std::sync::Arc::as_ptr(&d.pre_spans[*si].0) as usize;
+                            let key = std::sync::Arc::as_ptr(d.pre_span_shadow(d.pre_spans[*si].0)) as usize;
                             self.touches.push(Touch::Refresh(key, *from, *to));
                         }
                         super::list::PreFrontStep::Write(key) => {

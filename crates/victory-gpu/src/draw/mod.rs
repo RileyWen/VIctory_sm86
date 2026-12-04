@@ -34,6 +34,7 @@ macro_rules! once {
 
 mod heap_buffers;
 mod heap_textures;
+pub(crate) use heap_textures::is_bake_shader_hash;
 mod tables;
 
 pub(crate) use heap_buffers::{
@@ -455,8 +456,77 @@ pub(crate) struct State {
     /// refresh_epoch)` already refreshed in this list, skipping
     /// `list.deferred.lock()` on repeat Buffer SRV draws across `list.epoch()` bumps.
     buf_refreshed: BufRefreshCache,
+    /// Wave 5A: `(host_list_ptr, host_heap_id, pinned_mask)` recording which
+    /// view-heap sidecars (bit 0 = `SLOT_STRIDES` heap_buffers, bit 1 =
+    /// `SLOT_TABLE_STRIDES`, bit 2 = `SLOT_TAG_BASES`, bit 3 = `SLOT_V_HEAP`)
+    /// have already been pinned via `list.first_use` + `list.keep` on this open
+    /// `HostList`, avoiding 3–4 `Deferred` mutex locks per draw stage.
+    sidecars_pinned: (usize, u64, u8),
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+}
+
+/// Emptied, 4x-hysteresis-capped container capacities extracted from a landed
+/// [`State`] during `list::recycle` and re-installed on async `detach` /
+/// `detach_parts`, preserving steady-state `FreshTable` / `fresh_slots_arena` /
+/// root/target capacities without retaining any live `Arc<Shadow>`, COM object,
+/// or dynamic descriptor slot across frames.
+#[cfg(windows)]
+pub(crate) struct RecycledStateCaps {
+    dynamic: Vec<(usize, u64, u32, u32)>,
+    fresh_tables: std::collections::HashMap<
+        (u64, u32, u64),
+        FreshTable,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    fresh_slots_arena: Vec<Option<(Option<ResourceType>, crate::descriptor::host::ReadableInfo)>>,
+    root_srv_slots: std::collections::HashMap<
+        (usize, u64),
+        RootSlot,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    root_uav_slots: std::collections::HashMap<
+        (usize, u64),
+        RootSlot,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    graphics: Vec<Root>,
+    compute: Vec<Root>,
+    targets: Vec<usize>,
+    target_handles: Vec<u64>,
+    viewports: Vec<D3D12_VIEWPORT>,
+    scissors: Vec<RECT>,
+    ambient_tables: Vec<(u8, u32)>,
+    #[cfg(feature = "diagnostics")]
+    user: Vec<u32>,
+}
+
+#[cfg(windows)]
+impl RecycledStateCaps {
+    /// True when every recycled container is empty (holds zero live resources).
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        let base = self.dynamic.is_empty()
+            && self.fresh_tables.is_empty()
+            && self.fresh_slots_arena.is_empty()
+            && self.root_srv_slots.is_empty()
+            && self.root_uav_slots.is_empty()
+            && self.graphics.is_empty()
+            && self.compute.is_empty()
+            && self.targets.is_empty()
+            && self.target_handles.is_empty()
+            && self.viewports.is_empty()
+            && self.scissors.is_empty()
+            && self.ambient_tables.is_empty();
+        #[cfg(feature = "diagnostics")]
+        {
+            base && self.user.is_empty()
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            base
+        }
+    }
 }
 
 impl Drop for State {
@@ -712,11 +782,11 @@ impl State {
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.graphics.clear();
-        if self.graphics.capacity() > 128 {
+        if self.graphics.capacity() > 256 {
             self.graphics.shrink_to(64);
         }
         self.compute.clear();
-        if self.compute.capacity() > 128 {
+        if self.compute.capacity() > 256 {
             self.compute.shrink_to(64);
         }
         let mut touched = self.vb_touched_mask;
@@ -758,7 +828,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         {
             self.user.clear();
-            if self.user.capacity() > 128 {
+            if self.user.capacity() > 256 {
                 self.user.shrink_to(64);
             }
         }
@@ -795,7 +865,57 @@ impl State {
         self.targets_ready = (0, 0, false);
         self.direct_ready.clear();
         self.buf_refreshed.clear();
+        self.sidecars_pinned = (0, 0, 0);
         self.rebinds = [0; 2];
+    }
+
+    /// Empties all dynamic slots, `Arc<Shadow>` refs, and containers in `self`
+    /// with 4x hysteresis shrink caps, returning only the empty heap capacities
+    /// for reuse across async `detach` / `recycle` cycles.
+    pub(crate) fn take_recycled_caps(&mut self) -> RecycledStateCaps {
+        self.reset(std::ptr::null_mut());
+        let caps = RecycledStateCaps {
+            dynamic: std::mem::take(&mut self.dynamic),
+            fresh_tables: std::mem::take(&mut self.fresh_tables),
+            fresh_slots_arena: std::mem::take(&mut self.fresh_slots_arena),
+            root_srv_slots: std::mem::take(&mut self.root_srv_slots),
+            root_uav_slots: std::mem::take(&mut self.root_uav_slots),
+            graphics: std::mem::take(&mut self.graphics),
+            compute: std::mem::take(&mut self.compute),
+            targets: std::mem::take(&mut self.targets),
+            target_handles: std::mem::take(&mut self.target_handles),
+            viewports: std::mem::take(&mut self.viewports),
+            scissors: std::mem::take(&mut self.scissors),
+            ambient_tables: std::mem::take(&mut self.ambient_tables),
+            #[cfg(feature = "diagnostics")]
+            user: std::mem::take(&mut self.user),
+        };
+        debug_assert!(caps.is_empty());
+        caps
+    }
+
+    /// Constructs a fresh recording [`State`] seeded with emptied, 4x-capped
+    /// heap capacities recycled from a previously landed list.
+    pub(crate) fn with_recycled_caps(caps: RecycledStateCaps) -> Self {
+        debug_assert!(caps.is_empty());
+        let mut s = Self::default();
+        s.dynamic = caps.dynamic;
+        s.fresh_tables = caps.fresh_tables;
+        s.fresh_slots_arena = caps.fresh_slots_arena;
+        s.root_srv_slots = caps.root_srv_slots;
+        s.root_uav_slots = caps.root_uav_slots;
+        s.graphics = caps.graphics;
+        s.compute = caps.compute;
+        s.targets = caps.targets;
+        s.target_handles = caps.target_handles;
+        s.viewports = caps.viewports;
+        s.scissors = caps.scissors;
+        s.ambient_tables = caps.ambient_tables;
+        #[cfg(feature = "diagnostics")]
+        {
+            s.user = caps.user;
+        }
+        s
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -832,6 +952,9 @@ impl State {
             }
         }
         self.rebound(OTHERS, was != self.heaps);
+        if was[0] != self.heaps[0] {
+            self.sidecars_pinned = (0, 0, 0);
+        }
     }
 
     /// The title changed (`changed`) what the next draw or dispatch binds:
@@ -1062,6 +1185,7 @@ impl State {
         self.host_sampler_tables = [[(0, 0); 2]; 2];
         self.root_cache[0].clear();
         self.root_cache[1].clear();
+        self.sidecars_pinned = (0, 0, 0);
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1452,7 +1576,7 @@ impl State {
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
-            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
+            && p.has_root_srv_or_uav
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
@@ -1567,6 +1691,24 @@ impl State {
         } else {
             None
         };
+        // Wave 5A: resolve the active view heap once for all stages in this draw
+        // and sync our per-list sidecar-pin memo so repeat draws never lock
+        // `list.deferred` (`first_use`) 3–4 times per stage.
+        let view_heap = if p.uses_view_heap_sidecars && self.heaps[0] != 0 {
+            let h = crate::descriptor::heap(self.heaps[0] as This);
+            h.host().map(|host| (h, host))
+        } else {
+            None
+        };
+        let list_ptr = std::ptr::from_ref(list) as usize;
+        if let Some((_, host)) = view_heap {
+            let host_id = host.id();
+            if self.sidecars_pinned.0 != list_ptr || self.sidecars_pinned.1 != host_id {
+                self.sidecars_pinned = (list_ptr, host_id, 0);
+            }
+        }
+        let root_cache_on = root_bind_cache_on();
+        let bounded_srvs = crate::pipeline::host::bounded_root_srvs();
         for (stage_idx, stage) in p.stages.iter().enumerate() {
             if let Some(imm) = &stage.immediate_samplers {
                 let (Some(pool), Some(host)) = (sampler_pool, crate::host::host()) else {
@@ -1619,7 +1761,7 @@ impl State {
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
-            let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+            let memory = if stage.memory_srv_param.is_some() {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
@@ -1652,9 +1794,11 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref(), Some(list));
                         continue;
                     }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let fresh = if u.root == RootType::Table && !made.is_empty() {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -1665,7 +1809,6 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                let root_cache_on = root_bind_cache_on();
                 if !root_cache_on || !self.root_cache[kind_idx].check_constants(param, values) {
                     // SAFETY: an open list; `values` covers the parameter.
                     unsafe {
@@ -1677,171 +1820,205 @@ impl State {
                     }
                 }
             }
-            let root_cache_on = root_bind_cache_on();
-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &(slot, param) in views {
-                    if srv && slot == victory_shader::emit::SLOT_MEMORY {
-                        // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory
-                            && (!root_cache_on
-                                || !self.root_cache[kind_idx]
-                                    .check_scalar(param, CachedRoot::Srv(m.directory)))
+            // Wave 5A: precompiled special root SRVs (zero per-draw `SLOT_*` branching
+            // and zero repeat `Deferred` mutex locks once pinned on this `HostList`).
+            if let Some(param) = stage.memory_srv_param
+                && let Some(m) = &memory
+                && (!root_cache_on
+                    || !self.root_cache[kind_idx]
+                        .check_scalar(param, CachedRoot::Srv(m.directory)))
+            {
+                // SAFETY: an open list; the directory lives as long as the process
+                // and the list holds it.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootShaderResourceView(param, m.directory);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(param, m.directory);
+                    }
+                }
+            }
+            if let Some(param) = stage.strides_srv_param {
+                let t_hb = xray_on.then(std::time::Instant::now);
+                let hb = if (self.sidecars_pinned.2 & 1) != 0 {
+                    view_heap.and_then(|(_, host)| host.strides_gpu())
+                } else {
+                    self.heap_buffers_with(list, view_heap)
+                };
+                if let Some(t) = t_hb {
+                    xray.heap_bufs_ns += t.elapsed().as_nanos() as u64;
+                }
+                match hb {
+                    // SAFETY: an open list; the table lives as long as the heap the list holds.
+                    Some(gpu) => {
+                        if !root_cache_on
+                            || !self.root_cache[kind_idx]
+                                .check_scalar(param, CachedRoot::Srv(gpu))
                         {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
                             unsafe {
                                 if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
+                                    l.SetComputeRootShaderResourceView(param, gpu);
                                 } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             }
                         }
-                        continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_STRIDES {
-                        // Ours, not the title's: the shader picks buffers
-                        // from the view heap by an index it computes.
-                        let t_hb = xray_on.then(std::time::Instant::now);
-                        let hb = self.heap_buffers(list);
-                        if let Some(t) = t_hb {
-                            xray.heap_bufs_ns += t.elapsed().as_nanos() as u64;
+                    None => once!("a shader picks buffers from a view heap that is not set"),
+                }
+            }
+            if let Some(param) = stage.table_strides_srv_param {
+                let gpu = view_heap.and_then(|(_, host)| {
+                    let gpu = host.strides_gpu()?;
+                    if (self.sidecars_pinned.2 & 2) == 0 {
+                        if list.first_use(gpu as usize | 2)
+                            && let Some(buffer) = host.strides_buffer()
+                        {
+                            list.keep(buffer);
                         }
-                        match hb {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => {
-                                if !root_cache_on
-                                    || !self.root_cache[kind_idx]
-                                        .check_scalar(param, CachedRoot::Srv(gpu))
-                                {
-                                    unsafe {
-                                        if compute {
-                                            l.SetComputeRootShaderResourceView(param, gpu);
-                                        } else {
-                                            l.SetGraphicsRootShaderResourceView(param, gpu);
-                                        }
-                                    }
+                        self.sidecars_pinned.2 |= 2;
+                    }
+                    Some(gpu)
+                });
+                match gpu {
+                    // SAFETY: an open list; the table lives as long as the heap the list holds.
+                    Some(gpu) => {
+                        if !root_cache_on
+                            || !self.root_cache[kind_idx]
+                                .check_scalar(param, CachedRoot::Srv(gpu))
+                        {
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             }
-                            None => once!("a shader picks buffers from a view heap that is not set"),
                         }
-                        continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
-                        // Ours: the shader inspects typed view kinds for its
-                        // descriptor tables only (already mirrored by `tables`),
-                        // so bind the strides buffer without sweeping the heap.
-                        match self.heap_strides(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => {
-                                if !root_cache_on
-                                    || !self.root_cache[kind_idx]
-                                        .check_scalar(param, CachedRoot::Srv(gpu))
-                                {
-                                    unsafe {
-                                        if compute {
-                                            l.SetComputeRootShaderResourceView(param, gpu);
-                                        } else {
-                                            l.SetGraphicsRootShaderResourceView(param, gpu);
-                                        }
-                                    }
+                    None => once!("a shader inspects table view kinds without a view heap set"),
+                }
+            }
+            if let Some(param) = stage.tag_bases_srv_param {
+                let gpu = view_heap.and_then(|(_, host)| {
+                    let gpu = host.tag_bases_gpu()?;
+                    if (self.sidecars_pinned.2 & 4) == 0 {
+                        if list.first_use(gpu as usize | 3)
+                            && let Some(buffer) = host.tag_bases_buffer()
+                        {
+                            list.keep(buffer);
+                        }
+                        self.sidecars_pinned.2 |= 4;
+                    }
+                    Some(gpu)
+                });
+                match gpu {
+                    // SAFETY: an open list; the table lives as long as the heap the list holds.
+                    Some(gpu) => {
+                        if !root_cache_on
+                            || !self.root_cache[kind_idx]
+                                .check_scalar(param, CachedRoot::Srv(gpu))
+                        {
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             }
-                            None => once!("a shader inspects table view kinds without a view heap set"),
                         }
-                        continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_TAG_BASES {
-                        match self.heap_tag_bases(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => {
-                                if !root_cache_on
-                                    || !self.root_cache[kind_idx]
-                                        .check_scalar(param, CachedRoot::Srv(gpu))
-                                {
-                                    unsafe {
-                                        if compute {
-                                            l.SetComputeRootShaderResourceView(param, gpu);
-                                        } else {
-                                            l.SetGraphicsRootShaderResourceView(param, gpu);
-                                        }
-                                    }
+                    None => list.mark_untagged_write(),
+                }
+            }
+            if let Some(param) = stage.v_heap_srv_param {
+                let gpu = view_heap.and_then(|(_, host)| {
+                    let gpu = host.v_heap_gpu()?;
+                    if (self.sidecars_pinned.2 & 8) == 0 {
+                        if list.first_use(gpu as usize | 4)
+                            && let Some(buffer) = host.v_heap_buffer()
+                        {
+                            list.keep(buffer);
+                        }
+                        self.sidecars_pinned.2 |= 8;
+                    }
+                    Some(gpu)
+                });
+                match gpu {
+                    // SAFETY: an open list; the table lives as long as the heap the list holds.
+                    Some(gpu) => {
+                        if !root_cache_on
+                            || !self.root_cache[kind_idx]
+                                .check_scalar(param, CachedRoot::Srv(gpu))
+                        {
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             }
-                            None => list.mark_untagged_write(),
                         }
-                        continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_V_HEAP {
-                        match self.heap_v_heap(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => {
-                                if !root_cache_on
-                                    || !self.root_cache[kind_idx]
-                                        .check_scalar(param, CachedRoot::Srv(gpu))
-                                {
-                                    unsafe {
-                                        if compute {
-                                            l.SetComputeRootShaderResourceView(param, gpu);
-                                        } else {
-                                            l.SetGraphicsRootShaderResourceView(param, gpu);
-                                        }
-                                    }
-                                }
-                            }
-                            None => once!("a shader reads SLOT_V_HEAP without a virtual CBV view heap set"),
+                    None => once!("a shader reads SLOT_V_HEAP without a virtual CBV view heap set"),
+                }
+            }
+            for &(slot, param) in &stage.root_cbvs {
+                let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                else {
+                    once!(slot, "a shader reads a root view the title did not set");
+                    continue;
+                };
+                let Some(gpu) = root_view(list, address, false) else {
+                    continue;
+                };
+                if !root_cache_on || !self.root_cache[kind_idx].check_scalar(param, CachedRoot::Cbv(gpu)) {
+                    // SAFETY: an open list; the address is in live memory.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootConstantBufferView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootConstantBufferView(param, gpu);
                         }
-                        continue;
                     }
-                    let tabled = srv && crate::pipeline::host::bounded_root_srvs();
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
-                    else {
-                        once!(slot, "a shader reads a root view the title did not set");
-                        // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
-                            return false;
-                        }
-                        continue;
-                    };
-                    // The shader adds the bytes a raw view begins early by.
-                    let biased = srv
-                        && t.host.user_data.iter().any(|u| {
-                            u.slot == slot
-                                && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
-                        });
-                    if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
-                            return false;
-                        }
-                        continue;
+                }
+            }
+            for &(slot, param, biased) in &stage.regular_root_srvs {
+                let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                else {
+                    once!(slot, "a shader reads a root view the title did not set");
+                    // A table left unset is undefined: a null view.
+                    if bounded_srvs && !self.root_srv_table(list, None, param, compute, false) {
+                        return false;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
-                        continue;
-                    };
-                    if biased {
-                        gpu -= u64::from(self.host_word(
-                            compute,
-                            victory_shader::emit::USER_VIEW_BIAS,
-                            slot,
-                            0,
-                            None,
-                            Some(list),
-                        ));
+                    continue;
+                };
+                if bounded_srvs {
+                    if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        return false;
                     }
-                    let want = if srv { CachedRoot::Srv(gpu) } else { CachedRoot::Cbv(gpu) };
-                    if !root_cache_on || !self.root_cache[kind_idx].check_scalar(param, want) {
-                        // SAFETY: an open list; the address is in live memory.
-                        unsafe {
-                            match (compute, srv) {
-                                (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                                (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                                (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                                (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
-                            }
+                    continue;
+                }
+                let Some(mut gpu) = root_view(list, address, true) else {
+                    continue;
+                };
+                if biased {
+                    gpu -= u64::from(self.host_word(
+                        compute,
+                        victory_shader::emit::USER_VIEW_BIAS,
+                        slot,
+                        0,
+                        None,
+                        Some(list),
+                    ));
+                }
+                if !root_cache_on || !self.root_cache[kind_idx].check_scalar(param, CachedRoot::Srv(gpu)) {
+                    // SAFETY: an open list; the address is in live memory.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootShaderResourceView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootShaderResourceView(param, gpu);
                         }
                     }
                 }
@@ -1858,7 +2035,7 @@ impl State {
                     let raw_addr_writes =
                         crate::pipeline::is_builder(self.pipeline as This) || (writes && t.stores_by_address);
                     !victory_shader::emit::write_tag_emit()
-                        || (t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) && raw_addr_writes)
+                        || (stage.memory_srv_param.is_some() && raw_addr_writes)
                 } else {
                     !t.host.write_tagged()
                 };
@@ -2158,15 +2335,14 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
-        let host = heap.host()?;
+    fn heap_buffers_with(
+        &mut self,
+        list: &HostList,
+        view_heap: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap)>,
+    ) -> Option<u64> {
+        let (heap, host) = view_heap?;
         let gpu = host.strides_gpu()?;
+        self.sidecars_pinned.2 |= 1;
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -2182,7 +2358,9 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         let frame = crate::frame::current();
-        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+        if host.buffer_frame.load(Ordering::Relaxed) == frame
+            || host.buffer_frame.swap(frame, Ordering::Relaxed) == frame
+        {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -2215,75 +2393,15 @@ impl State {
         Some(gpu)
     }
 
-    /// The GPU address of the bound view heap's stride/kind table without
-    /// running the bindless heap buffer/texture sweep (for shaders that only
-    /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
-        let host = heap.host()?;
-        let gpu = host.strides_gpu()?;
-        // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
-        if list.first_use(gpu as usize | 2)
-            && let Some(buffer) = host.strides_buffer()
-        {
-            list.keep(buffer);
-        }
-        Some(gpu)
-    }
-
-    /// Binds and pins the view heap's per-slot write-tag base table
-    /// (`SLOT_TAG_BASES`) without sweeping the heap.
-    fn heap_tag_bases(&self, list: &HostList) -> Option<u64> {
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
-        let host = heap.host()?;
-        let gpu = host.tag_bases_gpu()?;
-        if list.first_use(gpu as usize | 3)
-            && let Some(buffer) = host.tag_bases_buffer()
-        {
-            list.keep(buffer);
-        }
-        Some(gpu)
-    }
-
-    /// Binds and pins the view heap's per-slot virtual CBV descriptor table
-    /// (`SLOT_V_HEAP`, `VICTORY_VIRTUAL_CBV=1`).
-    fn heap_v_heap(&self, list: &HostList) -> Option<u64> {
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
-        let host = heap.host()?;
-        let gpu = host.v_heap_gpu()?;
-        if list.first_use(gpu as usize | 4)
-            && let Some(buffer) = host.v_heap_buffer()
-        {
-            list.keep(buffer);
-        }
-        Some(gpu)
-    }
-
     /// Starting view-heap slot of the active view heap's persistent Raw SRV run
     /// (`USER_BUF_BASE`).
     #[inline]
     fn heap_vbuf_base(&self) -> u32 {
-        self.heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())
-            .and_then(|h| h.host())
+        if self.heaps[0] == 0 {
+            return 0;
+        }
+        crate::descriptor::heap(self.heaps[0] as This)
+            .host()
             .map_or(0, |host| host.vbuf_base())
     }
 
@@ -5379,7 +5497,7 @@ mod record_hash_tests {
         let mut s = State::default();
         s.heaps = [0x100, 0x200];
         s.graphics.resize(16, Root::Table(0x1234));
-        s.compute.resize(200, Root::Table(0x5678)); // spike > 128
+        s.compute.resize(300, Root::Table(0x5678)); // spike > 256 (4x of 64)
         s.set_vertex_buffers(
             0,
             &[VertexView {
@@ -5409,7 +5527,7 @@ mod record_hash_tests {
         assert_eq!(s.heaps, [0; 2]);
         assert!(s.graphics.is_empty());
         assert_eq!(s.graphics.capacity(), steady_graphics_cap);
-        assert!(s.compute.is_empty() && s.compute.capacity() <= 128);
+        assert!(s.compute.is_empty() && s.compute.capacity() <= 256);
         assert!(s.fresh_slots_arena.is_empty() && s.fresh_slots_arena.capacity() <= 8192);
         assert_eq!(s.vertex[0], VertexView::default());
         assert_eq!(s.vb_touched_mask, 0);
@@ -5418,5 +5536,34 @@ mod record_hash_tests {
         assert!(!s.topology_set && !s.targets_set && !s.host_heaps_set && !s.tables_gone);
         assert_eq!(s.recording, 0);
         assert_eq!(s.rebinds, [0; 2]);
+    }
+
+    #[test]
+    fn wave5a_recycled_state_caps_preserves_steady_capacity_and_drops_items() {
+        use super::{Root, State};
+        let mut s = State::default();
+        s.graphics.resize(24, Root::Table(0x1111));
+        s.compute.resize(320, Root::Table(0x2222)); // spike > 256
+        s.fresh_slots_arena.resize_with(1024, || None);
+        s.fresh_tables.reserve(128);
+        s.sidecars_pinned = (0x1234, 42, 0x0F);
+
+        let steady_g = s.graphics.capacity();
+        let steady_arena = s.fresh_slots_arena.capacity();
+        let steady_tables = s.fresh_tables.capacity();
+
+        let caps = s.take_recycled_caps();
+        assert!(caps.is_empty());
+        assert_eq!(s.sidecars_pinned, (0, 0, 0));
+
+        let restored = State::with_recycled_caps(caps);
+        assert!(restored.graphics.is_empty());
+        assert_eq!(restored.graphics.capacity(), steady_g);
+        assert!(restored.compute.is_empty() && restored.compute.capacity() <= 256);
+        assert!(restored.fresh_slots_arena.is_empty());
+        assert_eq!(restored.fresh_slots_arena.capacity(), steady_arena);
+        assert!(restored.fresh_tables.is_empty());
+        assert!(restored.fresh_tables.capacity() >= steady_tables);
+        assert_eq!(restored.sidecars_pinned, (0, 0, 0));
     }
 }

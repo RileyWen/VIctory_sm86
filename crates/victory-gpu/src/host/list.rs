@@ -1257,8 +1257,10 @@ pub(super) struct Deferred {
     pub(super) copies: Vec<Step>,
     /// Whether `pre_spans`, `pre_front`, and `blocking_steps` were built by [`HostList::close`].
     pub(super) pre_built: bool,
-    /// Deduplicated `(shadow, min_from, max_to)` for every `Step::Refresh` in `copies`.
-    pub(super) pre_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Deduplicated `(copy_idx, min_from, max_to)` for every `Step::Refresh` in `copies`,
+    /// where `copy_idx` indexes a representative `Step::Refresh` in `copies` (zero `Arc`
+    /// clone/drop overhead at `HostList::close` / `Deferred::clear`).
+    pub(super) pre_spans: Vec<(usize, usize, usize)>,
     /// Order-preserving collapsed `Refresh` / `GpuWrite` / `Texture` stream for `Batch::refresh_front`.
     pub(super) pre_front: Vec<PreFrontStep>,
     /// Indices into `copies` of steps other than `Step::Refresh` and `Step::GpuWrite`
@@ -1401,6 +1403,15 @@ impl Deferred {
         self.card_copied_pieces.clear();
     }
 
+    /// Borrows the representative `Arc<Shadow>` referenced by a [`Deferred::pre_spans`] entry.
+    #[inline]
+    pub(super) fn pre_span_shadow(&self, copy_idx: usize) -> &std::sync::Arc<crate::shadow::Shadow> {
+        match &self.copies[copy_idx] {
+            Step::Refresh(shadow, ..) => shadow,
+            _ => unreachable!("pre_spans index must reference a Step::Refresh entry"),
+        }
+    }
+
     /// Pre-coalesces `copies` and `prelude_uploads` into compact per-list
     /// indices on the parallel THIN worker thread at [`HostList::close`],
     /// offloading duplicate-step scanning from the serial `victory-submit` spine.
@@ -1441,7 +1452,7 @@ impl Deferred {
                         std::collections::hash_map::Entry::Vacant(v) => {
                             let si = self.pre_spans.len();
                             v.insert(si);
-                            self.pre_spans.push((shadow.clone(), from, to));
+                            self.pre_spans.push((i, from, to));
                             si
                         }
                     };

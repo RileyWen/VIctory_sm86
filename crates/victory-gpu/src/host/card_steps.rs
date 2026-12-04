@@ -386,10 +386,11 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     runs.iter().any(|list| {
         let deferred = list.deferred();
         if deferred.pre_built {
-            let span_hit = deferred.pre_spans.iter().any(|(shadow, from, to)| {
+            let span_hit = deferred.pre_spans.iter().any(|&(copy_idx, from, to)| {
+                let shadow = deferred.pre_span_shadow(copy_idx);
                 copies
                     .iter()
-                    .any(|w| w.from < *to && *from < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow)))
+                    .any(|w| w.from < to && from < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow)))
             });
             if span_hit {
                 return true;

@@ -299,10 +299,12 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, the bytes of
-/// upload memory it keeps, and when it was put there ([`idle_trim`]).
+/// A host list that has run and waits to be used again, optional emptied draw
+/// state container capacities (`RecycledStateCaps`, 4x-capped, zero live
+/// resources), the bytes of upload memory it keeps, and when it was put there
+/// ([`idle_trim`]).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64, u64);
+struct Idle(crate::host::HostList, Option<crate::draw::RecycledStateCaps>, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -376,7 +378,7 @@ fn async_recycle() -> bool {
 }
 
 #[cfg(windows)]
-struct PendingHost(crate::host::HostList);
+struct PendingHost(crate::host::HostList, Option<crate::draw::RecycledStateCaps>);
 
 // SAFETY: D3D12 command lists/allocators and kept COM interfaces are
 // free-threaded, and each landed list is uniquely owned here until reset
@@ -409,8 +411,8 @@ fn recycler() -> &'static Recycler {
                     }
                     q.pop_front()
                 };
-                if let Some(PendingHost(host)) = host {
-                    recycle_one(host);
+                if let Some(PendingHost(host, caps)) = host {
+                    recycle_one(host, caps);
                 }
             }
         });
@@ -420,7 +422,7 @@ fn recycler() -> &'static Recycler {
 
 /// Resets one landed host list and returns it to [`IDLE`] if within budget.
 #[cfg(windows)]
-fn recycle_one(host: crate::host::HostList) {
+fn recycle_one(host: crate::host::HostList, caps: Option<crate::draw::RecycledStateCaps>) {
     if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
         host.give_prelude();
         return;
@@ -432,16 +434,16 @@ fn recycle_one(host: crate::host::HostList) {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
         let now = crate::host::now_ms();
-        idle.0.push(Idle(host, bytes, now));
+        idle.0.push(Idle(host, caps, bytes, now));
         idle.1 += bytes;
         // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
         // frames did not need for that long are destroyed, with their
         // allocators. Their submissions have run, as every idle list's.
         if let Some(secs) = idle_trim() {
-            let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+            let n = stale(idle.0.iter().map(|i| i.3), now, secs * 1000);
             let gone: Vec<Idle> = idle.0.drain(..n).collect();
-            idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+            idle.1 -= gone.iter().map(|i| i.2).sum::<u64>();
             TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             drop(idle);
             drop(gone);
@@ -450,29 +452,32 @@ fn recycle_one(host: crate::host::HostList) {
 }
 
 /// A host list open for recording: one that has run, as a title's list is
-/// after its reset, or a new one.
+/// after its reset, or a new one, together with optional emptied draw-state
+/// container capacities so async `detach` paths do not rebuild `FreshTable` /
+/// `fresh_slots_arena` from 0 capacity on every recording.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list() -> Option<(crate::host::HostList, Option<crate::draw::RecycledStateCaps>)> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes, _)) = &taken {
+        if let Some(Idle(_, _, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
-    if let Some(Idle(list, _, _)) = idle {
-        return Some(list);
+    if let Some(Idle(list, caps, _, _)) = idle {
+        return Some((list, caps));
     }
     // If the async recycler has a landed list waiting to be reset, steal one
     // and reset it inline rather than allocating a brand-new command allocator.
     if async_recycle()
-        && let Some(PendingHost(host)) = recycler().pending.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+        && let Some(PendingHost(host, caps)) =
+            recycler().pending.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
     {
         host.reset();
-        return Some(host);
+        return Some((host, caps));
     }
-    crate::host::host().and_then(|h| h.new_list().ok())
+    crate::host::host().and_then(|h| h.new_list().ok()).map(|h| (h, None))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -486,14 +491,19 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
     if async_recycle() {
         let mut to_reset = Vec::new();
-        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-            // Free descriptor slots and upload memory immediately.
+        for (i, Detached { host, _uploads, mut _state }) in lists.into_iter().enumerate() {
+            // Free descriptor slots, `Arc<Shadow>` refs, and upload memory immediately;
+            // retain only emptied, 4x-capped container capacities for ran lists.
+            let caps = if ran.contains(&i) {
+                Some(_state.take_recycled_caps())
+            } else {
+                None
+            };
             drop(_state);
             drop(_uploads);
-            if !ran.contains(&i) {
-                continue;
+            if let Some(caps) = caps {
+                to_reset.push((host, Some(caps)));
             }
-            to_reset.push(host);
         }
         if to_reset.is_empty() {
             return;
@@ -504,9 +514,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         {
             let mut q = r.pending.lock().unwrap_or_else(|e| e.into_inner());
             let mut room = IDLE_MOST.0.saturating_sub(idle_len + q.len());
-            for host in to_reset {
+            for (host, caps) in to_reset {
                 if room > 0 {
-                    q.push_back(PendingHost(host));
+                    q.push_back(PendingHost(host, caps));
                     room -= 1;
                 } else {
                     surplus.push(host);
@@ -521,14 +531,18 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, mut _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
+        let caps = if ran.contains(&i) {
+            Some(_state.take_recycled_caps())
+        } else {
+            None
+        };
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) {
-            continue;
+        if let Some(caps) = caps {
+            recycle_one(host, Some(caps));
         }
-        recycle_one(host);
     }
 }
 
@@ -564,7 +578,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some((fresh, _)) = fresh_list() else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -641,7 +655,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some((fresh, caps)) = fresh_list() else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
@@ -658,7 +672,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let replacement = match caps {
+            Some(c) => crate::draw::State::with_recycled_caps(c),
+            None => crate::draw::State::default(),
+        };
+        let state = std::mem::replace(
+            &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
+            replacement,
+        );
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -715,7 +736,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some((fresh, caps)) = fresh_list() else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
@@ -732,8 +753,14 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             host.close_if_left_open();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            let replacement = match caps {
+                Some(c) => crate::draw::State::with_recycled_caps(c),
+                None => crate::draw::State::default(),
+            };
+            let state = std::mem::replace(
+                &mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()),
+                replacement,
+            );
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -2563,7 +2590,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some((fresh, _)) = fresh_list() else {
             return;
         };
         current.close();

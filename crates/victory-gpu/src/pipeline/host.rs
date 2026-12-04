@@ -429,6 +429,16 @@ pub(crate) struct Stage {
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// Dynamic sampler descriptor table for immediate samplers (`s0..s(N-1)`).
     pub(crate) immediate_samplers: Option<ImmediateSamplers>,
+    /// Wave 5A precompiled special root SRV parameters (eliminates per-draw
+    /// `SLOT_*` branching and `root_srvs.contains(&SLOT_MEMORY)` scans).
+    pub(crate) memory_srv_param: Option<u32>,
+    pub(crate) strides_srv_param: Option<u32>,
+    pub(crate) table_strides_srv_param: Option<u32>,
+    pub(crate) tag_bases_srv_param: Option<u32>,
+    pub(crate) v_heap_srv_param: Option<u32>,
+    /// Regular (title-provided) root SRVs: `(title_slot, host_param, biased)`,
+    /// with `USER_VIEW_BIAS` precomputed once at pipeline creation.
+    pub(crate) regular_root_srvs: Vec<(u8, u32, bool)>,
 }
 
 impl Stage {
@@ -451,6 +461,14 @@ pub(crate) struct HostPipeline {
     /// Whether any stage binds immediate samplers through a dynamic sampler
     /// descriptor table (`Stage::immediate_samplers.is_some()`).
     pub(crate) has_immediate_samplers: bool,
+    /// Whether any stage declares any root SRV or root UAV.
+    pub(crate) has_root_srv_or_uav: bool,
+    /// Whether any stage reads view-heap sidecars (`SLOT_STRIDES`,
+    /// `SLOT_TABLE_STRIDES`, `SLOT_TAG_BASES`, or `SLOT_V_HEAP`).
+    pub(crate) uses_view_heap_sidecars: bool,
+    /// Whether any stage matches a known decoration-bake shader hash
+    /// (precomputed once to avoid per-draw string slice scans in `early_textures`).
+    pub(crate) has_bake_shader: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -555,6 +573,12 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 immediate_samplers: None,
+                memory_srv_param: None,
+                strides_srv_param: None,
+                table_strides_srv_param: None,
+                tag_bases_srv_param: None,
+                v_heap_srv_param: None,
+                regular_root_srvs: Vec::new(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -718,6 +742,25 @@ impl HostPipeline {
                     });
                 }
             }
+            for &(slot, param) in &stage.root_srvs {
+                match slot {
+                    victory_shader::emit::SLOT_MEMORY => stage.memory_srv_param = Some(param),
+                    victory_shader::emit::SLOT_STRIDES => stage.strides_srv_param = Some(param),
+                    victory_shader::emit::SLOT_TABLE_STRIDES => stage.table_strides_srv_param = Some(param),
+                    victory_shader::emit::SLOT_TAG_BASES => stage.tag_bases_srv_param = Some(param),
+                    victory_shader::emit::SLOT_V_HEAP => stage.v_heap_srv_param = Some(param),
+                    _ => {
+                        let biased = t.user_data.iter().any(|u| {
+                            u.slot == slot
+                                && u.root
+                                    == victory_shader::RootType::Other(
+                                        victory_shader::emit::USER_VIEW_BIAS,
+                                    )
+                        });
+                        stage.regular_root_srvs.push((slot, param, biased));
+                    }
+                }
+            }
             if !t.static_samplers.is_empty() {
                 pending_samplers.push((bound.len(), visibility));
             }
@@ -789,6 +832,18 @@ impl HostPipeline {
             }
         }
         let has_immediate_samplers = bound.iter().any(|s| s.immediate_samplers.is_some());
+        let has_root_srv_or_uav = bound
+            .iter()
+            .any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty());
+        let uses_view_heap_sidecars = bound.iter().any(|s| {
+            s.strides_srv_param.is_some()
+                || s.table_strides_srv_param.is_some()
+                || s.tag_bases_srv_param.is_some()
+                || s.v_heap_srv_param.is_some()
+        });
+        let has_bake_shader = bound
+            .iter()
+            .any(|s| crate::draw::is_bake_shader_hash(&s.shader.hash));
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -840,6 +895,9 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 has_immediate_samplers,
+                has_root_srv_or_uav,
+                uses_view_heap_sidecars,
+                has_bake_shader,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -894,6 +952,9 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 has_immediate_samplers,
+                has_root_srv_or_uav,
+                uses_view_heap_sidecars,
+                has_bake_shader,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -1011,6 +1072,9 @@ impl HostPipeline {
             root,
             stages: bound,
             has_immediate_samplers,
+            has_root_srv_or_uav,
+            uses_view_heap_sidecars,
+            has_bake_shader,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),

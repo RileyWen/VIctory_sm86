@@ -177,6 +177,11 @@ impl State {
         let mut local_cnt = [0u64; 6];
         let mut miss_ns = [0u64; 6];
         let mut miss_cnt = [0u64; 6];
+        // Wave 5A: accumulate hot virtual CBV/SRV table counters on stack and
+        // flush once per `State::tables` call (eliminates 26.6k–45k/frame
+        // cross-core shared atomic RMWs across the 3 translation threads).
+        let (mut vcbv_direct_cnt, mut vcbv_scratch_cnt, mut vbuf_srv_cnt, mut vbuf_typed_cnt) =
+            (0u64, 0u64, 0u64, 0u64);
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         // Resolve each group's `(table, heap, host)` once for all three passes
@@ -577,7 +582,7 @@ impl State {
                                 host.vbuf_slot_for_shadow(&shadow, offset, bytes)
                         {
                             host.write_vcbv(index, copy_slot, local_off, clamped);
-                            crate::descriptor::host::VCBV_STATS[2].fetch_add(1, Ordering::Relaxed);
+                            vcbv_direct_cnt += 1;
                             if !self.buf_refreshed.hit_or_insert(
                                 std::sync::Arc::as_ptr(&shadow) as usize,
                                 address,
@@ -605,7 +610,7 @@ impl State {
                         {
                             list.defer_fill(to, address as *const u8, size as usize);
                             host.write_vcbv(index, copy_slot, local_off, clamped);
-                            crate::descriptor::host::VCBV_STATS[3].fetch_add(1, Ordering::Relaxed);
+                            vcbv_scratch_cnt += 1;
                             done_cbv = true;
                         } else {
                             host.write_vcbv_null(index);
@@ -700,8 +705,7 @@ impl State {
                                 host.vbuf_slot_for_shadow(&shadow, offset, bytes)
                             {
                                 host.write_vcbv(index, copy_slot, local_off, clamped);
-                                crate::descriptor::host::VBUF_SRV_STATS[2]
-                                    .fetch_add(1, Ordering::Relaxed);
+                                vbuf_srv_cnt += 1;
                                 if can_skip_d3d {
                                     if used_is_srv
                                         && !self.buf_refreshed.hit_or_insert(
@@ -767,8 +771,7 @@ impl State {
                                 host.vbuf_slot_for_shadow(&shadow, offset, bytes)
                             {
                                 host.write_vcbv(index, copy_slot, local_off, clamped);
-                                crate::descriptor::host::VBUF_SRV_STATS[3]
-                                    .fetch_add(1, Ordering::Relaxed);
+                                vbuf_typed_cnt += 1;
                             } else {
                                 host.write_vcbv_null(index);
                             }
@@ -975,6 +978,18 @@ impl State {
                 local_ns[4] += t_fl.elapsed().as_nanos() as u64;
                 local_cnt[4] += 1;
             }
+        }
+        if vcbv_direct_cnt > 0 {
+            crate::descriptor::host::VCBV_STATS[2].fetch_add(vcbv_direct_cnt, Ordering::Relaxed);
+        }
+        if vcbv_scratch_cnt > 0 {
+            crate::descriptor::host::VCBV_STATS[3].fetch_add(vcbv_scratch_cnt, Ordering::Relaxed);
+        }
+        if vbuf_srv_cnt > 0 {
+            crate::descriptor::host::VBUF_SRV_STATS[2].fetch_add(vbuf_srv_cnt, Ordering::Relaxed);
+        }
+        if vbuf_typed_cnt > 0 {
+            crate::descriptor::host::VBUF_SRV_STATS[3].fetch_add(vbuf_typed_cnt, Ordering::Relaxed);
         }
         if xray {
             for i in 0..5 {
