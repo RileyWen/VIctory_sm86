@@ -862,23 +862,27 @@ impl Host {
     }
 
     /// The plan's submission has run and its results were read
-    /// ([`Host::card_back`]): its lists are free for the next plan. Called
-    /// when nothing of ours is on the card, so the compare's results start
-    /// from the beginning again.
-    pub(super) fn card_done(&self, plan: CardPlan) {
+    /// Fast pre-fence half of [`Host::card_done`]: returns send memory and reads
+    /// optional `upcheck` looks without resetting D3D12 command lists or taking
+    /// `CARD_WORK` yet. The caller finishes all collected plans after fences
+    /// signal via [`Host::card_done_batch`].
+    pub(super) fn card_done_fast(&self, plan: CardPlan, lists_out: &mut Vec<(bool, Prelude)>) {
         if let Some(looks) = plan.looks {
             looks.read();
         }
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
-        // Pre-reset idle sync/check command lists here (typically on the relay
-        // landing thread, outside `CARD_WORK` lock) so `card_before` on the
-        // submitting thread receives already-open lists without paying
-        // `allocator.Reset()` + `list.Reset()`.
-        let mut reset_lists: Vec<(bool, Prelude, bool)> = Vec::with_capacity(plan.lists.len());
-        for (check, prelude) in plan.lists {
-            // SAFETY: the flight referencing this prelude has already landed.
+        lists_out.extend(plan.lists);
+    }
+
+    /// Batched post-fence half of [`Host::card_done`]: pre-resets all idle
+    /// sync/check command lists outside `CARD_WORK`, then acquires `CARD_WORK`
+    /// once for the entire landing batch.
+    pub(super) fn card_done_batch(&self, plans_done: u32, lists: Vec<(bool, Prelude)>) {
+        let mut reset_lists: Vec<(bool, Prelude, bool)> = Vec::with_capacity(lists.len());
+        for (check, prelude) in lists {
+            // SAFETY: every flight referencing these preludes has already landed.
             let opened = unsafe {
                 prelude.0.Reset().and_then(|()| prelude.1.Reset(&prelude.0, None)).is_ok()
             };
@@ -895,12 +899,19 @@ impl Host {
                 work.sync.push((list, opened));
             }
         }
-        work.out = work.out.saturating_sub(1);
-        // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
+        work.out = work.out.saturating_sub(plans_done);
         if !relay() || work.out == 0 {
             work.taken = 0;
         }
+    }
+
+    /// ([`Host::card_back`]): its lists are free for the next plan. Called
+    /// when nothing of ours is on the card, so the compare's results start
+    /// from the beginning again.
+    pub(super) fn card_done(&self, plan: CardPlan) {
+        let mut lists = Vec::with_capacity(plan.lists.len());
+        self.card_done_fast(plan, &mut lists);
+        self.card_done_batch(1, lists);
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
@@ -1311,54 +1322,205 @@ impl Host {
             }
         }
         // In the order given: what tells the title the card is done.
+        // Fence-First ordering: execute read-backs, Late::Write, Late::Signal,
+        // dynamic slot return, and FINISHED first so the title unblocks
+        // immediately; defer D3D12 prelude/own resets, ReadbackPool returns,
+        // and `fresh_tables` teardown to batched single-lock cleanup right after.
         stage.next("landing: read-backs, telling the title");
         let batch_release = land_batch_release();
         let mut last = 0;
-        let mut landed = Vec::new();
+        let mut landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)> = Vec::new();
         let mut all_dynamic: Vec<(usize, u64, u32, u32)> = Vec::new();
+        let mut reclaim_rb: Vec<ID3D12Resource> = Vec::new();
+        let mut pending_card_plans = 0u32;
+        let mut pending_card_lists: Vec<(bool, Prelude)> = Vec::new();
+        let mut pending_owns: Vec<card_steps::Taken> = Vec::new();
+        let mut run_batch: Vec<Flight> = Vec::new();
         let mut telling = std::time::Instant::now();
-        for item in items {
-            telling = match item {
-                Late::Run(mut flight) => {
-                    last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+
+        let flush_runs = |flights_run: &mut Vec<Flight>,
+                          reclaim_rb: &mut Vec<ID3D12Resource>,
+                          pending_card_plans: &mut u32,
+                          pending_card_lists: &mut Vec<(bool, Prelude)>,
+                          pending_owns: &mut Vec<card_steps::Taken>,
+                          all_dynamic: &mut Vec<(usize, u64, u32, u32)>,
+                          landed: &mut Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+                          last: &mut u64| {
+            if flights_run.is_empty() {
+                return;
+            }
+            // 1. Drain texture_backs across this contiguous Late::Run slice and
+            //    coalesce exact duplicate `(at, end)` addresses (O(1) usize
+            //    compare, zero pixel hashing): keep only the last valid write.
+            let t_tb = std::time::Instant::now();
+            let mut tex_backs: Vec<crate::texback::Back> = Vec::new();
+            for flight in flights_run.iter() {
+                for &i in &flight.order {
+                    let mut deferred = flight.lists[i].host().deferred();
+                    if !deferred.texture_backs.is_empty() {
+                        tex_backs.append(&mut deferred.texture_backs);
                     }
-                    if let Some(card) = flight.card {
-                        self.card_done(card);
+                }
+            }
+            if tex_backs.len() > 1 {
+                let mut keep = vec![false; tex_backs.len()];
+                let mut seen_ranges: Vec<(usize, usize)> = Vec::with_capacity(tex_backs.len());
+                for idx in (0..tex_backs.len()).rev() {
+                    if !tex_backs[idx].is_valid() {
+                        continue;
                     }
-                    if let Some(own) = flight.own {
-                        own.landed();
+                    let r = tex_backs[idx].range();
+                    if !seen_ranges.contains(&r) {
+                        seen_ranges.push(r);
+                        keep[idx] = true;
                     }
-                    if batch_release {
-                        for detached in &mut flight.lists {
-                            detached.take_tables_done(&mut all_dynamic);
-                        }
+                }
+                let mut coalesced = 0u64;
+                for (back, keep_it) in tex_backs.into_iter().zip(keep) {
+                    if keep_it {
+                        crate::texback::land_with_reclaim(back, reclaim_rb);
                     } else {
-                        for detached in &mut flight.lists {
-                            detached.release_tables();
+                        if back.is_valid() {
+                            coalesced += 1;
                         }
+                        reclaim_rb.push(back.into_buffer());
                     }
-                    landed.push((flight.lists, flight.order));
-                    crate::land::spent(crate::land::stat::READ_BACKS, telling)
+                }
+                if coalesced > 0 {
+                    crate::land::count(crate::land::stat::RB_TEXBACK_SKIPPED, coalesced);
+                }
+            } else if let Some(back) = tex_backs.pop() {
+                crate::texback::land_with_reclaim(back, reclaim_rb);
+            }
+            crate::land::spent(crate::land::stat::RB_TEXBACK, t_tb);
+
+            // 2. Buffer/target read-backs in submission order.
+            let t_b = std::time::Instant::now();
+            for flight in flights_run.iter() {
+                for &i in &flight.order {
+                    read_backs_buffers(flight.lists[i].host());
+                }
+            }
+            crate::land::spent(crate::land::stat::RB_BACKS, t_b);
+
+            // 3. Fast pre-fence bookkeeping: return send memory & extract
+            //    dynamic descriptor slots; defer heavy resets/teardown.
+            for mut flight in flights_run.drain(..) {
+                *last = flight.number;
+                if let Some(card) = flight.card {
+                    self.card_done_fast(card, pending_card_lists);
+                    *pending_card_plans += 1;
+                }
+                if let Some(own) = flight.own {
+                    pending_owns.push(own);
+                }
+                if batch_release {
+                    for detached in &mut flight.lists {
+                        detached.take_dynamic_only(all_dynamic);
+                    }
+                } else {
+                    for detached in &mut flight.lists {
+                        detached.release_tables();
+                    }
+                }
+                landed.push((flight.lists, flight.order));
+            }
+        };
+
+        for item in items {
+            match item {
+                Late::Run(flight) => {
+                    run_batch.push(flight);
                 }
                 Late::Write(at, what, bytes) => {
+                    if !run_batch.is_empty() {
+                        flush_runs(
+                            &mut run_batch,
+                            &mut reclaim_rb,
+                            &mut pending_card_plans,
+                            &mut pending_card_lists,
+                            &mut pending_owns,
+                            &mut all_dynamic,
+                            &mut landed,
+                            &mut last,
+                        );
+                        telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+                    }
                     what.write(at as *mut u8, bytes);
-                    crate::land::spent(crate::land::stat::TOLD, telling)
+                    telling = crate::land::spent(crate::land::stat::TOLD, telling);
                 }
                 Late::Signal(fence, value) => {
+                    if !run_batch.is_empty() {
+                        flush_runs(
+                            &mut run_batch,
+                            &mut reclaim_rb,
+                            &mut pending_card_plans,
+                            &mut pending_card_lists,
+                            &mut pending_owns,
+                            &mut all_dynamic,
+                            &mut landed,
+                            &mut last,
+                        );
+                        telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+                    }
                     crate::fence::set(fence as crate::object::This, value);
-                    crate::land::spent(crate::land::stat::TOLD, telling)
+                    telling = crate::land::spent(crate::land::stat::TOLD, telling);
                 }
-            };
+            }
+        }
+        if !run_batch.is_empty() {
+            flush_runs(
+                &mut run_batch,
+                &mut reclaim_rb,
+                &mut pending_card_plans,
+                &mut pending_card_lists,
+                &mut pending_owns,
+                &mut all_dynamic,
+                &mut landed,
+                &mut last,
+            );
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         if !all_dynamic.is_empty() {
+            let t_td = std::time::Instant::now();
             crate::descriptor::release_dynamic_batch(&all_dynamic);
+            crate::land::spent(crate::land::stat::RB_TABLES_DONE, t_td);
             telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             bury(last);
+        }
+        // Post-fence batched cleanup: title is already unblocked; each pool
+        // lock is acquired at most once per landing batch, with all D3D12
+        // resets and resource drops running strictly outside locks.
+        if !reclaim_rb.is_empty() {
+            let t_tb = std::time::Instant::now();
+            present::return_read_back_buffers(reclaim_rb);
+            crate::land::spent(crate::land::stat::RB_TEXBACK, t_tb);
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+        }
+        if pending_card_plans > 0 {
+            let t_cd = std::time::Instant::now();
+            self.card_done_batch(pending_card_plans, pending_card_lists);
+            crate::land::spent(crate::land::stat::RB_CARD_DONE, t_cd);
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+        }
+        if !pending_owns.is_empty() {
+            let t_ow = std::time::Instant::now();
+            card_steps::landed_batch(pending_owns);
+            crate::land::spent(crate::land::stat::RB_OWN_LANDED, t_ow);
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+        }
+        if batch_release && !landed.is_empty() {
+            let t_td = std::time::Instant::now();
+            for (lists, _) in &mut landed {
+                for detached in lists.iter_mut() {
+                    detached.finish_tables_done();
+                }
+            }
+            crate::land::spent(crate::land::stat::RB_TABLES_DONE, t_td);
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         stage.next("landing: the rest");
         self.log_messages();

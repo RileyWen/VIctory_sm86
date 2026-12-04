@@ -70,7 +70,8 @@ pub(crate) use view_meta::{describe_slots, shown_bytes, slot_story};
 pub(crate) use view_meta::{
     OBJECT_TEXTURE_SLOTS, PLACED_TEXTURE_SLOTS, REFUSED_VIEWS, VirtualBufSrv, buffer_copy,
     buffer_range, device_removed, near_heaps, raw_view_counts, resolve_raw_cbv,
-    resolve_virtual_buf_srv_words, resolve_virtual_cbv, view_address,
+    resolve_virtual_buf_srv_words, resolve_virtual_buf_srv_words_with_gens, resolve_virtual_cbv,
+    view_address,
 };
 use view_meta::*;
 

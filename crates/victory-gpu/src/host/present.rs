@@ -1,11 +1,97 @@
 use super::*;
 
+/// Pooled `D3D12_HEAP_TYPE_READBACK` buffers keyed by power-of-two byte size.
+/// Avoids per-list kernel-mode `CreateCommittedResource` / `Release` churn on
+/// frequent texture read-backs (`texback`), while keeping all D3D12 creation
+/// and destruction strictly outside the pool lock.
+struct ReadbackPoolEntry {
+    size: u64,
+    buffer: ID3D12Resource,
+    last_used_ms: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded; entries in the pool are owned
+// exclusively by the pool and only returned after their GPU flight has landed.
+unsafe impl Send for ReadbackPoolEntry {}
+
+const READBACK_POOL_MAX_TOTAL: usize = 48;
+const READBACK_POOL_MAX_PER_BUCKET: usize = 8;
+
+static READBACK_POOL: Mutex<Vec<ReadbackPoolEntry>> = Mutex::new(Vec::new());
+
+/// Returns a batch of landed read-back buffers to the pool under a single lock
+/// acquire. Any overflow buffers are dropped strictly outside the lock.
+pub(crate) fn return_read_back_buffers(bufs: Vec<ID3D12Resource>) {
+    if bufs.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    let sized: Vec<(u64, ID3D12Resource)> = bufs
+        .into_iter()
+        .map(|b| {
+            // SAFETY: live read-back buffer.
+            let w = unsafe { b.GetDesc() }.Width;
+            (w, b)
+        })
+        .collect();
+    let mut overflow: Vec<ID3D12Resource> = Vec::new();
+    {
+        let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for (size, buffer) in sized {
+            let per_bucket = pool.iter().filter(|e| e.size == size).count();
+            if pool.len() < READBACK_POOL_MAX_TOTAL && per_bucket < READBACK_POOL_MAX_PER_BUCKET {
+                pool.push(ReadbackPoolEntry {
+                    size,
+                    buffer,
+                    last_used_ms: now,
+                });
+            } else {
+                overflow.push(buffer);
+            }
+        }
+    }
+    drop(overflow);
+}
+
+/// Drops idle pooled read-back buffers once they have been unused past
+/// [`ram_idle_ms`]; D3D12 `Release` happens outside the pool lock.
+pub(crate) fn let_go_idle_readback() {
+    let cutoff = now_ms().saturating_sub(ram_idle_ms(None));
+    let mut dropped: Vec<ID3D12Resource> = Vec::new();
+    {
+        let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < pool.len() {
+            if pool[i].last_used_ms < cutoff {
+                dropped.push(pool.swap_remove(i).buffer);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    drop(dropped);
+}
+
 impl Host {
     /// The queue everything of ours runs on, for a call that must go to it
     /// in order with the lists (`crate::tiles`: a texture's levels are
     /// given memory ahead of the list that uploads them).
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
+    }
+
+    /// Borrows a pooled `D3D12_HEAP_TYPE_READBACK` buffer of at least `size`
+    /// bytes (rounded to a power-of-two bucket >= 4 KiB), or allocates one
+    /// outside the pool lock on miss.
+    pub(crate) fn take_read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let bucket = size.max(4096).next_power_of_two();
+        {
+            let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = pool.iter().rposition(|e| e.size == bucket) {
+                return Some(pool.swap_remove(pos).buffer);
+            }
+        }
+        self.read_back_buffer(bucket)
     }
 
     /// A buffer in the upload heap, mapped for writing.

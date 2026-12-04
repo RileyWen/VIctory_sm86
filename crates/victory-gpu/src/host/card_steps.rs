@@ -1083,19 +1083,32 @@ impl Taken {
     }
 
     /// The submission has run and landed: the list and its buffer are free.
-    pub(super) fn landed(mut self) {
-        // The host copies its steps held go; pre-reset the list here on the
-        // background landing thread so `own_list()` on `victory-submit` can
-        // record into it immediately without paying a synchronous D3D12 reset.
-        drop(std::mem::take(&mut *self.own.list.deferred()));
-        if card_steps_prereset() {
-            self.own.list.reset();
-            self.own.already_open = true;
-        } else {
-            self.own.already_open = false;
-        }
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+    #[allow(dead_code)]
+    pub(super) fn landed(self) {
+        landed_batch(vec![self]);
     }
+}
+
+/// Batched [`Taken::landed`]: drops deferred state and pre-resets every
+/// landed `Own` list strictly outside `POOL`, then acquires `POOL` once for
+/// the entire landing batch.
+pub(super) fn landed_batch(owns: Vec<Taken>) {
+    if owns.is_empty() {
+        return;
+    }
+    let prereset = card_steps_prereset();
+    let mut ready: Vec<Own> = Vec::with_capacity(owns.len());
+    for mut taken in owns {
+        drop(std::mem::take(&mut *taken.own.list.deferred()));
+        if prereset {
+            taken.own.list.reset();
+            taken.own.already_open = true;
+        } else {
+            taken.own.already_open = false;
+        }
+        ready.push(taken.own);
+    }
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).extend(ready);
 }
 
 impl Host {

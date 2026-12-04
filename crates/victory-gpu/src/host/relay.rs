@@ -1641,6 +1641,12 @@ pub(super) fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
+    read_backs_buffers(list);
+}
+
+/// Buffer/target read-backs of `list` (excluding `texture_backs`, which the
+/// relay landing path drains, coalesces by address, and pools in a batch).
+pub(super) fn read_backs_buffers(list: &HostList) {
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has

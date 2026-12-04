@@ -279,8 +279,21 @@ impl Detached {
         self._state.tables_done();
     }
 
+    /// Extracts only this list's dynamic descriptor slots into `out` (fast
+    /// pre-fence half of [`Detached::take_tables_done`]).
+    pub(crate) fn take_dynamic_only(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        self._state.take_dynamic_only(out);
+    }
+
+    /// Drops cached descriptor tables / `Arc<Shadow>` refs after fences have
+    /// been signalled (post-fence half of [`Detached::take_tables_done`]).
+    pub(crate) fn finish_tables_done(&mut self) {
+        self._state.finish_tables_done();
+    }
+
     /// Collects this list's dynamic descriptor slots into `out` for batched
     /// release across a whole landing wave.
+    #[allow(dead_code)]
     pub(crate) fn take_tables_done(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
         self._state.take_tables_done(out);
     }

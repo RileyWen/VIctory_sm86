@@ -548,6 +548,14 @@ impl State {
             if xray && group.has_uav {
                 miss_cnt[5] += 1;
             }
+            let (vbuf_bgen, vbuf_fgen) = if virtual_buf_srv {
+                (
+                    crate::shadow::buffer_views_gen(),
+                    crate::descriptor::views_forgot_gen(),
+                )
+            } else {
+                (0, 0)
+            };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -678,7 +686,11 @@ impl State {
                     // subsequent draws hitting `FreshTable`, so we populate `SLOT_V_HEAP[index]`
                     // + `fresh_slots[k]` and skip `make_listed_into` unconditionally.
                     let can_skip_d3d = group.indexed.is_empty();
-                    match crate::descriptor::host::resolve_virtual_buf_srv_words(cached_words) {
+                    match crate::descriptor::host::resolve_virtual_buf_srv_words_with_gens(
+                        cached_words,
+                        vbuf_bgen,
+                        vbuf_fgen,
+                    ) {
                         crate::descriptor::host::VirtualBufSrv::VirtualOnly {
                             shadow,
                             address,

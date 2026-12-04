@@ -122,7 +122,14 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Sub-breakdown of `READ_BACKS` (microseconds + coalesced texback count).
+    pub(crate) const RB_TEXBACK: usize = 26;
+    pub(crate) const RB_TEXBACK_SKIPPED: usize = 27;
+    pub(crate) const RB_BACKS: usize = 28;
+    pub(crate) const RB_CARD_DONE: usize = 29;
+    pub(crate) const RB_OWN_LANDED: usize = 30;
+    pub(crate) const RB_TABLES_DONE: usize = 31;
+    pub(crate) const COUNT: usize = 32;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -179,6 +186,18 @@ pub(crate) fn log(frames: f64) {
         ms(stat::TOLD),
         ms(stat::REST),
     );
+    if s[stat::READ_BACKS] > 0.0 {
+        tracing::info!(
+            "read-backs and lists split per frame: texback {:.2} ms ({:.1} coalesced), backs {:.2} ms, \
+             card_done {:.2} ms, own_landed {:.2} ms, tables_done {:.2} ms",
+            ms(stat::RB_TEXBACK),
+            s[stat::RB_TEXBACK_SKIPPED],
+            ms(stat::RB_BACKS),
+            ms(stat::RB_CARD_DONE),
+            ms(stat::RB_OWN_LANDED),
+            ms(stat::RB_TABLES_DONE),
+        );
+    }
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
          {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \

@@ -201,14 +201,14 @@ struct RowRuns {
 }
 
 #[derive(Debug, Default)]
-struct CachedRuns(std::sync::OnceLock<Vec<RowRuns>>);
+struct CachedRuns(std::sync::OnceLock<std::sync::Arc<[RowRuns]>>);
 
 impl Clone for CachedRuns {
     fn clone(&self) -> Self {
         match self.0.get() {
             Some(v) => {
                 let cell = std::sync::OnceLock::new();
-                let _ = cell.set(v.clone());
+                let _ = cell.set(std::sync::Arc::clone(v));
                 Self(cell)
             }
             None => Self::default(),
@@ -815,7 +815,8 @@ impl Layout {
                             max_chunk_offset,
                         }
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
+                    .into()
             });
             Some(&all[mip as usize])
         } else {

@@ -491,10 +491,10 @@ impl State {
         self.tables_gone = true;
     }
 
-    /// Like [`State::tables_done`], but appends this list's dynamic slot ranges
-    /// into `out` so a landing batch can release many lists under a single
-    /// `SHADER_HEAPS` + `HostHeap` lock cycle.
-    pub(crate) fn take_tables_done(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+    /// Extracts only this list's dynamic descriptor slot ranges into `out`
+    /// without clearing `fresh_tables` yet (used by Fence-First landing so
+    /// descriptor slots return and fences signal before heavy table teardown).
+    pub(crate) fn take_dynamic_only(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -505,6 +505,15 @@ impl State {
         if !self.dynamic.is_empty() {
             out.append(&mut self.dynamic);
         }
+    }
+
+    /// Completes table teardown after dynamic slots have been extracted and
+    /// title fences have been signalled, dropping `fresh_tables` (`Arc<Shadow>`s)
+    /// on the same frame without delaying fence wakeup.
+    pub(crate) fn finish_tables_done(&mut self) {
+        if self.tables_gone {
+            return;
+        }
         self.fresh_tables.clear();
         self.direct_ready.clear();
         self.buf_refreshed.clear();
@@ -512,6 +521,15 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
+    }
+
+    /// Like [`State::tables_done`], but appends this list's dynamic slot ranges
+    /// into `out` so a landing batch can release many lists under a single
+    /// `SHADER_HEAPS` + `HostHeap` lock cycle.
+    #[allow(dead_code)]
+    pub(crate) fn take_tables_done(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        self.take_dynamic_only(out);
+        self.finish_tables_done();
     }
 }
 

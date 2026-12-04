@@ -106,7 +106,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
-    layout: victory_formats::texture::Layout,
+    layout: Arc<victory_formats::texture::Layout>,
     ticket: Arc<Ticket>,
 }
 
@@ -130,13 +130,24 @@ pub(crate) struct Back {
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
-    layout: victory_formats::texture::Layout,
+    layout: Arc<victory_formats::texture::Layout>,
     ticket: Arc<Ticket>,
 }
 
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.ticket.valid.load(Ordering::Acquire)
+    }
+
+    /// Consumes a superseded `Back` (e.g. overwritten by a later `Back` to the
+    /// exact same title allocation in the same landing batch) and returns its
+    /// readback buffer for batched pool recycling.
+    pub(crate) fn into_buffer(self) -> ID3D12Resource {
+        self.buffer
     }
 }
 
@@ -177,7 +188,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = host.take_read_back_buffer(total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -197,25 +208,164 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
-/// Once the list has run, tile its texels back into the same title allocation.
-pub(crate) fn land(back: &Back) {
+fn covers_exact_full_layout(
+    layout: &victory_formats::texture::Layout,
+    mips: u32,
+    subresources: usize,
+    size: usize,
+) -> bool {
+    if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d
+        || mips as usize != layout.mips.len()
+        || subresources != layout.mips.len().saturating_mul(layout.slices as usize)
+        || layout.size as usize != size
+    {
+        return false;
+    }
+    let elem = u64::from(layout.desc.element_bytes);
+    let mut slice_bytes = 0u64;
+    for m in &layout.mips {
+        if m.width != m.pitch || m.height != m.rows {
+            return false;
+        }
+        slice_bytes = slice_bytes.saturating_add(u64::from(m.width) * u64::from(m.height) * elem);
+    }
+    slice_bytes.saturating_mul(u64::from(layout.slices)) == size as u64
+}
+
+/// Whether tiling all subresources of `back` overwrites every single byte in
+/// `[0..size)` with zero uncovered mip/slice/padding bytes, making the initial
+/// `read_into` from title memory unnecessary.
+fn covers_exact_full(back: &Back, size: usize) -> bool {
+    covers_exact_full_layout(&back.layout, back.mips, back.footprints.len(), size)
+}
+
+/// Once the list has run, tile its texels back into the same title allocation
+/// and push the completed read-back buffer into `reclaim` for batched pooling.
+///
+/// Heavy CPU work (`Map` + `layout.tile()` + `Unmap`) runs completely outside
+/// `TICKETS` and `title_memory_reading()` using a reused thread-local scratch
+/// buffer; the narrow `Mutex` is held only around the final validity re-check
+/// and `copy_mapped`.
+pub(crate) fn land_with_reclaim(back: Back, reclaim: &mut Vec<ID3D12Resource>) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    // Lock-free fast pre-check before touching any scratch buffer or D3D12 Map.
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
             tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
         }
+        reclaim.push(back.buffer);
         return;
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    let exact_full = covers_exact_full(&back, size);
+
+    thread_local! {
+        static SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut tiled = SCRATCH.take();
+    if tiled.len() < size {
+        tiled.resize(size, 0);
+    }
+    let dst = &mut tiled[..size];
+
+    // Keep title bytes the subresources do not cover (skipped when 100% of
+    // `[0..size)` is mathematically guaranteed to be overwritten by `tile`).
+    if !exact_full {
+        let _mapping = crate::watch::title_memory_reading();
+        if !back.ticket.valid.load(Ordering::Acquire)
+            || !crate::host::read_into(at as *const u8, dst)
+        {
+            if tiled.capacity() > 4 * 1024 * 1024 && size <= 1024 * 1024 {
+                tiled.clear();
+                tiled.shrink_to(1024 * 1024);
+            }
+            SCRATCH.set(tiled);
+            reclaim.push(back.buffer);
+            return;
+        }
+    }
+
+    // Heavy work (`Map` + CPU software tiling + `Unmap`) runs lock-free.
+    let mut data = std::ptr::null_mut();
+    // SAFETY: our read-back buffer, written by the list that has run.
+    let mapped = unsafe { back.buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() };
+    if !mapped {
+        if tiled.capacity() > 4 * 1024 * 1024 && size <= 1024 * 1024 {
+            tiled.clear();
+            tiled.shrink_to(1024 * 1024);
+        }
+        SCRATCH.set(tiled);
+        reclaim.push(back.buffer);
         return;
+    }
+    let mut tiled_ok = true;
+    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
+        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+        let f = footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * rows as usize * f.Depth as usize;
+        // SAFETY: the subresource's part of the mapped buffer.
+        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
+        if let Err(e) = back.layout.tile(dst, mip, slice, linear, pitch, pitch * rows as usize) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            tiled_ok = false;
+            break;
+        }
+    }
+    // SAFETY: mapped above.
+    unsafe { back.buffer.Unmap(0, None) };
+
+    if tiled_ok {
+        let mut landed = false;
+        {
+            let _mapping = crate::watch::title_memory_reading();
+            let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+            if back.ticket.valid.load(Ordering::Acquire) {
+                crate::host::copy_mapped(at as *mut u8, dst.as_ptr(), size, true);
+                landed = true;
+            } else {
+                let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+                if skipped.is_power_of_two() {
+                    tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+                }
+            }
+        }
+        if landed {
+            let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+            if copied == 1 || copied.is_multiple_of(128) {
+                tracing::info!(copied, bytes = size, "texture readback landed");
+            }
+        }
+    }
+
+    if tiled.capacity() > 4 * 1024 * 1024 && size <= 1024 * 1024 {
+        tiled.clear();
+        tiled.shrink_to(1024 * 1024);
+    }
+    SCRATCH.set(tiled);
+    reclaim.push(back.buffer);
+}
+
+/// Legacy borrowed entry point (used only by non-relay synchronous paths).
+pub(crate) fn land(back: &Back) {
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        return;
+    }
+    let (at, end) = back.range();
+    let size = end - at;
+    let exact_full = covers_exact_full(back, size);
+    let mut tiled = vec![0u8; size];
+    if !exact_full {
+        let _mapping = crate::watch::title_memory_reading();
+        if !back.ticket.valid.load(Ordering::Acquire)
+            || !crate::host::read_into(at as *const u8, &mut tiled)
+        {
+            return;
+        }
     }
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
@@ -224,6 +374,7 @@ pub(crate) fn land(back: &Back) {
             return;
         }
     }
+    let mut tiled_ok = true;
     for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
         let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
         let f = footprint.Footprint;
@@ -234,17 +385,18 @@ pub(crate) fn land(back: &Back) {
         if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
-            return;
+            tiled_ok = false;
+            break;
         }
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+    if tiled_ok {
+        let _mapping = crate::watch::title_memory_reading();
+        let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        if back.ticket.valid.load(Ordering::Acquire) {
+            crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+        }
     }
 }
 
@@ -269,5 +421,46 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn covers_exact_full_detects_exact_vs_padded_or_partial_layouts() {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        // 256x256 R32_FLOAT (DXGI format 41) 1-mip 64KB_S: exact 262,144 bytes, 0 padding.
+        let exact = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth_or_array: 1,
+            mips: 1,
+            format: 41,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let layout = &exact.planes[0].layout;
+        assert!(covers_exact_full_layout(layout, 1, 1, exact.size as usize));
+        // Partial subresource count or mismatched size must fall back to read_into.
+        assert!(!covers_exact_full_layout(layout, 1, 0, exact.size as usize));
+        assert!(!covers_exact_full_layout(layout, 1, 1, exact.size as usize + 4096));
+
+        // Non-power-of-two width has pitch padding inside the tile -> must NOT skip read_into.
+        let padded = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 100,
+            height: 100,
+            depth_or_array: 1,
+            mips: 1,
+            format: 41,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        assert!(!covers_exact_full_layout(
+            &padded.planes[0].layout,
+            1,
+            1,
+            padded.size as usize
+        ));
     }
 }

@@ -3705,8 +3705,15 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
 /// a buffer or a texture with planes.
+///
+/// Uses a lock-free 16-entry thread-local cache of `Arc<Layout>` so repeated
+/// `texback::Target::new` calls on the few water-format shapes reuse both the
+/// parsed layout and its lazily populated `row_runs` table with zero heap
+/// allocations and zero mutex contention.
 #[cfg(windows)]
-pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
+pub(crate) fn title_texture(
+    this: This,
+) -> Option<(std::sync::Arc<victory_formats::texture::Layout>, usize, usize)> {
     if this.is_null() {
         return None;
     }
@@ -3714,11 +3721,45 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
     if r.desc.dimension == BUFFER {
         return None;
     }
+    type LayoutKey = (u32, u64, u32, u16, u16, u32, u32, u32, u32);
+    let key: LayoutKey = (
+        r.desc.dimension,
+        r.desc.width,
+        r.desc.height,
+        r.desc.depth_or_array_size,
+        r.desc.mip_levels,
+        r.desc.format,
+        r.desc.sample_count,
+        r.desc.layout,
+        r.desc.flags,
+    );
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            Vec<(LayoutKey, std::sync::Arc<victory_formats::texture::Layout>, usize)>,
+        > = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some((layout, size)) = CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, l, s)| (std::sync::Arc::clone(l), *s))
+    }) {
+        return Some((layout, r.data() as usize, size));
+    }
     let t = texture_layout(&r.desc)?;
     let [plane] = &t.planes[..] else {
         return None;
     };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let layout = std::sync::Arc::new(plane.layout.clone());
+    let size = t.size as usize;
+    CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((key, std::sync::Arc::clone(&layout), size));
+    });
+    Some((layout, r.data() as usize, size))
 }
 
 /// The bytes of title memory a texture with the resource description

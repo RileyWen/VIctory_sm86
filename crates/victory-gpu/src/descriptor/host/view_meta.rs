@@ -135,6 +135,21 @@ pub(crate) fn resolve_virtual_buf_srv_words(words: [u32; 3]) -> VirtualBufSrv {
     }
     let bgen = crate::shadow::buffer_views_gen();
     let fgen = crate::descriptor::views_forgot_gen();
+    resolve_virtual_buf_srv_words_with_gens(words, bgen, fgen)
+}
+
+/// Like [`resolve_virtual_buf_srv_words`], reusing caller-hoisted
+/// `(buffer_views_gen, views_forgot_gen)` across a descriptor-table loop to
+/// avoid tens of thousands of redundant atomic loads per frame.
+#[inline]
+pub(crate) fn resolve_virtual_buf_srv_words_with_gens(
+    words: [u32; 3],
+    bgen: u64,
+    fgen: u64,
+) -> VirtualBufSrv {
+    if words[0] != VIEW_TAG || crate::descriptor::constant_from_words(words).is_some() {
+        return VirtualBufSrv::NotBuffer;
+    }
     if let Some(hit) = virtual_buf_l1_lookup(words, bgen, fgen) {
         return hit;
     }
