@@ -1484,7 +1484,9 @@ impl Host {
         if !all_dynamic.is_empty() {
             let t_td = std::time::Instant::now();
             crate::descriptor::release_dynamic_batch(&all_dynamic);
-            crate::land::spent(crate::land::stat::RB_TABLES_DONE, t_td);
+            let td_us = t_td.elapsed().as_micros() as u64;
+            crate::land::count(crate::land::stat::RB_TD_DYN, td_us);
+            crate::land::count(crate::land::stat::RB_TABLES_DONE, td_us);
             telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         if last > 0 {

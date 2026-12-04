@@ -422,6 +422,11 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Shared contiguous slot-metadata arena backing every `FreshTable` in this
+    /// list (`FreshTable::{slots_start, slots_len}`). Reused across recordings
+    /// with a 4x hysteresis shrink cap, eliminating 5k–7.5k heap `Vec`
+    /// alloc/free pairs per frame on `thin` (`miss_loop`) and `land` (`tables_done`).
+    fresh_slots_arena: Vec<Option<(Option<ResourceType>, crate::descriptor::host::ReadableInfo)>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -483,6 +488,7 @@ impl State {
             self.dynamic.clear();
         }
         self.fresh_tables.clear();
+        self.fresh_slots_arena.clear();
         self.direct_ready.clear();
         self.buf_refreshed.clear();
         self.recording = 0;
@@ -515,6 +521,7 @@ impl State {
             return;
         }
         self.fresh_tables.clear();
+        self.fresh_slots_arena.clear();
         self.direct_ready.clear();
         self.buf_refreshed.clear();
         self.recording = 0;
@@ -770,6 +777,10 @@ impl State {
         self.fresh_tables.clear();
         if self.fresh_tables.capacity() > 2048 {
             self.fresh_tables.shrink_to(512);
+        }
+        self.fresh_slots_arena.clear();
+        if self.fresh_slots_arena.capacity() > 8192 {
+            self.fresh_slots_arena.shrink_to(2048);
         }
         self.root_srv_slots.clear();
         if self.root_srv_slots.capacity() > 512 {
@@ -4819,12 +4830,42 @@ struct FreshTable {
     refresh_epoch: u64,
     /// `true` when this table holds no texture views and no UAVs.
     readonly_buf_only: bool,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
-    /// Pre-resolved `(view_kind, ReadableInfo)` per slot `0..n` captured when
-    /// this table was built (or lazily on first `fresh_hit`), avoiding
-    /// `descriptor::view(handle)` and global `VIEWS`/`SHADOWS`/`RESOURCES`
-    /// locks on repeat draws after `list.epoch()` bumps.
-    slots: Vec<Option<(Option<ResourceType>, crate::descriptor::host::ReadableInfo)>>,
+    /// First reader stored inline (covers >99% of tables with zero heap alloc).
+    ready_first: Option<((usize, usize, bool, usize), bool)>,
+    /// Overflow readers (only allocates when a table is shared by >=2 readers).
+    ready_extra: Vec<((usize, usize, bool, usize), bool)>,
+    /// Range `[slots_start .. slots_start + slots_len)` inside
+    /// `State::fresh_slots_arena` holding pre-resolved `(view_kind, ReadableInfo)`
+    /// per slot `0..n`.
+    slots_start: u32,
+    slots_len: u32,
+}
+
+impl FreshTable {
+    #[inline]
+    fn find_ready(&self, pred: impl Fn(&((usize, usize, bool, usize), bool)) -> bool) -> Option<bool> {
+        if let Some(first) = &self.ready_first
+            && pred(first)
+        {
+            return Some(first.1);
+        }
+        self.ready_extra.iter().find(|e| pred(e)).map(|&(_, d)| d)
+    }
+
+    #[inline]
+    fn clear_ready(&mut self) {
+        self.ready_first = None;
+        self.ready_extra.clear();
+    }
+
+    #[inline]
+    fn push_ready(&mut self, entry: ((usize, usize, bool, usize), bool)) {
+        if self.ready_first.is_none() {
+            self.ready_first = Some(entry);
+        } else if self.ready_extra.len() < 15 {
+            self.ready_extra.push(entry);
+        }
+    }
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -5359,6 +5400,7 @@ mod record_hash_tests {
         s.tables_gone = true;
         s.recording = 77;
         s.rebinds = [3, 5];
+        s.fresh_slots_arena.resize_with(10_000, || None);
 
         let steady_graphics_cap = s.graphics.capacity();
         s.reset(0xABCD as super::This);
@@ -5368,6 +5410,7 @@ mod record_hash_tests {
         assert!(s.graphics.is_empty());
         assert_eq!(s.graphics.capacity(), steady_graphics_cap);
         assert!(s.compute.is_empty() && s.compute.capacity() <= 128);
+        assert!(s.fresh_slots_arena.is_empty() && s.fresh_slots_arena.capacity() <= 8192);
         assert_eq!(s.vertex[0], VertexView::default());
         assert_eq!(s.vb_touched_mask, 0);
         assert_eq!(s.index, IndexView::default());

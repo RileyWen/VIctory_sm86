@@ -274,10 +274,13 @@ pub(crate) fn land_with_reclaim(back: Back, reclaim: &mut Vec<ID3D12Resource>) {
     // Keep title bytes the subresources do not cover (skipped when 100% of
     // `[0..size)` is mathematically guaranteed to be overwritten by `tile`).
     if !exact_full {
+        crate::land::count(crate::land::stat::RB_TB_PARTIAL, 1);
+        let t_rd = std::time::Instant::now();
         let _mapping = crate::watch::title_memory_reading();
-        if !back.ticket.valid.load(Ordering::Acquire)
-            || !crate::host::read_into(at as *const u8, dst)
-        {
+        let ok = back.ticket.valid.load(Ordering::Acquire)
+            && crate::host::read_into(at as *const u8, dst);
+        crate::land::spent(crate::land::stat::RB_TB_READ, t_rd);
+        if !ok {
             if tiled.capacity() > 4 * 1024 * 1024 && size <= 1024 * 1024 {
                 tiled.clear();
                 tiled.shrink_to(1024 * 1024);
@@ -289,10 +292,12 @@ pub(crate) fn land_with_reclaim(back: Back, reclaim: &mut Vec<ID3D12Resource>) {
     }
 
     // Heavy work (`Map` + CPU software tiling + `Unmap`) runs lock-free.
+    let t_tile = std::time::Instant::now();
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     let mapped = unsafe { back.buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() };
     if !mapped {
+        crate::land::spent(crate::land::stat::RB_TB_TILE, t_tile);
         if tiled.capacity() > 4 * 1024 * 1024 && size <= 1024 * 1024 {
             tiled.clear();
             tiled.shrink_to(1024 * 1024);
@@ -318,8 +323,10 @@ pub(crate) fn land_with_reclaim(back: Back, reclaim: &mut Vec<ID3D12Resource>) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
+    crate::land::spent(crate::land::stat::RB_TB_TILE, t_tile);
 
     if tiled_ok {
+        let t_wr = std::time::Instant::now();
         let mut landed = false;
         {
             let _mapping = crate::watch::title_memory_reading();
@@ -334,6 +341,7 @@ pub(crate) fn land_with_reclaim(back: Back, reclaim: &mut Vec<ID3D12Resource>) {
                 }
             }
         }
+        crate::land::spent(crate::land::stat::RB_TB_WRITE, t_wr);
         if landed {
             let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
             if copied == 1 || copied.is_multiple_of(128) {

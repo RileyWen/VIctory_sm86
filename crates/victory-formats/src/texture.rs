@@ -777,7 +777,7 @@ impl Layout {
                         runs.push((first_tiled, first_linear, mip_bytes - first_linear));
                         let all_uniform = |slice: &[(usize, usize, usize)]| -> Option<usize> {
                             let size = slice.first()?.2;
-                            if !matches!(size, 8 | 16 | 32) {
+                            if !matches!(size, 4 | 8 | 16 | 32) {
                                 return None;
                             }
                             slice
@@ -847,6 +847,16 @@ impl Layout {
                 } else {
                     let tiled_row = (base + self.row(m, y, inner)) as usize;
                     match chunk_size {
+                        Some(4) => copy_uniform::<4, DETILE>(
+                            src,
+                            dst,
+                            body,
+                            chunk_offsets,
+                            max_chunk_offset,
+                            tiled_row,
+                            linear_row,
+                            avx2,
+                        ),
                         Some(8) => copy_uniform::<8, DETILE>(
                             src,
                             dst,
@@ -1906,6 +1916,39 @@ mod tests {
                 let mb = (layout.size as f64 * iters as f64) / (1024.0 * 1024.0);
                 println!("{name:10} chunk={cs:2} {mode:12}: {ms:6.2} ms ({:.2} GB/s)", (mb / 1024.0) / (ms / 1000.0));
             }
+        }
+    }
+
+    #[test]
+    fn wave4c_4byte_uniform_tile_detile_roundtrip_and_arc_sharing() {
+        for swizzle in [Swizzle::SW_64KB_S, Swizzle::SW_64KB_D, Swizzle::SW_4KB_S] {
+            let tex = Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 256,
+                depth_or_array: 1,
+                mips: 1,
+                format: 41, // DXGI_FORMAT_R32_FLOAT (4 Bpp)
+                samples: 1,
+                swizzle,
+            })
+            .unwrap();
+            let layout = &tex.planes[0].layout;
+            let pitch = 256 * 4;
+            let src: Vec<u8> = (0usize..(pitch * 256))
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+                .collect();
+            let mut tiled = vec![0u8; layout.size as usize];
+            layout.tile(&mut tiled, 0, 0, &src, pitch, src.len()).unwrap();
+            let mut back = vec![0u8; src.len()];
+            layout.detile(&tiled, 0, 0, &mut back, pitch, src.len()).unwrap();
+            assert_eq!(back, src, "round-trip mismatch for {swizzle:?}");
+
+            // Cloning a warmed Layout must share the exact same Arc<[RowRuns]>.
+            let cloned = layout.clone();
+            let p1 = layout.row_runs.0.get().unwrap().as_ptr();
+            let p2 = cloned.row_runs.0.get().unwrap().as_ptr();
+            assert_eq!(p1, p2, "CachedRuns clone must share Arc<[RowRuns]>");
         }
     }
 }

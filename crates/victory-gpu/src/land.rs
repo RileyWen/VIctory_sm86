@@ -129,7 +129,14 @@ pub(crate) mod stat {
     pub(crate) const RB_CARD_DONE: usize = 29;
     pub(crate) const RB_OWN_LANDED: usize = 30;
     pub(crate) const RB_TABLES_DONE: usize = 31;
-    pub(crate) const COUNT: usize = 32;
+    /// Sub-breakdown of `texback` (`read_into`, `Map+tile+Unmap`, `copy_mapped`,
+    /// partial `!exact_full` count) and `tables_done` (`release_dynamic_batch`).
+    pub(crate) const RB_TB_READ: usize = 32;
+    pub(crate) const RB_TB_TILE: usize = 33;
+    pub(crate) const RB_TB_WRITE: usize = 34;
+    pub(crate) const RB_TB_PARTIAL: usize = 35;
+    pub(crate) const RB_TD_DYN: usize = 36;
+    pub(crate) const COUNT: usize = 37;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -187,15 +194,23 @@ pub(crate) fn log(frames: f64) {
         ms(stat::REST),
     );
     if s[stat::READ_BACKS] > 0.0 {
+        let td_dyn = ms(stat::RB_TD_DYN);
+        let td_clear = (ms(stat::RB_TABLES_DONE) - td_dyn).max(0.0);
         tracing::info!(
-            "read-backs and lists split per frame: texback {:.2} ms ({:.1} coalesced), backs {:.2} ms, \
-             card_done {:.2} ms, own_landed {:.2} ms, tables_done {:.2} ms",
+            "read-backs and lists split per frame: texback {:.2} ms (read {:.2} [partial {:.1}], tile {:.2}, write {:.2}; {:.1} coalesced), \
+             backs {:.2} ms, card_done {:.2} ms, own_landed {:.2} ms, tables_done {:.2} ms (dyn {:.2}, clear {:.2})",
             ms(stat::RB_TEXBACK),
+            ms(stat::RB_TB_READ),
+            s[stat::RB_TB_PARTIAL],
+            ms(stat::RB_TB_TILE),
+            ms(stat::RB_TB_WRITE),
             s[stat::RB_TEXBACK_SKIPPED],
             ms(stat::RB_BACKS),
             ms(stat::RB_CARD_DONE),
             ms(stat::RB_OWN_LANDED),
             ms(stat::RB_TABLES_DONE),
+            td_dyn,
+            td_clear,
         );
     }
     tracing::info!(

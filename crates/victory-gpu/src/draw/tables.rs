@@ -379,16 +379,12 @@ impl State {
                 // `list.refresh_epoch()` advances.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 let ready_depth = if once && known.epoch == list.tex_srv_epoch() {
-                    known.ready.iter().find(|(r, _)| *r == reader).map(|&(_, d)| d)
+                    known.find_ready(|(r, _)| *r == reader)
                 } else if once
                     && known.readonly_buf_only
                     && known.refresh_epoch == refresh_epoch
                 {
-                    known
-                        .ready
-                        .iter()
-                        .find(|(r, _)| r.0 == reader.0 && r.1 == reader.1)
-                        .map(|&(_, d)| d)
+                    known.find_ready(|(r, _)| r.0 == reader.0 && r.1 == reader.1)
                 } else {
                     None
                 };
@@ -410,9 +406,12 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let arena_start = known.slots_start as usize;
+                let arena_end = arena_start + known.slots_len as usize;
+                let known_slots = &mut self.fresh_slots_arena[arena_start..arena_end];
                 for u in entries.iter().filter(|u| raw_cbv || u.kind != ResourceType::Cbv) {
                     let k = (u.table_offset_dwords / 8) as usize;
-                    if let Some(Some((_, info))) = known.slots.get(k) {
+                    if let Some(Some((_, info))) = known_slots.get(k) {
                         readable_fast_cached(list, u.kind, info, &mut self.buf_refreshed, refresh_epoch);
                     } else if let Some(view) = words_buf
                         .get(k)
@@ -421,7 +420,7 @@ impl State {
                     {
                         let info = crate::descriptor::host::ReadableInfo::resolve(&view);
                         readable_fast_cached(list, u.kind, &info, &mut self.buf_refreshed, refresh_epoch);
-                        if let Some(slot_cache) = known.slots.get_mut(k) {
+                        if let Some(slot_cache) = known_slots.get_mut(k) {
                             *slot_cache = Some((view_kind(&view), info));
                         }
                     }
@@ -431,7 +430,7 @@ impl State {
                         continue;
                     }
                     let ki = k as usize;
-                    if let Some(Some((kind, info))) = known.slots.get(ki) {
+                    if let Some(Some((kind, info))) = known_slots.get(ki) {
                         if let Some(kind) = *kind {
                             readable_fast_cached(list, kind, info, &mut self.buf_refreshed, refresh_epoch);
                         }
@@ -445,7 +444,7 @@ impl State {
                         if let Some(kind) = kind {
                             readable_fast_cached(list, kind, &info, &mut self.buf_refreshed, refresh_epoch);
                         }
-                        if let Some(slot_cache) = known.slots.get_mut(ki) {
+                        if let Some(slot_cache) = known_slots.get_mut(ki) {
                             *slot_cache = Some((kind, info));
                         }
                     }
@@ -462,13 +461,11 @@ impl State {
                         known.epoch != epoch
                     };
                     if stale {
-                        known.ready.clear();
+                        known.clear_ready();
                     }
                     known.epoch = epoch;
                     known.refresh_epoch = refresh_epoch;
-                    if known.ready.len() < 16 {
-                        known.ready.push((reader, depth));
-                    }
+                    known.push_ready((reader, depth));
                 }
                 WORDS_SCRATCH.set(words_buf);
                 SELECTED_SCRATCH.set(selected);
@@ -487,8 +484,9 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            let mut fresh_slots: Vec<Option<(Option<ResourceType>, crate::descriptor::host::ReadableInfo)>> =
-                vec![None; n as usize];
+            let slots_start = self.fresh_slots_arena.len();
+            self.fresh_slots_arena
+                .resize_with(slots_start + n as usize, || None);
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -588,7 +586,7 @@ impl State {
                             ) {
                                 shadow.refresh(list, address, bytes);
                             }
-                            fresh_slots[k as usize] = Some((
+                            self.fresh_slots_arena[slots_start + k as usize] = Some((
                                 Some(ResourceType::Cbv),
                                 crate::descriptor::host::ReadableInfo::Buffer {
                                     shadow,
@@ -626,7 +624,7 @@ impl State {
                             ) {
                                 shadow.refresh(list, address, bytes);
                             }
-                            fresh_slots[k as usize] = Some((
+                            self.fresh_slots_arena[slots_start + k as usize] = Some((
                                 Some(ResourceType::Cbv),
                                 crate::descriptor::host::ReadableInfo::Buffer {
                                     shadow,
@@ -715,7 +713,7 @@ impl State {
                                     {
                                         shadow.refresh(list, address, bytes);
                                     }
-                                    fresh_slots[k as usize] = Some((
+                                    self.fresh_slots_arena[slots_start + k as usize] = Some((
                                         Some(ResourceType::Srv),
                                         crate::descriptor::host::ReadableInfo::Buffer {
                                             shadow,
@@ -847,7 +845,8 @@ impl State {
                                         (tex_srv_epoch, tested.0, depth)
                                     };
                                 }
-                                fresh_slots[k as usize] = Some((listed.kind, info));
+                                self.fresh_slots_arena[slots_start + k as usize] =
+                                    Some((listed.kind, info));
                                 if let Some(t) = t_rd {
                                     let b = if listed.texture { 3 } else { 2 };
                                     miss_ns[b] += t.elapsed().as_nanos() as u64;
@@ -910,7 +909,7 @@ impl State {
                             if is_tex && crate::residency::take_staging_deferred() {
                                 any_staging_deferred = true;
                             }
-                            fresh_slots[k as usize] = Some((vkind, info));
+                            self.fresh_slots_arena[slots_start + k as usize] = Some((vkind, info));
                         }
                         if let Some(title) = title_first && is_tex {
                             host.texture_slot_tabled(title + k, kind.is_some());
@@ -935,10 +934,10 @@ impl State {
             TESTED_DEPTH.set((depth_before.0, depth_before.1 || miss_depth));
             let once = ready_once() && selected.is_empty() && !group.has_uav;
             let readonly_buf_only = !group.has_uav && !has_texture;
-            let (init_epoch, init_ready) = if once && !any_staging_deferred {
-                (list.tex_srv_epoch(), vec![(reader, miss_depth)])
+            let (init_epoch, init_ready_first) = if once && !any_staging_deferred {
+                (list.tex_srv_epoch(), Some((reader, miss_depth)))
             } else {
-                (0, Vec::new())
+                (0, None)
             };
             self.fresh_tables.insert(
                 key,
@@ -948,8 +947,10 @@ impl State {
                     epoch: init_epoch,
                     refresh_epoch,
                     readonly_buf_only,
-                    ready: init_ready,
-                    slots: fresh_slots,
+                    ready_first: init_ready_first,
+                    ready_extra: Vec::new(),
+                    slots_start: slots_start as u32,
+                    slots_len: n,
                 },
             );
             if !cbv_defers.is_empty() {
