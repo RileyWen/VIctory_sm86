@@ -1893,10 +1893,21 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        let mut uploads: Vec<(crate::texture::PreludeUpload, bool)> = Vec::new();
+        thread_local! {
+            static SUBMIT_PRELUDE_SCRATCH: std::cell::Cell<(
+                Vec<(crate::texture::PreludeUpload, bool)>,
+                Vec<(usize, usize, PreludePlan)>,
+                Vec<usize>,
+                Vec<SendCommandList>,
+            )> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+        }
+        let (mut uploads, mut pending_preludes, mut seen_prelude_lists, mut prelude_out) =
+            SUBMIT_PRELUDE_SCRATCH.take();
+        uploads.clear();
+        pending_preludes.clear();
+        seen_prelude_lists.clear();
+        prelude_out.clear();
         let parallel_preludes = wide_preludes() && runs.len() >= 4;
-        let mut pending_preludes: Vec<(usize, usize, PreludePlan)> = Vec::new();
-        let mut seen_prelude_lists: Vec<usize> = Vec::new();
         let mut prelude_dup = false;
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -1927,23 +1938,24 @@ impl Host {
             if pending_preludes.len() >= 4 && !prelude_dup {
                 let count = pending_preludes.len();
                 let plans_ptr = pending_preludes.as_ptr() as usize;
-                let out: std::sync::Arc<Vec<Mutex<SendCommandList>>> = std::sync::Arc::new(
-                    (0..count).map(|_| Mutex::new(SendCommandList(None))).collect(),
-                );
-                let out_w = out.clone();
+                prelude_out.resize_with(count, || SendCommandList(None));
+                let out_ptr = prelude_out.as_mut_ptr() as usize;
                 crate::shadow::wide_each(count, move |i| {
-                    // SAFETY: `pending_preludes` and `runs` (and every `HostList`
-                    // pointed to by `list_ptr`) stay live and immutable on this
-                    // thread's stack until synchronous `wide_each` joins; each
-                    // `list_ptr` is distinct (`!prelude_dup`).
+                    // SAFETY: `pending_preludes`, `prelude_out`, and `runs` stay
+                    // live on this thread's stack until synchronous `wide_each`
+                    // joins; each index `i in 0..count` is claimed by at most one
+                    // worker and each `list_ptr` is distinct (`!prelude_dup`).
                     let (_, list_ptr, plan) = unsafe { &*(plans_ptr as *const (usize, usize, PreludePlan)).add(i) };
                     let list = unsafe { &*(*list_ptr as *const HostList) };
                     let recorded = list.record_prelude(plan);
-                    *out_w[i].lock().unwrap_or_else(|e| e.into_inner()) = SendCommandList(recorded);
+                    unsafe {
+                        (*(out_ptr as *mut SendCommandList).add(i)).0 = recorded;
+                    }
                 });
                 for (i, &(slot, _, _)) in pending_preludes.iter().enumerate() {
-                    lists[slot] = out[i].lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                    lists[slot] = prelude_out[i].0.take();
                 }
+                prelude_out.clear();
             } else {
                 for (slot, list_ptr, plan) in &pending_preludes {
                     // SAFETY: `list_ptr` came from `runs` above and stays live.
@@ -1953,6 +1965,23 @@ impl Host {
             }
             STEPS_SPLIT[1].fetch_add(prelude_record_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        uploads.clear();
+        if uploads.capacity() > 256 {
+            uploads.shrink_to(64);
+        }
+        pending_preludes.clear();
+        if pending_preludes.capacity() > 128 {
+            pending_preludes.shrink_to(32);
+        }
+        seen_prelude_lists.clear();
+        if seen_prelude_lists.capacity() > 128 {
+            seen_prelude_lists.shrink_to(32);
+        }
+        prelude_out.clear();
+        if prelude_out.capacity() > 128 {
+            prelude_out.shrink_to(32);
+        }
+        SUBMIT_PRELUDE_SCRATCH.set((uploads, pending_preludes, seen_prelude_lists, prelude_out));
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();

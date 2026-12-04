@@ -201,6 +201,12 @@ struct Pool<B> {
     retry_growth_at: u64,
 }
 
+enum TakeRipeStep<B> {
+    Taken((Piece, B, bool), bool),
+    NeedGrow,
+    Reject,
+}
+
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
@@ -208,12 +214,14 @@ impl<B: Clone> Pool<B> {
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
     /// ahead too, when few are empty.
+    #[cfg(test)]
     fn take_ripe(
         &mut self,
         len: u64,
@@ -222,10 +230,36 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
+        match self.try_take_ripe(len, align, now, ripe) {
+            TakeRipeStep::Reject => None,
+            TakeRipeStep::Taken(res, need_ahead) => {
+                if need_ahead {
+                    let mem = make();
+                    self.finish_ahead_grow(mem, now, ripe.started);
+                }
+                Some(res)
+            }
+            TakeRipeStep::NeedGrow => {
+                let mem = make();
+                let (res, need_ahead) = self.finish_grow_and_take(mem, len, align, now, ripe)?;
+                if need_ahead {
+                    let ahead_mem = make();
+                    self.finish_ahead_grow(ahead_mem, now, ripe.started);
+                }
+                Some(res)
+            }
+        }
+    }
+
+    /// Pure in-memory phase of [`take_ripe_unlocked`]: attempts to allocate
+    /// from an existing ripe (or oldest unripe when `ripe.ahead > 0`) block
+    /// without ever executing D3D12 `CreateHeap`/`CreateCommittedResource`
+    /// while the pool mutex is held.
+    fn try_take_ripe(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> TakeRipeStep<B> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
-            return None;
+            return TakeRipeStep::Reject;
         }
         self.rested(now);
         let mut found = None;
@@ -245,45 +279,82 @@ impl<B: Clone> Pool<B> {
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
-        // A failed 64 MiB block must not trigger another driver call for each
-        // small texture. Existing free ranges remain usable during backoff.
-        let (i, start) = match found {
-            Some(found) => found,
-            None => {
-                let memory = self.grow(now, &mut make)?;
-                let i = self.add(memory, ripe.started);
-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
-            }
+        let Some((i, start)) = found else {
+            // A failed 64 MiB block must not trigger another driver call for each
+            // small texture. Existing free ranges remain usable during backoff.
+            return if now < self.retry_growth_at {
+                TakeRipeStep::Reject
+            } else {
+                TakeRipeStep::NeedGrow
+            };
         };
+        let mut need_ahead = false;
         if ripe.ahead > 0 {
-            if !ripe.is(self.blocks[i].as_ref()?) {
+            if let Some(b) = self.blocks[i].as_ref()
+                && !ripe.is(b)
+            {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-            if empty < ripe.ahead
-                && let Some(memory) = self.grow(now, &mut make)
+            need_ahead = empty < ripe.ahead && now >= self.retry_growth_at;
+        }
+        let Some(block) = self.blocks[i].as_mut() else {
+            return TakeRipeStep::Reject;
+        };
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        TakeRipeStep::Taken((Piece { block: i, start, len }, block.memory.clone(), again), need_ahead)
+    }
+
+    /// Inserts a newly allocated block created outside the pool lock and
+    /// carves out `(len, align)` from it (or records the 500 ms backoff on `None`).
+    /// Returns `(allocated, need_ahead_grow)`.
+    fn finish_grow_and_take(
+        &mut self,
+        memory: Option<B>,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+    ) -> Option<((Piece, B, bool), bool)> {
+        let Some(memory) = memory else {
+            self.retry_growth_at = now.saturating_add(500);
+            return None;
+        };
+        let i = self.add(memory, ripe.started);
+        let start = self.blocks[i].as_mut()?.free.take(len, align)?;
+        let mut need_ahead = false;
+        if ripe.ahead > 0 {
+            if let Some(b) = self.blocks[i].as_ref()
+                && !ripe.is(b)
             {
-                self.add(memory, ripe.started);
+                let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
+                }
             }
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            need_ahead = empty < ripe.ahead && now >= self.retry_growth_at;
         }
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
-        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+        Some(((Piece { block: i, start, len }, block.memory.clone(), again), need_ahead))
     }
 
-    fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
-            return None;
+    /// Registers an opportunistic lookahead block created outside the pool lock.
+    fn finish_ahead_grow(&mut self, memory: Option<B>, now: u64, started: u64) {
+        match memory {
+            Some(memory) => {
+                self.add(memory, started);
+            }
+            None => {
+                self.retry_growth_at = now.saturating_add(500);
+            }
         }
-        let block = make();
-        if block.is_none() {
-            self.retry_growth_at = now.saturating_add(500);
-        }
-        block
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
@@ -377,6 +448,42 @@ impl Drop for StagingPiece {
     }
 }
 
+/// Wave T1-2: allocates a piece from `pool`, releasing the pool mutex before
+/// executing any heavy D3D12 `CreateHeap` / `CreateCommittedResource` /
+/// `resident_sync` / `mapped_sync` growth closure so concurrent THIN and
+/// `ahead` workers never stall behind a 64 MiB kernel heap creation.
+fn take_ripe_unlocked<B: Clone>(
+    pool: &Mutex<Pool<B>>,
+    len: u64,
+    align: u64,
+    ripe: Ripe,
+    mut make: impl FnMut() -> Option<B>,
+) -> Option<(Piece, B, bool)> {
+    let step = pool.lock().unwrap_or_else(|e| e.into_inner()).try_take_ripe(len, align, now(), ripe);
+    match step {
+        TakeRipeStep::Reject => None,
+        TakeRipeStep::Taken(res, need_ahead) => {
+            if need_ahead {
+                let mem = make();
+                pool.lock().unwrap_or_else(|e| e.into_inner()).finish_ahead_grow(mem, now(), ripe.started);
+            }
+            Some(res)
+        }
+        TakeRipeStep::NeedGrow => {
+            let mem = make();
+            let (res, need_ahead) = pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish_grow_and_take(mem, len, align, now(), ripe)?;
+            if need_ahead {
+                let ahead_mem = make();
+                pool.lock().unwrap_or_else(|e| e.into_inner()).finish_ahead_grow(ahead_mem, now(), ripe.started);
+            }
+            Some(res)
+        }
+    }
+}
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
@@ -385,7 +492,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let (piece, memory, again) = take_ripe_unlocked(&STAGING, bytes, 512, Ripe::ALL, || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -697,7 +804,7 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = take_ripe_unlocked(&TEXTURES, info.SizeInBytes, info.Alignment.max(1), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -882,6 +989,18 @@ mod tests {
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
         assert_eq!(made.get(), n);
         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+    }
+
+    #[test]
+    fn wave_t1_take_ripe_unlocked_runs_make_outside_mutex() {
+        let pool: Mutex<Pool<u64>> = Mutex::new(Pool::new(SPARE));
+        let res = take_ripe_unlocked(&pool, 65536, 65536, Ripe::ALL, || {
+            // Proves the pool mutex is NOT held while `make` executes (D3D12
+            // `CreateHeap` / `resident_sync` / `upload_buffer` runs unlocked).
+            assert!(pool.try_lock().is_ok(), "pool mutex must not be held during block creation");
+            Some(42)
+        });
+        assert_eq!(res.map(|(_, mem, _)| mem), Some(42));
     }
 
     /// A pooled texture's piece comes back when its last reference goes, not

@@ -2225,9 +2225,12 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
-        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let states = has_states.then(|| self.states.lock().unwrap_or_else(|e| e.into_inner()));
         let twins = has_twins.then(|| self.twins.lock().unwrap_or_else(|e| e.into_inner()));
-        if states.is_empty() && twins.as_ref().is_none_or(|t| t.is_empty()) && uploads.is_empty() {
+        if states.as_ref().is_none_or(|s| s.is_empty())
+            && twins.as_ref().is_none_or(|t| t.is_empty())
+            && uploads.is_empty()
+        {
             return None;
         }
         let mut syncs = Vec::new();
@@ -2273,7 +2276,7 @@ impl HostList {
                         host_state(real),
                         host_state(state),
                     ));
-                    if !states.contains_key(&key) {
+                    if !states.as_ref().is_some_and(|s| s.contains_key(&key)) {
                         barriers.push(transition(
                             &texture.texture,
                             host_state(state),
@@ -2308,18 +2311,20 @@ impl HostList {
             let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
             if real != COPY_DEST {
                 to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
-                if !states.contains_key(&key) {
+                if !states.as_ref().is_some_and(|s| s.contains_key(&key)) {
                     barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
                 }
             }
             copying.insert(key, COPY_DEST);
         }
         let has_copying = !copying.is_empty();
-        for (key, (first, last, copy)) in states.iter() {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = if has_copying { copying.get(key).copied().unwrap_or(real) } else { real };
-            if real != *first {
-                barriers.push(transition(&copy.texture, host_state(real), host_state(*first)));
+        if let Some(states) = states.as_ref() {
+            for (key, (first, last, copy)) in states.iter() {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = if has_copying { copying.get(key).copied().unwrap_or(real) } else { real };
+                if real != *first {
+                    barriers.push(transition(&copy.texture, host_state(real), host_state(*first)));
+                }
             }
         }
         COPYING_SCRATCH.set(copying);
@@ -3015,6 +3020,9 @@ impl HostList {
     /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads_into`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         let mut deferred = self.deferred();
+        if deferred.prelude_uploads.last().is_some_and(|u| u.same_staging(&upload)) {
+            return;
+        }
         deferred.copies.push(Step::Texture(upload.staging()));
         deferred.prelude_uploads.push(upload);
         self.has_prelude_uploads.store(true, Ordering::Relaxed);
@@ -3039,11 +3047,7 @@ impl HostList {
         }
         batch.refresh_textures();
         let d = self.deferred();
-        for upload in &d.prelude_uploads {
-            if let Some(first) = upload.finish_refresh() {
-                out.push((upload.clone(), first));
-            }
-        }
+        crate::texture::finish_prelude_uploads(&d.prelude_uploads, out);
     }
 
     /// A copy source owned exclusively by this list until reset after its

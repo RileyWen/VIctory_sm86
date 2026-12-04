@@ -148,6 +148,20 @@ pub(super) fn surge_skip_recheck() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SURGE_SKIP_RECHECK").is_none_or(|v| v != "0"))
 }
 
+/// Percentage of a capped texture-pass budget reserved for brand-new `due_fresh`
+/// slots when both `due_again` (unmapped/partial retries) and `due_fresh` have
+/// pending entries (`VICTORY_TEX_FRESH_SHARE=0..=100`, default `70`). Unused
+/// quota from either bucket always spills 100% to the other bucket.
+pub(super) fn fresh_share_pct() -> usize {
+    static PCT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("VICTORY_TEX_FRESH_SHARE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(70, |v| v.min(100))
+    })
+}
+
 /// High-priority (`again + fresh`) count above which `due_recheck` is skipped
 /// completely for the current capped pass.
 const SURGE_RECHECK_SKIP_THRESHOLD: usize = 256;
@@ -492,14 +506,31 @@ impl TextureQueue {
         let capped = max < usize::MAX;
         let fresh_pri = fresh_first();
 
-        // 1. High-priority `again` (`later`/`partly`) slots.
-        for &(_, index) in self.due_again.range(..=(frame, u32::MAX)) {
-            if let Some(w) = self.slots.get(&index) {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-                due.again.push((w.written, index, w.write, None));
-                if capped && fresh_pri && due.again.len() >= max {
-                    break;
+        // 1. High-priority `again` (`later`/`partly`) slots, bounded when capped
+        // so `due_fresh` keeps its reserved share (default 70%) during scene
+        // surges instead of starving behind hundreds of unmapped retries. Unused
+        // quota from either bucket spills 100% to the other.
+        let again_limit = if capped && fresh_pri {
+            let share = fresh_share_pct();
+            let fresh_avail = if share > 0 {
+                Self::count_due_le(&self.due_fresh, frame) as usize
+            } else {
+                0
+            };
+            let fresh_reserve = fresh_avail.min((max * share) / 100);
+            max.saturating_sub(fresh_reserve)
+        } else {
+            max
+        };
+        if !capped || !fresh_pri || again_limit > 0 {
+            for &(_, index) in self.due_again.range(..=(frame, u32::MAX)) {
+                if let Some(w) = self.slots.get(&index) {
+                    c[1] += 1;
+                    c[4] = c[4].max(frame.saturating_sub(w.written));
+                    due.again.push((w.written, index, w.write, None));
+                    if capped && fresh_pri && due.again.len() >= again_limit {
+                        break;
+                    }
                 }
             }
         }
@@ -656,19 +687,43 @@ impl Due {
         let cap = (again.len() + fresh.len() + recheck.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
-        for &(_, index, write, checked) in again.iter().take(max) {
-            order.push((index, write));
-            known.push(checked);
-        }
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            known.push(None);
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        // Wave T1-1: interleave `again` and `fresh` (1 `again` : 2 `fresh` newest/oldest)
+        // when `fresh_first()` is on so short 4/8/16 ms time-capped passes always
+        // deliver brand-new textures immediately alongside partial/unmapped retries.
+        let (mut ai, mut new, mut old) = (0usize, 0usize, fresh.len());
+        if fresh_first() && !fresh.is_empty() && !again.is_empty() {
+            while order.len() < max && (ai < again.len() || new < old) {
+                if ai < again.len() {
+                    let &(_, index, write, checked) = &again[ai];
+                    order.push((index, write));
+                    known.push(checked);
+                    ai += 1;
+                }
+                if new < old && order.len() < max {
+                    order.push((fresh[new].1, fresh[new].2));
+                    known.push(None);
+                    new += 1;
+                }
+                if new < old && order.len() < max {
+                    old -= 1;
+                    order.push((fresh[old].1, fresh[old].2));
+                    known.push(None);
+                }
+            }
+        } else {
+            for &(_, index, write, checked) in again.iter().take(max) {
+                order.push((index, write));
+                known.push(checked);
+            }
+            while new < old && order.len() < max {
+                order.push((fresh[new].1, fresh[new].2));
                 known.push(None);
+                new += 1;
+                if new < old && order.len() < max {
+                    old -= 1;
+                    order.push((fresh[old].1, fresh[old].2));
+                    known.push(None);
+                }
             }
         }
         if !recheck.is_empty() && order.len() < max {
@@ -1698,6 +1753,46 @@ mod tests {
         let (due_calm, _) = q.due_and_census_capped(1, 384);
         assert_eq!(due_calm.fresh.len(), 0);
         assert_eq!(due_calm.recheck.len(), 384, "rechecks must recover once surge drains");
+    }
+
+    #[test]
+    fn wave_t1_fresh_quota_prevents_again_starvation_with_full_spillover() {
+        let mut q = TextureQueue::default();
+        // 300 unmapped/partial retries (`again`) + 300 brand-new `fresh` slots due at frame 10.
+        for s in 1..=300u32 {
+            q.written(s, 1, 0, false);
+            let w = q.writes;
+            q.later(s, w, 9, 4); // due at frame 10
+        }
+        for s in 1001..=1300u32 {
+            q.written(s, 10, 10, false);
+        }
+        // Capped at 100: fresh reserves 70%, again gets 30% (zero starvation either way).
+        let (due, census) = q.due_and_census_capped(10, 100);
+        assert_eq!(due.fresh.len(), 70);
+        assert_eq!(due.again.len(), 30);
+        assert_eq!(census[1], 600, "true backlog must stay untruncated");
+
+        // Interleaving ensures even a short 30-slot time cutoff serves ~20 fresh + ~10 again.
+        let (order, _) = due.ordered(100);
+        let first_30_fresh = order.iter().take(30).filter(|&&(idx, _)| idx >= 1001).count();
+        let first_30_again = order.iter().take(30).filter(|&&(idx, _)| idx <= 300).count();
+        assert_eq!(first_30_fresh, 20);
+        assert_eq!(first_30_again, 10);
+
+        // Spillover: if only 10 fresh are due, again receives the remaining 90 slots.
+        let mut q2 = TextureQueue::default();
+        for s in 1..=200u32 {
+            q2.written(s, 1, 0, false);
+            let w = q2.writes;
+            q2.later(s, w, 9, 4);
+        }
+        for s in 1001..=1010u32 {
+            q2.written(s, 10, 10, false);
+        }
+        let (due2, _) = q2.due_and_census_capped(10, 100);
+        assert_eq!(due2.fresh.len(), 10);
+        assert_eq!(due2.again.len(), 90);
     }
 }
 

@@ -131,6 +131,19 @@ struct Last {
     plane_same: bool,
     plane_changes: u32,
     plane_trust_until: u64,
+    /// Wave T1-3: precomputed AVX2 digest captured on `unchanged_with_fingerprint`
+    /// mismatch together with `mapping_gen`, allowing one-shot `refresh_timed`
+    /// to skip a redundant second full-texture AVX2 hash when no remapping
+    /// intervened.
+    prehashed: Option<(u64, Digest)>,
+}
+
+thread_local! {
+    /// Short-lived TLS handoff from `unchanged_with_fingerprint` (mismatch) to
+    /// the immediately following `upload_from` on the same thread:
+    /// `(memory_addr, byte_len, mapping_gen, new_digest)`.
+    static LAST_MISMATCH_DIGEST: std::cell::Cell<Option<(usize, usize, u64, Digest)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether a linear plane the CPU writes is uploaded again only when its
@@ -957,8 +970,19 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let texture = &copy.texture;
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
+        LAST_MISMATCH_DIGEST.set(None);
         return;
     };
+    if let Some((addr, len, mgen, pre_digest)) = LAST_MISMATCH_DIGEST.take()
+        && addr == staging.memory as usize
+        && len == staging.read
+        && crate::watch::mapping_gen() == mgen
+    {
+        let mut last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.hash.is_none() {
+            last.prehashed = Some((mgen, pre_digest));
+        }
+    }
     UPLOAD_STAGED.set(true);
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
@@ -1191,16 +1215,15 @@ impl PreludeUpload {
     /// list's prelude records the copy into the host texture, with what the
     /// list's own upload noted when it was recorded (a host copy grown, the
     /// levels on demand given memory, what the host copy holds).
-    pub(crate) fn finish_refresh(&self) -> Option<bool> {
+    /// Whether `self` and `other` reference the exact same `Staging` buffer.
+    #[inline]
+    pub(crate) fn same_staging(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.staging, &other.staging)
+    }
+
+    fn finish_refresh_checked(&self, host_written: bool) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        // The host wrote the texture (a bake's copy into it) after this list
-        // was recorded, on another recording thread: its title memory holds
-        // what it held before, often another texture's bytes, and copying it
-        // over the host's contents left them there for good (no later list
-        // uploads a host-written texture): a character's baked skin drawn as
-        // coloured specks or a blue face for a whole scene, in about half the
-        // runs (the diner's bartender).
-        if prelude_recheck() && is_host_written(self.resource) {
+        if host_written {
             static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SKIPPED.fetch_add(1, Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
@@ -1246,6 +1269,11 @@ impl PreludeUpload {
             None => self.staging.note_held(),
         }
         Some(first_upload)
+    }
+
+    pub(crate) fn finish_refresh(&self) -> Option<bool> {
+        let host_written = prelude_recheck() && is_host_written(self.resource);
+        self.finish_refresh_checked(host_written)
     }
 
     /// Records the copy of the staging buffer into the host texture on
@@ -1706,10 +1734,57 @@ fn staged_from(resource: This) -> u32 {
         .map_or(u32::MAX, |s| s.first)
 }
 
+/// Wave T1-4: finishes a list's `prelude_uploads` batch while acquiring
+/// `HOST_WRITTEN.read()` at most ONCE for the entire slice (zero lock nesting:
+/// host-written flags are collected into a stack bitmask and the read lock is
+/// released before `finish_refresh_checked` runs).
+pub(crate) fn finish_prelude_uploads(
+    uploads: &[PreludeUpload],
+    out: &mut Vec<(PreludeUpload, bool)>,
+) {
+    if uploads.is_empty() {
+        return;
+    }
+    if !prelude_recheck() {
+        for upload in uploads {
+            if let Some(first) = upload.finish_refresh_checked(false) {
+                out.push((upload.clone(), first));
+            }
+        }
+        return;
+    }
+    if uploads.len() <= 512 {
+        let mut written_mask = [0u64; 8];
+        {
+            let guard = HOST_WRITTEN.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(set) = guard.as_ref() {
+                for (i, upload) in uploads.iter().enumerate() {
+                    if set.contains(&upload.resource) {
+                        written_mask[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+            }
+        }
+        for (i, upload) in uploads.iter().enumerate() {
+            let hw = (written_mask[i >> 6] & (1u64 << (i & 63))) != 0;
+            if let Some(first) = upload.finish_refresh_checked(hw) {
+                out.push((upload.clone(), first));
+            }
+        }
+    } else {
+        for upload in uploads {
+            if let Some(first) = upload.finish_refresh() {
+                out.push((upload.clone(), first));
+            }
+        }
+    }
+}
+
 /// Like [`unchanged`], but when the host copy matches title memory also
 /// returns `(at, span_len, fingerprint)` computed from the exact same slice so
 /// `heap_textures` skips a redundant second kernel read for `RECHECK_FRAMES`.
 pub(crate) fn unchanged_with_fingerprint(resource: This, first: u32) -> Option<(u64, u64, u64)> {
+    LAST_MISMATCH_DIGEST.set(None);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
         return None;
@@ -1725,8 +1800,12 @@ pub(crate) fn unchanged_with_fingerprint(resource: This, first: u32) -> Option<(
     }
     let size = layout.bytes_from(from) as usize;
     let span_len = layout.bytes_from(read_from_mip) as usize;
-    let finish = |bytes: &[u8]| -> Option<(u64, u64, u64)> {
-        if digest(bytes) != held {
+    let finish = |bytes: &[u8], mgen: Option<u64>| -> Option<(u64, u64, u64)> {
+        let computed = digest(bytes);
+        if computed != held {
+            if let Some(mgen) = mgen {
+                LAST_MISMATCH_DIGEST.set(Some((memory as usize, size, mgen, computed)));
+            }
             return None;
         }
         let fp = if span_len <= bytes.len() {
@@ -1743,16 +1822,17 @@ pub(crate) fn unchanged_with_fingerprint(resource: This, first: u32) -> Option<(
         && all_there(memory, size)
         && crate::watch::soft_runs(memory as usize, size).is_empty()
     {
+        let mgen = crate::watch::mapping_gen();
         // SAFETY: `_mapped` holds title memory stable and `all_there` + empty
         // `soft_runs` guarantee `[memory, memory + size)` is readable in place.
         let slice = unsafe { std::slice::from_raw_parts(memory, size) };
-        return finish(slice);
+        return finish(slice, Some(mgen));
     }
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return None;
         }
-        finish(read)
+        finish(read, None)
     })
 }
 

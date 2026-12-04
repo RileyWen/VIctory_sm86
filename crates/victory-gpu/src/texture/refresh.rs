@@ -447,9 +447,22 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = digest(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+        // Wave T1-3: if `unchanged_with_fingerprint` already computed the AVX2
+        // mismatch digest for this exact one-shot upload and no remapping
+        // intervened, skip the redundant second full-texture AVX2 hash and
+        // proceed directly to detiling the live bytes.
+        let hash = if alone
+            && last.hash.is_none()
+            && let Some((mgen, pre_hash)) = last.prehashed.take()
+            && crate::watch::mapping_gen() == mgen
+        {
+            pre_hash
+        } else {
+            last.prehashed = None;
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            digest(tiled)
+        };
         if last.hash == Some(hash) {
             return size;
         }

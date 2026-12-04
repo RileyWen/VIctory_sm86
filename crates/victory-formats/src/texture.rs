@@ -904,12 +904,11 @@ fn detile_avx2_enabled() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         static AVX2: OnceLock<bool> = OnceLock::new();
-        // Benchmarked on i7-8700 Coffee Lake: compact u32-offset unchecked
-        // 128-bit `scalar_fast` beats 256-bit `vinserti128` AVX2 by +12-17%
-        // on BC1/BC7 (13.3-16.9 GB/s vs 11.4-15.2 GB/s) without Port-5 stalls;
-        // keep AVX2 available via `VICTORY_DETILE_AVX2=1` opt-in.
+        // Wave T1-5: default AVX2 on x86-64 so D3D12 write-combined upload heaps
+        // receive 32-byte coalesced SIMD stores (`VICTORY_DETILE_AVX2=0` reverts
+        // to the 128-bit `scalar_fast` path for A/B comparison).
         *AVX2.get_or_init(|| {
-            std::env::var_os("VICTORY_DETILE_AVX2").is_some_and(|v| v == "1")
+            std::env::var_os("VICTORY_DETILE_AVX2").is_none_or(|v| v != "0")
                 && std::arch::is_x86_feature_detected!("avx2")
         })
     }
