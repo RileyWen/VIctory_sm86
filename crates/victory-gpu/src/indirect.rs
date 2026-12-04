@@ -127,19 +127,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = src_args.Load3(src_at);
+        // Mesh dispatches: the console's are one-dimensional (X only; Y and Z
+        // may be 0, e.g. titles writing `(count, 0, 0)` into indirect tables).
+        uint x = src_args.Load(src_at);
         // A record over the most a dispatch runs is a slot the title has
         // not filled (the title leaves all ones there): empty,
         // and not counted below either. (65,535 groups of meshlets read
         // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
+        if (x > 65535u) {
+            x = 0u;
         }
-        asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
-        groups = g;
+        asked = x;
+        uint yz = min(x, 1u);
+        cost = x << 7u;
+        groups = uint3(x, yz, yz);
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -2400,7 +2401,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             };
             for (i, groups) in filled.into_iter().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
-                assert_eq!(rec, [groups, u32::from(groups > 0).max(1).min(1), 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
+                let yz = u32::from(groups > 0);
+                assert_eq!(rec, [groups, yz, yz, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
             }
             let charged_filled = (5 + 519) * 128;
             // As one window ahead of its draws and one by one alike.
@@ -2410,6 +2412,89 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             assert_eq!(spent, charged_filled, "unfilled slots charge nothing");
             assert_eq!(largest, 519, "and are not counted as asked for");
+        }
+    }
+
+    /// Console mesh dispatches are one-dimensional: titles may write `(N, 0, 0)`
+    /// into indirect buffers. Both the single-draw and batched clamp shaders
+    /// must normalize active records to `(N, 1, 1)` and zero/unfilled records
+    /// to `(0, 0, 0)` so PC `ExecuteIndirect(DISPATCH_MESH)` does not drop them.
+    #[test]
+    fn warp_mesh_indirect_normalizes_1d_zero_yz_to_one() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 12;
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let cases: [([u32; 3], [u32; 3], u32); 6] = [
+            ([5, 0, 0], [5, 1, 1], 5 * 128),
+            ([7, 0, 5], [7, 1, 1], 7 * 128),
+            ([1, 1, 1], [1, 1, 1], 128),
+            ([0, 0, 0], [0, 0, 0], 0),
+            ([0, 1, 1], [0, 0, 0], 0),
+            ([70_000, 0, 0], [0, 0, 0], 0),
+        ];
+        let (src, src_ptr, src_gpu) = warp.shared_buffer(4096);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(4096);
+        let dst = warp.default_uav(4096);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        for (i, (input, _, _)) in cases.iter().enumerate() {
+            for (w, &word) in input.iter().enumerate() {
+                // SAFETY: mapped buffer holds 4096 bytes; 6 records at 16-byte stride.
+                unsafe { src_ptr.cast::<u32>().add(i * 4 + w).write_volatile(word) };
+            }
+        }
+        for (i, (input, expected, expected_cost)) in cases.iter().enumerate() {
+            let offset = i as u64 * 16;
+            for batched in [false, true] {
+                // SAFETY: mapped buffers; nothing runs.
+                unsafe {
+                    std::ptr::write_bytes(budget_ptr, 0, 256);
+                    std::ptr::write_bytes(back_ptr, 0xCC, 64);
+                }
+                if batched {
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                    // SAFETY: mapped table; list has not run.
+                    let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+                    assert_eq!(table.place(1, offset, KIND_MESH), Some(0));
+                } else {
+                    assert!(record_clamp_as(
+                        &warp.clamp,
+                        &warp.list,
+                        (&dst, D3D12_RESOURCE_STATE_COMMON),
+                        budget_gpu,
+                        (&src, offset),
+                        None,
+                        (KIND_MESH, STRIDE, 1),
+                        false,
+                    ));
+                }
+                // SAFETY: open list; copy clamped 12-byte record back.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(
+                        &dst,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, STRIDE as u64);
+                }
+                warp.submit_and_wait();
+                // SAFETY: work done; mapped buffers.
+                let (got, spent) = unsafe {
+                    (
+                        [
+                            back_ptr.cast::<u32>().read_volatile(),
+                            back_ptr.cast::<u32>().add(1).read_volatile(),
+                            back_ptr.cast::<u32>().add(2).read_volatile(),
+                        ],
+                        budget_ptr.cast::<u32>().read_volatile(),
+                    )
+                };
+                assert_eq!(got, *expected, "input {input:?} batched={batched}");
+                assert_eq!(spent, *expected_cost, "cost for {input:?} batched={batched}");
+            }
         }
     }
 

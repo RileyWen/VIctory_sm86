@@ -94,15 +94,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
+            // Mesh dispatches: the console's are one-dimensional (X only; Y and Z
+            // may be 0, e.g. titles writing `(count, 0, 0)` into indirect tables).
             if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
+                record[0] = 0u;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
-            cost = record[0] * record[1] * record[2] * 128u;
+            uint yz = min(record[0], 1u);
+            record[1] = yz;
+            record[2] = yz;
+            cost = record[0] << 7u;
         }
         cost *= job.x >> 16;
     }

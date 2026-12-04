@@ -117,22 +117,23 @@ if (kind <= 1) {
     cost = g.x * g.y * g.z * 64u;
     groups = g;
 } else {
-    // Mesh dispatches: the console's are one-dimensional.
-    uint3 g = src_args.Load3(src_at);
+    // Mesh dispatches: the console's are one-dimensional (X only; Y/Z may be 0).
+    uint x = src_args.Load(src_at);
     // Ahead of its draw, a record over the most a dispatch runs is a
     // slot the title has not filled (the title leaves all
     // ones there): empty, and not counted below either.
-    if (ahead && g.x > 65535u) {
-        g = uint3(0, 0, 0);
+    if (ahead && x > 65535u) {
+        x = 0u;
     }
     // Diagnostics, in the budget buffer's next words: the largest
     // group count a mesh record asked for, and the groups asked in all.
     uint was;
-    budget.InterlockedMax(4, g.x, was);
-    budget.InterlockedAdd(8, min(g.x, 1u << 24), was);
-    g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-    cost = g.x * g.y * g.z * 128u;
-    groups = g;
+    budget.InterlockedMax(4, x, was);
+    budget.InterlockedAdd(8, min(x, 1u << 24), was);
+    uint gx = min(x, 65535u);
+    uint yz = min(gx, 1u);
+    cost = gx << 7u;
+    groups = uint3(gx, yz, yz);
 }
 bool over = false;
 if (cost > 0) {

@@ -714,6 +714,35 @@ mod tests {
         assert_eq!(spans.by_slot.len(), 3);
     }
 
+    /// Small sub-4 KiB linear textures (e.g. 256-byte-aligned 1D tint palettes)
+    /// packed within the same 4 KiB page do not overlap and must not make each
+    /// other stale under `Rule::Start`, while genuine overlaps and same-start
+    /// replacements still invalidate the older view.
+    #[test]
+    fn small_linear_neighbours_in_same_page_do_not_make_each_other_stale() {
+        let mut spans = Spans::default();
+        assert_eq!(spans.rule, Rule::Start);
+        let page = 0xb_5bd8_e000u64;
+        // Two 768-byte 1D palettes separated by 2560 bytes (< HEAD = 4096)
+        // plus an immediately adjacent 256-byte palette.
+        assert!(spans.note(11_910, page + 0x300, page + 0x600, true).is_empty());
+        assert!(spans.note(11_978, page + 0x1000, page + 0x1300, true).is_empty());
+        assert!(spans.note(11_979, page + 0x600, page + 0x700, true).is_empty());
+        // Writing the earlier one again must still leave its neighbours alone.
+        assert!(spans.note(11_910, page + 0x300, page + 0x600, true).is_empty());
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [11_910, 11_978, 11_979]);
+        // Same-start replacement with a different size still marks the old slot stale.
+        assert_eq!(spans.note(12_000, page + 0x300, page + 0x500, true), [11_910]);
+        // A genuinely overlapping view starting inside `[page + 0x1000, page + 0x1300)`
+        // still marks the overlapped palette stale.
+        assert_eq!(spans.note(12_001, page + 0x1100, page + 0x1200, true), [11_978]);
+        let mut left = spans.slots_in(0, u64::MAX);
+        left.sort_unstable();
+        assert_eq!(left, [11_979, 12_000, 12_001]);
+    }
+
     /// A slot written with another texture leaves its old span; the same
     /// view written again changes nothing.
     #[test]

@@ -493,11 +493,22 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start => {
+                // Compare each span's actual head `[start, min(end, start + HEAD))`:
+                // >= 4 KiB tiled 2D textures keep exact 4 KiB head semantics, while
+                // sub-4 KiB linear 1D tint palettes (256-byte aligned, e.g. 0x100..0x300
+                // bytes) packed in the same 4 KiB page do not falsely invalidate
+                // non-overlapping neighbours.
+                let new_head_end = end.min(start.saturating_add(HEAD));
+                self.by_start
+                    .range(start.saturating_sub(HEAD - 1)..new_head_end)
+                    .filter(|&(&at, &(old_end, _))| {
+                        let old_head_end = old_end.min(at.saturating_add(HEAD));
+                        start < old_head_end && at < new_head_end
+                    })
+                    .map(|(at, _)| *at)
+                    .collect()
+            }
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
