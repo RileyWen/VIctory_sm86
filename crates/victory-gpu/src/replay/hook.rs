@@ -2,7 +2,7 @@
 //! is set to a copy of its table ([`Shim`]) with some entries changed. Other
 //! objects of the class keep theirs, so what is not asked for is untouched.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,8 +25,17 @@ struct Shim {
 
 const TO_ORIG: usize = std::mem::offset_of!(Shim, table) - std::mem::offset_of!(Shim, orig);
 
-/// The shims made, by the address objects point at.
-static MADE: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+/// The shims made, by the address objects point at, plus reuse for
+/// `(orig_table, state)` so alternating open/closed vtables do not leak shims.
+struct Made {
+    tables: BTreeSet<usize>,
+    by_orig_state: BTreeMap<(usize, usize), usize>,
+}
+
+static MADE: Mutex<Made> = Mutex::new(Made {
+    tables: BTreeSet::new(),
+    by_orig_state: BTreeMap::new(),
+});
 
 unsafe fn shim(this: *mut c_void) -> *const Shim {
     // SAFETY: the caller's object points into a shim.
@@ -104,8 +113,15 @@ pub(super) unsafe fn install(
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a live COM object starts with its table's address.
     let at = unsafe { *this.cast::<usize>() };
-    if made.contains(&at) {
+    if made.tables.contains(&at) {
         return false;
+    }
+    if !state.is_null()
+        && let Some(&existing) = made.by_orig_state.get(&(at, state as usize))
+    {
+        // SAFETY: `existing` is a leaked Shim table previously built for this `(at, state)`.
+        unsafe { this.cast::<usize>().write(existing) };
+        return true;
     }
     let mut new = Box::new(Shim {
         state,
@@ -125,7 +141,11 @@ pub(super) unsafe fn install(
     }
     patch(&mut new.table);
     let new: &'static Shim = Box::leak(new);
-    made.insert(new.table.as_ptr() as usize);
+    let table_ptr = new.table.as_ptr() as usize;
+    made.tables.insert(table_ptr);
+    if !state.is_null() {
+        made.by_orig_state.insert((at, state as usize), table_ptr);
+    }
     // SAFETY: the object's first word, its table's address.
     unsafe { this.cast::<*const usize>().write(new.table.as_ptr()) };
     true
@@ -147,7 +167,7 @@ pub(super) unsafe fn table(this: *mut c_void) -> usize {
 pub(super) unsafe fn ours(this: *mut c_void) -> bool {
     // SAFETY: the caller's.
     let at = unsafe { table(this) };
-    MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
+    MADE.lock().unwrap_or_else(|e| e.into_inner()).tables.contains(&at)
 }
 
 /// After a method that may have set the object's table pointer anew: it
@@ -188,7 +208,7 @@ pub(super) unsafe fn remove(this: *mut c_void) {
     // SAFETY: as in `install`.
     unsafe {
         let at = *this.cast::<usize>();
-        if made.contains(&at) {
+        if made.tables.contains(&at) {
             let own = (*shim(this)).orig;
             this.cast::<*const usize>().write(own);
         }

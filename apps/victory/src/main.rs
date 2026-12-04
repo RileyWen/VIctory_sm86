@@ -7,7 +7,7 @@
 // MSVC `link.exe` to print `Creating library ... and object ...` to stdout.
 #![cfg_attr(all(windows, agility_sdk), allow(linker_messages))]
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "diagnostics")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
